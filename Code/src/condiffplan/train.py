@@ -454,7 +454,7 @@ def run_training(
         loader_kwargs["drop_last"] = drop_last
     if effective_workers > 0:
         loader_kwargs["persistent_workers"] = True
-        loader_kwargs["prefetch_factor"] = 2
+        loader_kwargs["prefetch_factor"] = 4
 
     train_loader = DataLoader(train_dataset, **loader_kwargs)
     val_loader = DataLoader(

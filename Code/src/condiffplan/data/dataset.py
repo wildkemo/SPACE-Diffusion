@@ -511,6 +511,8 @@ class ResPlanDiffusionDataset(Dataset):
 
         self._records: List[Dict[str, Any]] = []
         self.lengths: List[int] = []
+        self._rng_pid: int = -1
+        self._rng: Optional[np.random.Generator] = None
 
         for g_raw in raw_list:
             g = g_raw if isinstance(g_raw, FloorplanGraph) else FloorplanGraph.from_dict(g_raw)
@@ -544,6 +546,7 @@ class ResPlanDiffusionDataset(Dataset):
                 "room_items": [it for it in manifest if it.category == "room"],
                 "bnd_items": [it for it in manifest if it.category == "boundary"],
                 "opening_items": [it for it in manifest if it.category == "opening" and it.connected_rooms],
+                "dihedral_cache": [None] * 8,
             }
             if include_metadata:
                 rec["graph"] = expanded["graph"]
@@ -553,6 +556,15 @@ class ResPlanDiffusionDataset(Dataset):
 
     def __len__(self) -> int:
         return len(self._records)
+
+    def _get_rng(self) -> np.random.Generator:
+        import os
+
+        pid = os.getpid()
+        if self._rng is None or self._rng_pid != pid:
+            self._rng_pid = pid
+            self._rng = np.random.default_rng()
+        return self._rng
 
     def __getitem__(self, index: int) -> Dict[str, Any]:
         rec = self._records[index]
@@ -567,7 +579,7 @@ class ResPlanDiffusionDataset(Dataset):
         elem_etype = rec["elem_etype"]
         manifest: List[ElementManifestItem] = rec["manifest"]
 
-        rng = np.random.default_rng()
+        rng = self._get_rng()
 
         # 0. Random element-ID permutation during training so the model never overfits to
         # ResPlan's fixed node ordering (e.g. boundary=0, living=1) and stays equivariant
@@ -580,13 +592,21 @@ class ResPlanDiffusionDataset(Dataset):
             elem_adj = elem_adj[inv_perm][:, inv_perm]
             elem_etype = elem_etype[inv_perm][:, inv_perm]
 
-        # 1. Optional random dihedral augmentation during training
+        # 1. Optional random dihedral augmentation during training (lazy-cached across the 8 variants)
         if self.is_train and self.cfg.random_dihedral:
-            k_rot = int(rng.integers(0, 4))
-            flip_x = bool(rng.random() < 0.5)
-            coords, corner_idx, next_corner_idx = apply_dihedral_transform(
-                coords, manifest, k_rot90=k_rot, flip_x=flip_x
-            )
+            variant = int(rng.integers(0, 8))
+            cached_coords = rec["dihedral_cache"][variant]
+            if cached_coords is None:
+                if variant == 0:
+                    cached_coords = coords
+                else:
+                    k_rot = variant & 3
+                    flip_x = bool(variant >> 2)
+                    cached_coords, _, _ = apply_dihedral_transform(
+                        coords, manifest, k_rot90=k_rot, flip_x=flip_x
+                    )
+                rec["dihedral_cache"][variant] = cached_coords
+            coords = cached_coords
 
         # 2. Heuristic conditional masking (Section 3.4.3 of ConDiffPlan)
         fixed_mask = np.zeros(len(coords), dtype=bool)

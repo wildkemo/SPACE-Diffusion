@@ -122,7 +122,7 @@ def resolve_num_workers(requested: int, device_type: str) -> int:
     if os.name == "nt":
         return 0
     cpu_cnt = os.cpu_count() or 2
-    return min(4, max(2, cpu_cnt // 2))
+    return min(8, max(2, cpu_cnt // 2))
 
 
 def configure_hardware(

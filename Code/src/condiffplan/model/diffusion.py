@@ -12,9 +12,9 @@ from condiffplan.config import DiffusionConfig
 from condiffplan.model.embeddings import bits_to_coords, coords_to_bits
 
 
-def _slice_batch(batch: Dict[str, torch.Tensor], mask: torch.Tensor) -> Dict[str, torch.Tensor]:
-    """Slice tensor entries in a collated batch along dim 0 using a boolean mask."""
-    return {k: v[mask] for k, v in batch.items() if torch.is_tensor(v)}
+def _slice_batch(batch: Dict[str, torch.Tensor], idx: torch.Tensor) -> Dict[str, torch.Tensor]:
+    """Slice tensor entries in a collated batch along dim 0 using integer indices or a boolean mask."""
+    return {k: v[idx] for k, v in batch.items() if torch.is_tensor(v)}
 
 
 def _discrete_settings(model: nn.Module) -> tuple[bool, int]:
@@ -124,8 +124,11 @@ class ConditionalGaussianDiffusion(nn.Module):
         padding_mask = batch["padding_mask"]
         bsz = x_0.shape[0]
 
+        t_cpu: Optional[torch.Tensor] = None
         if t is None:
-            t = torch.randint(0, self.num_timesteps, (bsz,), device=x_0.device, dtype=torch.long)
+            # Sample timesteps on CPU so checking t < discrete_train_t never stalls the GPU
+            t_cpu = torch.randint(0, self.num_timesteps, (bsz,), dtype=torch.long)
+            t = t_cpu.to(x_0.device, non_blocking=True)
 
         noise = torch.randn_like(x_0)
         x_t = self.q_sample(x_0=x_0, t=t, noise=noise, fixed_mask=fixed_mask)
@@ -141,13 +144,23 @@ class ConditionalGaussianDiffusion(nn.Module):
         # HouseDiffusion discrete denoising loss (only for t < discrete_train_t)
         enable_discrete, num_bits = _discrete_settings(model)
         if enable_discrete and self.cfg.discrete_loss_weight > 0.0:
-            disc_mask = t < self.cfg.discrete_train_t
-            if bool(disc_mask.any().item()):
-                batch_sub = _slice_batch(batch, disc_mask)
+            if t_cpu is not None:
+                disc_idx_cpu = torch.nonzero(t_cpu < self.cfg.discrete_train_t, as_tuple=False).squeeze(-1)
+                has_disc = disc_idx_cpu.numel() > 0
+                disc_sel: Optional[torch.Tensor] = (
+                    disc_idx_cpu.to(x_0.device, non_blocking=True) if has_disc else None
+                )
+            else:
+                disc_mask = t < self.cfg.discrete_train_t
+                has_disc = bool(disc_mask.any().item())
+                disc_sel = disc_mask if has_disc else None
+
+            if has_disc and disc_sel is not None:
+                batch_sub = _slice_batch(batch, disc_sel)
                 x_0_sub = batch_sub["coords"]
-                x_t_sub = x_t[disc_mask]
-                t_sub = t[disc_mask]
-                pred_noise_sub = pred_noise[disc_mask]
+                x_t_sub = x_t[disc_sel]
+                t_sub = t[disc_sel]
+                pred_noise_sub = pred_noise[disc_sel]
                 fixed_sub = batch_sub["fixed_mask"]
                 pad_sub = batch_sub["padding_mask"]
 
