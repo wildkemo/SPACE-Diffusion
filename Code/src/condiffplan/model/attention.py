@@ -18,6 +18,18 @@ import torch.nn.functional as F
 from condiffplan.config import ModelConfig
 
 
+def _active_compute_dtype(x: torch.Tensor) -> torch.dtype:
+    """Return active CUDA autocast dtype (bf16/fp16) when enabled, else x.dtype.
+
+    Under AMP, nn.LayerNorm outputs float32 even though Linear/SDPA run in bf16/fp16.
+    Using the active autocast dtype ensures attention masks and edge_bias match q/k/v
+    so PyTorch SDPA dispatches fused bf16/fp16 kernels instead of falling back to FP32 Math.
+    """
+    if x.is_cuda and torch.is_autocast_enabled("cuda"):
+        return torch.get_autocast_dtype("cuda")
+    return x.dtype
+
+
 def prepare_tri_branch_masks(
     padding_mask: torch.Tensor,
     room_mask: torch.Tensor,
@@ -114,6 +126,7 @@ class TriBranchAttention(nn.Module):
         rel_edge_type: torch.Tensor,
         precomputed_masks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         pad_mask_f: Optional[torch.Tensor] = None,
+        rel_edge_oh: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Compute summed Global + Room-wise + Relational self-attention.
 
@@ -124,10 +137,11 @@ class TriBranchAttention(nn.Module):
             rel_mask: [B, M, M] bool (True = connected in graph)
             rel_edge_type: [B, M, M] uint8 or long (relational edge type ID in 0..7)
             precomputed_masks: optional (gr_bias, rel_mask_bias) additive float masks
-            pad_mask_f: optional pre-cast [B, M, 1] padding mask matching x.dtype
+            pad_mask_f: optional pre-cast [B, M, 1] padding mask
+            rel_edge_oh: optional precomputed [B, M, M, num_rel_edge_types] one-hot tensor
         """
         bsz, seqlen, _ = x.shape
-        dtype = x.dtype
+        attn_dtype = _active_compute_dtype(x)
 
         if precomputed_masks is not None:
             gr_bias, rel_mask_bias = precomputed_masks
@@ -136,18 +150,24 @@ class TriBranchAttention(nn.Module):
                 padding_mask=padding_mask,
                 room_mask=room_mask,
                 rel_mask=rel_mask,
-                dtype=dtype,
+                dtype=attn_dtype,
             )
 
-        # Cast the tiny [8, H] edge_bias table to dtype BEFORE indexing [B, M, M] (halves memory traffic)
-        edge_ids = rel_edge_type if rel_edge_type.dtype == torch.long else rel_edge_type.long()
-        eb = F.embedding(edge_ids, self.edge_bias.weight.to(dtype)).permute(0, 3, 1, 2)
+        # Compute typed-edge bias via matmul on one-hot edge IDs (zero atomicAdd contention in
+        # backward, especially under torch.compile/Triton where embedding backward uses atomic_add).
+        if rel_edge_oh is None:
+            edge_ids = rel_edge_type if rel_edge_type.dtype == torch.long else rel_edge_type.long()
+            rel_edge_oh = F.one_hot(edge_ids, num_classes=self.edge_bias.num_embeddings).to(attn_dtype)
+        eb = torch.matmul(rel_edge_oh, self.edge_bias.weight.to(attn_dtype)).permute(0, 3, 1, 2)
         rel_bias = eb + rel_mask_bias
 
         drop_p = self.dropout_p if self.training else 0.0
 
         # Single fused projection -> [B, M, 3 branches (G, R, Rel), 3 (Q, K, V), H, D_h]
         qkv = self.qkv_all(x).view(bsz, seqlen, 3, 3, self.n_heads, self.head_dim)
+        if qkv.dtype != gr_bias.dtype:
+            gr_bias = gr_bias.to(qkv.dtype)
+            rel_bias = rel_bias.to(qkv.dtype)
 
         # Pack Global + Room into one fused Memory-Efficient / cuDNN SDPA call over [2*B, H, M, D_h]
         qkv_gr = qkv[:, :, :2].permute(3, 2, 0, 4, 1, 5).reshape(
@@ -165,5 +185,5 @@ class TriBranchAttention(nn.Module):
         merged = (out_g_plus_r + out_rel).transpose(1, 2).contiguous().view(bsz, seqlen, self.d_model)
         out = self.resid_dropout(self.out_proj(merged))
         # Mask out padded positions
-        pf = pad_mask_f if pad_mask_f is not None else padding_mask.unsqueeze(-1).to(dtype)
-        return out * pf
+        pf = pad_mask_f if pad_mask_f is not None else padding_mask.unsqueeze(-1).to(out.dtype)
+        return out * pf.to(out.dtype)

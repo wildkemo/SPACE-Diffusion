@@ -151,9 +151,9 @@ class ConditionalGaussianDiffusion(nn.Module):
                     disc_idx_cpu.to(x_0.device, non_blocking=True) if has_disc else None
                 )
             else:
-                disc_mask = t < self.cfg.discrete_train_t
-                has_disc = bool(disc_mask.any().item())
-                disc_sel = disc_mask if has_disc else None
+                disc_idx = torch.nonzero(t < self.cfg.discrete_train_t, as_tuple=False).squeeze(-1)
+                has_disc = disc_idx.numel() > 0
+                disc_sel = disc_idx if has_disc else None
 
             if has_disc and disc_sel is not None:
                 batch_sub = _slice_batch(batch, disc_sel)
