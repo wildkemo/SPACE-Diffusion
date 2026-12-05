@@ -152,7 +152,7 @@ class DiffusionConfig:
     cosine_s: float = 0.008
     clip_denoised: bool = True
     clip_range: float = 1.0
-    discrete_train_t: int = 20
+    discrete_train_t: int = 32
     discrete_sample_t: int = 32
     discrete_loss_weight: float = 1.0
 
@@ -185,6 +185,10 @@ class TrainConfig:
     early_stop_min_delta: float = 1e-4
     early_stop_min_steps: int = 50_000
     checkpoint_dir: str = "checkpoints"
+    metrics_dir: Optional[str] = "metrics"  # Git-tracked directory for end-of-training metrics_<id>.json (None = disabled)
+    final_eval_samples: int = 50            # Number of test/val plans for end-of-training generative eval (0 = skip)
+    final_eval_candidates: int = 10
+    final_eval_steps: int = 50
     seed: int = 42
 
     def to_dict(self) -> Dict[str, Any]:

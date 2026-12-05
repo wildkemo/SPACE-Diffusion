@@ -347,3 +347,84 @@ def test_bucket_batch_sampler_and_foreach_ema() -> None:
     for b_p, s_p, m_p in zip(before, ema.shadow.parameters(), model.parameters()):
         expected = b_p * 0.9 + m_p * 0.1
         assert torch.allclose(s_p, expected, atol=1e-6)
+
+    # Verify step-aware EMA warmup uses (1 + step) / (10 + step)
+    ema_warm = EMA(model, decay=0.9999)
+    before_w = [p.detach().clone() for p in ema_warm.shadow.parameters()]
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(1.0)
+    ema_warm.update(model, step=1)
+    eff_d = (1.0 + 1.0) / (10.0 + 1.0)
+    for b_p, s_p, m_p in zip(before_w, ema_warm.shadow.parameters(), model.parameters()):
+        expected = b_p * eff_d + m_p * (1.0 - eff_d)
+        assert torch.allclose(s_p, expected, atol=1e-6)
+
+
+def test_train_elem_idx_permutation_preserves_masks_and_discrete_detaches_time_embed() -> None:
+    graphs = _make_synthetic_graphs()
+    ds_eval = ResPlanDiffusionDataset(graphs, is_train=False, compact_masks=True)
+    ds_train = ResPlanDiffusionDataset(graphs, is_train=True, compact_masks=True)
+
+    b_eval = collate_floorplans([ds_eval[0]])
+    rm_ref, relm_ref, relet_ref = materialize_attention_masks_gpu(b_eval)
+
+    # Over multiple draws, elem_idx should permute while exact token-level masks stay identical
+    seen_different_eidx = False
+    for _ in range(10):
+        b_tr = collate_floorplans([ds_train[0]])
+        rm_tr, relm_tr, relet_tr = materialize_attention_masks_gpu(b_tr)
+        assert torch.equal(rm_tr, rm_ref)
+        assert torch.equal(relm_tr, relm_ref)
+        assert torch.equal(relet_tr, relet_ref)
+        if not torch.equal(b_tr["elem_idx"], b_eval["elem_idx"]):
+            seen_different_eidx = True
+    assert seen_different_eidx
+
+    # Discrete branch must not push gradients into shared continuous time_embed
+    cfg = ModelConfig.preset("tiny")
+    model = ConDiffPlanTransformer(cfg)
+    model.zero_grad()
+    t = torch.tensor([5], dtype=torch.long)
+    out_bits = model.forward_discrete(b_eval["coords"], t, b_eval)
+    out_bits.sum().backward()
+    for p in model.time_embed.parameters():
+        assert p.grad is None or p.grad.norm().item() == 0.0
+    assert model.discrete_head is not None and model.discrete_head.weight.grad is not None
+
+
+def test_prepare_graph_for_mode_clears_stale_edge_fixed_flags() -> None:
+    from condiffplan.sample import prepare_graph_for_mode
+
+    g = _make_synthetic_graphs()[0]
+    door_c = np.array([[-0.05, -0.1], [0.05, -0.1], [0.05, 0.1], [-0.05, 0.1]], dtype=np.float32)
+    g.edges[0].opening_coords = [door_c]
+    g.edges[0].is_fixed = True
+
+    g_bnd = prepare_graph_for_mode(g, mode="boundary")
+    assert g_bnd.edges[0].is_fixed is False
+    assert g_bnd.edges[0].opening_coords is None
+
+    g_edit = prepare_graph_for_mode(g, mode="partial_edit", fixed_rooms={"living_0", "bedroom_0"})
+    assert g_edit.edges[0].is_fixed is True
+    assert g_edit.edges[0].opening_coords is not None
+
+
+def test_save_training_metrics_incrementing_ids(tmp_path: Path) -> None:
+    import json
+    from condiffplan.train import save_training_metrics
+
+    m_dir = tmp_path / "metrics"
+    id1, p1 = save_training_metrics(m_dir, {"status": "completed", "training": {"final_step": 100}})
+    assert id1 == 1 and p1.name == "metrics_1.json"
+    assert json.loads(p1.read_text(encoding="utf-8"))["id"] == 1
+
+    id2, p2 = save_training_metrics(m_dir, {"status": "completed", "training": {"final_step": 200}})
+    assert id2 == 2 and p2.name == "metrics_2.json"
+    assert json.loads(p2.read_text(encoding="utf-8"))["id"] == 2
+
+    # Handles non-contiguous existing IDs cleanly
+    (m_dir / "metrics_5.json").write_text('{"id": 5}', encoding="utf-8")
+    id3, p3 = save_training_metrics(m_dir, {"status": "early_stopped"})
+    assert id3 == 6 and p3.name == "metrics_6.json"
+    assert json.loads(p3.read_text(encoding="utf-8"))["id"] == 6

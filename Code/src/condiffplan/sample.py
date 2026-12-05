@@ -11,7 +11,7 @@ import torch
 
 from condiffplan.export import plot_vector_floorplan, to_geojson, to_json_file, to_svg
 from condiffplan.pipeline import ConDiffPlanPipeline
-from condiffplan.schema import BoundarySpec, FloorplanGraph, RoomNode
+from condiffplan.schema import BoundarySpec, ConnectionEdge, FloorplanGraph, RoomNode
 
 
 def prepare_graph_for_mode(
@@ -55,9 +55,24 @@ def prepare_graph_for_mode(
             is_fixed=False,
         )
 
+    new_edges: List[ConnectionEdge] = []
+    for e in g.edges:
+        both_fixed = (mode == "partial_edit") and (e.source in fixed_set) and (e.target in fixed_set)
+        op_coords = e.opening_coords if both_fixed else None
+        new_edges.append(
+            ConnectionEdge(
+                source=e.source,
+                target=e.target,
+                type=e.type,
+                count=e.count,
+                opening_coords=op_coords,
+                is_fixed=bool(both_fixed and op_coords is not None),
+            )
+        )
+
     return FloorplanGraph(
         nodes=new_nodes,
-        edges=g.edges,
+        edges=new_edges,
         boundary=new_bnd,
         coord_frame=g.coord_frame,
         coords_are_normalized=True,

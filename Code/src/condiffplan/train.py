@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import argparse
 import copy
+from datetime import datetime, timezone
 import json
 import math
 import os
 import queue
 import random
+import re
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -272,14 +274,21 @@ class EMA:
         self._shadow_buffers = [b.data for b in self.shadow.buffers()]
 
     @torch.no_grad()
-    def update(self, model: nn.Module) -> None:
+    def update(self, model: nn.Module, step: Optional[int] = None) -> None:
+        # Standard diffusion EMA warmup when `step` is provided so early checkpoints/validations
+        # are not dragged down by step-0 random initialization.
+        eff_decay = (
+            min(self.decay, (1.0 + float(step)) / (10.0 + float(step)))
+            if step is not None and step >= 0
+            else self.decay
+        )
         model_params = [p.data for p in model.parameters()]
         if self._shadow_params:
             if hasattr(torch, "_foreach_lerp_"):
-                torch._foreach_lerp_(self._shadow_params, model_params, 1.0 - self.decay)
+                torch._foreach_lerp_(self._shadow_params, model_params, 1.0 - eff_decay)
             else:
                 for s_p, m_p in zip(self._shadow_params, model_params):
-                    s_p.mul_(self.decay).add_(m_p, alpha=1.0 - self.decay)
+                    s_p.mul_(eff_decay).add_(m_p, alpha=1.0 - eff_decay)
         for s_buf, m_buf in zip(self._shadow_buffers, model.buffers()):
             s_buf.copy_(m_buf.data)
 
@@ -316,24 +325,61 @@ def evaluate_validation_loss(
     amp_dtype: Optional[torch.dtype] = None,
     use_amp: bool = False,
 ) -> float:
+    was_training = model.training
     model.eval()
     losses = []
     # Fork RNG with fixed seed so val_loss uses identical (t, noise) draws across checks,
     # eliminating Monte Carlo jitter for accurate best.pt selection and early stopping.
     devices = [device] if device.type == "cuda" else []
-    with torch.random.fork_rng(devices=devices, enabled=True):
-        torch.manual_seed(0)
-        if device.type == "cuda":
-            torch.cuda.manual_seed_all(0)
-        for i, batch in enumerate(val_loader):
-            if i >= max_batches:
-                break
-            dev_batch = {k: v.to(device, non_blocking=True) for k, v in batch.items() if torch.is_tensor(v)}
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                loss = diffusion.training_loss(model, dev_batch)
-            losses.append(float(loss.item()))
-    model.train()
+    try:
+        with torch.random.fork_rng(devices=devices, enabled=True):
+            torch.manual_seed(0)
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(0)
+            for i, batch in enumerate(val_loader):
+                if i >= max_batches:
+                    break
+                dev_batch = {k: v.to(device, non_blocking=True) for k, v in batch.items() if torch.is_tensor(v)}
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    loss = diffusion.training_loss(model, dev_batch)
+                losses.append(float(loss.item()))
+    finally:
+        if was_training:
+            model.train()
     return float(np.mean(losses)) if losses else 0.0
+
+
+def save_training_metrics(
+    metrics_dir: Union[str, Path],
+    payload: Dict[str, Any],
+) -> Tuple[int, Path]:
+    """Atomically write an end-of-training metrics_<id>.json file with an incrementing integer ID.
+
+    Scans `metrics_dir` for existing `metrics_<N>.json` files; if none exist, starts at `id = 1`.
+    """
+    out_dir = Path(metrics_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    pattern = re.compile(r"^metrics_(\d+)\.json$")
+    max_id = 0
+    for entry in out_dir.iterdir():
+        if entry.is_file():
+            m = pattern.match(entry.name)
+            if m:
+                max_id = max(max_id, int(m.group(1)))
+
+    next_id = max_id + 1
+    out_path = out_dir / f"metrics_{next_id}.json"
+
+    record: Dict[str, Any] = {"id": next_id}
+    for k, v in payload.items():
+        if k != "id":
+            record[k] = v
+
+    tmp_path = out_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    os.replace(tmp_path, out_path)
+    return next_id, out_path
 
 
 def run_training(
@@ -443,7 +489,9 @@ def run_training(
     start_step = 0
     best_val_loss = float("inf")
 
-    if resume_path is not None and Path(resume_path).exists():
+    if resume_path is not None:
+        if not Path(resume_path).exists():
+            raise FileNotFoundError(f"Resume checkpoint not found: {resume_path}")
         print(f"Resuming checkpoint from {resume_path}...", flush=True)
         ckpt = torch.load(resume_path, map_location=device, weights_only=False)
         missing, unexpected = raw_model.load_state_dict(ckpt["model_state_dict"], strict=False)
@@ -459,15 +507,24 @@ def run_training(
                 flush=True,
             )
         if "ema_state_dict" in ckpt:
-            ema.shadow.load_state_dict(ckpt["ema_state_dict"], strict=False)
-            if missing:
-                # Sync freshly initialized parameters into EMA shadow
-                ema.shadow.load_state_dict(raw_model.state_dict(), strict=True)
+            ema_missing, _ = ema.shadow.load_state_dict(ckpt["ema_state_dict"], strict=False)
+            if ema_missing:
+                # Copy ONLY freshly initialized keys into EMA shadow, preserving loaded EMA weights
+                raw_sd = raw_model.state_dict()
+                shadow_sd = ema.shadow.state_dict()
+                for k in ema_missing:
+                    if k in raw_sd and k in shadow_sd:
+                        shadow_sd[k].copy_(raw_sd[k])
         if "optimizer_state_dict" in ckpt and not missing and not unexpected:
             try:
                 optimizer.load_state_dict(ckpt["optimizer_state_dict"])
             except ValueError:
                 print("  [resume] Optimizer state incompatible with current model; starting fresh optimizer.", flush=True)
+        if hw.use_grad_scaler and "scaler_state_dict" in ckpt:
+            try:
+                scaler.load_state_dict(ckpt["scaler_state_dict"])
+            except Exception:
+                pass
         start_step = int(ckpt.get("step", 0))
         best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
 
@@ -502,6 +559,8 @@ def run_training(
         }
         if include_optimizer:
             payload["optimizer_state_dict"] = optimizer.state_dict()
+            if hw.use_grad_scaler:
+                payload["scaler_state_dict"] = scaler.state_dict()
         ckpt_saver.save(path, payload)
 
     model.train()
@@ -529,6 +588,14 @@ def run_training(
     interval_steps = 0
     ema_speed: Optional[float] = None
     no_improve_evals = 0
+    final_step = start_step
+    early_stopped = False
+    best_step: Optional[int] = None
+    last_train_loss: Optional[float] = None
+    last_grad_norm: Optional[float] = None
+    last_lr: float = train_cfg.lr
+    last_val_loss: Optional[float] = None
+    val_history: List[Dict[str, Any]] = []
     # Accumulate metrics on-device to avoid per-step CPU-GPU sync stalls
     running_loss_t = torch.zeros((), device=device, dtype=torch.float32)
     running_grad_t = torch.zeros((), device=device, dtype=torch.float32)
@@ -549,7 +616,9 @@ def run_training(
 
     try:
         for step in pbar:
+            final_step = step
             lr_now = exponential_lr(step, total_steps, train_cfg.lr, train_cfg.lr_min)
+            last_lr = lr_now
             for pg in optimizer.param_groups:
                 pg["lr"] = lr_now
 
@@ -609,13 +678,17 @@ def run_training(
                 else:
                     running_grad_t = running_grad_t + float(gn)
 
+            step_applied = True
             if hw.use_grad_scaler:
+                scale_before = scaler.get_scale()
                 scaler.step(optimizer)
                 scaler.update()
+                step_applied = scaler.get_scale() >= scale_before
             else:
                 optimizer.step()
 
-            ema.update(raw_model)
+            if step_applied:
+                ema.update(raw_model, step=step)
 
             running_loss_t = running_loss_t + step_loss_t
             running_count += 1
@@ -627,6 +700,8 @@ def run_training(
                 if not math.isfinite(avg_loss):
                     raise RuntimeError(f"Non-finite training loss encountered at step {step}: {avg_loss}")
                 avg_grad = float(running_grad_t.item()) / max(running_count, 1)
+                last_train_loss = avg_loss
+                last_grad_norm = avg_grad if train_cfg.grad_clip > 0 else None
 
                 postfix: Dict[str, str] = {"loss": f"{avg_loss:.4f}", "lr": f"{lr_now:.1e}"}
                 if show_vram:
@@ -676,9 +751,12 @@ def run_training(
                     use_amp=hw.use_amp,
                 )
                 prev_best = best_val_loss
+                last_val_loss = val_loss
                 is_best = val_loss < (best_val_loss - train_cfg.early_stop_min_delta) or not math.isfinite(best_val_loss)
+                val_history.append({"step": int(step), "val_loss": float(val_loss), "is_best": bool(is_best)})
                 if is_best:
                     best_val_loss = val_loss
+                    best_step = step
                     no_improve_evals = 0
                     _save_ckpt(best_ckpt_path, step, val_loss, include_optimizer=False)
                 else:
@@ -713,6 +791,7 @@ def run_training(
                             f"(>{train_cfg.early_stop_min_delta:.1e}) for {no_improve_evals} consecutive checks."
                         )
                     )
+                    early_stopped = True
                     break
 
             if step % train_cfg.save_every == 0:
@@ -726,24 +805,117 @@ def run_training(
         ckpt_saver.close()
 
     total_elapsed = time.time() - t0
-    completed_steps = max(total_steps - start_step, 0)
+    completed_steps = max(final_step - start_step, 0)
     avg_it_s = completed_steps / max(total_elapsed, 1e-6)
+    peak_vram_gb = (
+        float(torch.cuda.max_memory_allocated(device)) / (1024.0 ** 3)
+        if device.type == "cuda"
+        else None
+    )
+
+    metrics_path: Optional[Path] = None
+    if train_cfg.metrics_dir:
+        eval_metrics: Optional[Dict[str, float]] = None
+        eval_split_name: Optional[str] = None
+        if train_cfg.final_eval_samples > 0:
+            test_pt = cache_dir / "test.pt"
+            eval_pt = test_pt if test_pt.exists() else val_pt
+            eval_split_name = "test" if test_pt.exists() else "val"
+            if eval_pt.exists():
+                from condiffplan.eval import evaluate_dataset
+                from condiffplan.pipeline import ConDiffPlanPipeline
+                from condiffplan.schema import FloorplanGraph
+
+                raw_eval = torch.load(eval_pt, weights_only=False)[: train_cfg.final_eval_samples]
+                eval_graphs = [FloorplanGraph.from_dict(d) for d in raw_eval]
+                if eval_graphs:
+                    if best_ckpt_path.exists():
+                        eval_pipe = ConDiffPlanPipeline.from_checkpoint(
+                            checkpoint_path=best_ckpt_path,
+                            corner_stats_path=stats_path if stats_path.exists() else None,
+                            device=str(device),
+                            use_ema=True,
+                        )
+                    else:
+                        eval_pipe = ConDiffPlanPipeline(
+                            model=ema.shadow,
+                            diffusion=diffusion,
+                            corner_stats=corner_stats,
+                            device=device,
+                        )
+                    eval_metrics = evaluate_dataset(
+                        pipeline=eval_pipe,
+                        graphs=eval_graphs,
+                        num_fixed_rooms=0,
+                        with_boundary=True,
+                        num_candidates=train_cfg.final_eval_candidates,
+                        sampler="ddim",
+                        num_steps=train_cfg.final_eval_steps,
+                        seed=train_cfg.seed,
+                    )
+
+        metrics_payload: Dict[str, Any] = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "status": "early_stopped" if early_stopped else "completed",
+            "training": {
+                "start_step": int(start_step),
+                "final_step": int(final_step),
+                "total_steps": int(total_steps),
+                "steps_completed": int(completed_steps),
+                "best_step": int(best_step) if best_step is not None else None,
+                "best_val_loss": float(best_val_loss) if math.isfinite(best_val_loss) else None,
+                "final_val_loss": float(last_val_loss) if last_val_loss is not None else None,
+                "final_train_loss": float(last_train_loss) if last_train_loss is not None else None,
+                "final_grad_norm": float(last_grad_norm) if last_grad_norm is not None else None,
+                "final_lr": float(last_lr),
+                "elapsed_seconds": round(float(total_elapsed), 3),
+                "avg_steps_per_sec": round(float(avg_it_s), 4),
+                "num_params": int(num_params),
+                "train_size": int(len(train_dataset)),
+                "val_size": int(len(val_dataset)),
+                "peak_vram_gb": round(peak_vram_gb, 4) if peak_vram_gb is not None else None,
+            },
+            "evaluation": (
+                {"split": eval_split_name, **eval_metrics}
+                if eval_metrics is not None
+                else None
+            ),
+            "val_history": val_history,
+            "hardware": {
+                "device": str(device),
+                "name": hw.name,
+                "precision": hw.precision_label,
+                "micro_batch_size": int(current_micro_bsz),
+                "grad_accum_steps": int(hw.grad_accum_steps),
+                "num_workers": int(hw.num_workers),
+            },
+            "checkpoints": {
+                "best": str(best_ckpt_path) if best_ckpt_path.exists() else None,
+                "latest": str(latest_ckpt_path) if latest_ckpt_path.exists() else None,
+            },
+            "configs": {
+                "model": model_cfg.to_dict(),
+                "diffusion": diff_cfg.to_dict(),
+                "data": data_cfg.to_dict(),
+                "train": train_cfg.to_dict(),
+            },
+        }
+        _, metrics_path = save_training_metrics(train_cfg.metrics_dir, metrics_payload)
+
     summary_line = "─" * 78
     best_str = f"{best_val_loss:.5f}" if math.isfinite(best_val_loss) else "n/a"
-    print(
-        "\n".join(
-            [
-                ansi.dim(summary_line),
-                f"{ansi.bold_green('✓ Training Complete')}  │  "
-                f"Steps: {total_steps:,}  │  "
-                f"Best Val Loss: {ansi.bold_green(best_str)}  │  "
-                f"Time: {_format_duration(total_elapsed)} ({avg_it_s:.1f} it/s)",
-                f"  {ansi.dim('Latest:')} {latest_ckpt_path}    {ansi.dim('Best:')} {best_ckpt_path}",
-                ansi.dim(summary_line),
-            ]
-        ),
-        flush=True,
-    )
+    summary_lines = [
+        ansi.dim(summary_line),
+        f"{ansi.bold_green('✓ Training Complete')}  │  "
+        f"Steps: {final_step:,}/{total_steps:,}  │  "
+        f"Best Val Loss: {ansi.bold_green(best_str)}  │  "
+        f"Time: {_format_duration(total_elapsed)} ({avg_it_s:.1f} it/s)",
+        f"  {ansi.dim('Latest:')} {latest_ckpt_path}    {ansi.dim('Best:')} {best_ckpt_path}",
+    ]
+    if metrics_path is not None:
+        summary_lines.append(f"  {ansi.dim('Metrics:')} {metrics_path}")
+    summary_lines.append(ansi.dim(summary_line))
+    print("\n".join(summary_lines), flush=True)
 
     return latest_ckpt_path
 
@@ -774,7 +946,7 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=-1, help="DataLoader workers (-1 = auto)")
     parser.add_argument("--no-discrete", action="store_true", help="Disable HouseDiffusion discrete denoising branch")
     parser.add_argument("--discrete-bits", type=int, default=8, help="Binary bits per coordinate for discrete branch")
-    parser.add_argument("--discrete-train-t", type=int, default=20, help="Train discrete branch on t < this value")
+    parser.add_argument("--discrete-train-t", type=int, default=32, help="Train discrete branch on t < this value")
     parser.add_argument("--discrete-sample-t", type=int, default=32, help="Use discrete branch in sampling on t < this value")
     parser.add_argument(
         "--early-stop-patience",
@@ -787,6 +959,23 @@ def main() -> None:
         type=int,
         default=50_000,
         help="Minimum steps before early stopping can trigger (lets EMA and discrete branch converge)",
+    )
+    parser.add_argument(
+        "--metrics-dir",
+        type=str,
+        default="metrics",
+        help="Git-tracked directory to write incrementing metrics_<id>.json at end of full training",
+    )
+    parser.add_argument(
+        "--no-metrics",
+        action="store_true",
+        help="Disable writing end-of-training metrics_<id>.json",
+    )
+    parser.add_argument(
+        "--final-eval-samples",
+        type=int,
+        default=50,
+        help="Number of test/val plans to evaluate for metrics_<id>.json at end of training (0 = skip)",
     )
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42)
@@ -816,6 +1005,8 @@ def main() -> None:
             val_every=5,
             save_every=5,
             checkpoint_dir=args.checkpoint_dir,
+            metrics_dir=None,
+            final_eval_samples=0,
             seed=args.seed,
             amp=False,
             precision="fp32",
@@ -860,6 +1051,8 @@ def main() -> None:
         early_stop_patience=args.early_stop_patience,
         early_stop_min_steps=args.early_stop_min_steps,
         checkpoint_dir=args.checkpoint_dir,
+        metrics_dir=None if args.no_metrics else args.metrics_dir,
+        final_eval_samples=args.final_eval_samples,
         seed=args.seed,
     )
     ckpt_path = run_training(

@@ -67,11 +67,16 @@ def test_preprocess_real_resplan_records() -> None:
         assert np.all(tok["corner_idx"] < cfg.max_corners_per_elem)
 
         # Verify next_corner_idx forms a valid closed cycle per element
+        # and no element has degenerate all-zero ground-truth coordinates
         for item in tok["manifest"]:
             s, e = item.start_token, item.end_token
             nxt = tok["next_corner_idx"][s:e]
             expected = np.roll(np.arange(s, e), -1)
             assert np.array_equal(nxt, expected)
+            poly_c = coords[s:e]
+            assert np.ptp(poly_c) > 0.0, (
+                f"Degenerate all-zero ground-truth element {item.id} ({item.type}) in plan {p.get('id')}"
+            )
 
         room_mask, rel_mask, rel_edge_type = build_attention_masks(
             elem_idx=tok["elem_idx"],

@@ -563,9 +563,22 @@ class ResPlanDiffusionDataset(Dataset):
         next_corner_idx = rec["next_corner_idx"]
         norm_area = rec["norm_area"].copy()
         has_area = rec["has_area"].copy()
+        elem_adj = rec["elem_adj"]
+        elem_etype = rec["elem_etype"]
         manifest: List[ElementManifestItem] = rec["manifest"]
 
         rng = np.random.default_rng()
+
+        # 0. Random element-ID permutation during training so the model never overfits to
+        # ResPlan's fixed node ordering (e.g. boundary=0, living=1) and stays equivariant
+        # for custom user graphs or boundary-free inference.
+        if self.is_train and elem_adj.shape[0] > 1:
+            num_elems = int(elem_adj.shape[0])
+            perm = rng.permutation(num_elems).astype(np.int64)
+            inv_perm = np.argsort(perm)
+            elem_idx = perm[elem_idx]
+            elem_adj = elem_adj[inv_perm][:, inv_perm]
+            elem_etype = elem_etype[inv_perm][:, inv_perm]
 
         # 1. Optional random dihedral augmentation during training
         if self.is_train and self.cfg.random_dihedral:
@@ -611,10 +624,10 @@ class ResPlanDiffusionDataset(Dataset):
             fixed_mask[last_room.start_token : last_room.end_token] = False
 
         if not keep_area:
-            # Drop area conditioning on unfixed tokens
-            unfixed = ~fixed_mask
-            norm_area[unfixed] = 0.0
-            has_area[unfixed] = False
+            # Drop area conditioning across all tokens so the model handles missing target_area
+            # on both unfixed and fixed rooms during inference / iterative editing.
+            norm_area[:] = 0.0
+            has_area[:] = False
 
         sample: Dict[str, Any] = {
             "coords": torch.from_numpy(coords),
@@ -628,11 +641,9 @@ class ResPlanDiffusionDataset(Dataset):
         }
 
         if self.compact_masks:
-            sample["elem_adj"] = torch.from_numpy(rec["elem_adj"])
-            sample["elem_etype"] = torch.from_numpy(rec["elem_etype"])
+            sample["elem_adj"] = torch.from_numpy(elem_adj)
+            sample["elem_etype"] = torch.from_numpy(elem_etype)
         else:
-            elem_adj = rec["elem_adj"]
-            elem_etype = rec["elem_etype"]
             room_mask = elem_idx[:, None] == elem_idx[None, :]
             rel_mask = elem_adj[elem_idx[:, None], elem_idx[None, :]]
             np.fill_diagonal(rel_mask, True)

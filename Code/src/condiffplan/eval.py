@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import torch
@@ -21,8 +21,15 @@ from condiffplan.sample import prepare_graph_for_mode
 from condiffplan.schema import FloorplanGraph, VectorFloorplan
 
 
-def extract_generated_room_edges(plan: VectorFloorplan, buffer_dist: float = 4.0) -> Set[Tuple[str, str]]:
+def extract_generated_room_edges(
+    plan: VectorFloorplan,
+    buffer_dist: Optional[float] = None,
+) -> Set[Tuple[str, str]]:
     """Recover room-to-room connectivity edges geometrically from generated vector coordinates."""
+    if buffer_dist is None:
+        # Scale-aware default: ~4.0 px on ResPlan's 256-unit canvas (scale ~133),
+        # and proportional on custom coordinate frames (e.g. meters).
+        buffer_dist = max(float(plan.coord_frame.scale) * 2.0 * 0.015, 1e-3)
     room_polys = {}
     room_bufs = {}
     for r in plan.rooms:

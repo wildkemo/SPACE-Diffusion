@@ -211,7 +211,9 @@ class ConDiffPlanTransformer(nn.Module):
             norm_area=batch["norm_area"],
             has_area=batch["has_area"],
         )
-        t_emb = self.time_embed(timesteps)
+        # Detach shared timestep embedding so sparse low-t discrete gradients never destabilize
+        # the continuous branch's time_embed MLP (discrete blocks have their own AdaLN MLPs).
+        t_emb = self.time_embed(timesteps).detach()
 
         for blk in self.discrete_blocks:
             x = self._run_block(

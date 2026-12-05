@@ -13,7 +13,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
-from shapely.geometry import MultiPolygon, Polygon, box
+from shapely.geometry import LineString, MultiLineString, MultiPolygon, Polygon, box
+from shapely.validation import make_valid
 from tqdm import tqdm
 
 from condiffplan.config import DEFAULT_CORNER_COUNTS, ELEM_TYPES, ROOM_TYPES, DataConfig
@@ -97,7 +98,13 @@ def simplify_polygon_ccw(
         return _canonicalize_ccw(np.asarray(bpoly.exterior.coords[:-1], dtype=np.float32))
 
     tol = float(base_tol)
-    curr = poly
+    curr = poly if poly.is_valid else make_valid(poly)
+    if isinstance(curr, MultiPolygon) and len(curr.geoms) > 0:
+        curr = max(curr.geoms, key=lambda g: g.area)
+    elif hasattr(curr, "geoms"):
+        polys = [g for g in curr.geoms if isinstance(g, Polygon) and not g.is_empty]
+        curr = max(polys, key=lambda g: g.area) if polys else poly
+
     for _ in range(10):
         sp = curr.simplify(tol, preserve_topology=True)
         if isinstance(sp, MultiPolygon) and len(sp.geoms) > 0:
@@ -105,12 +112,12 @@ def simplify_polygon_ccw(
         if isinstance(sp, Polygon) and not sp.is_empty:
             raw_pts = np.asarray(sp.exterior.coords[:-1], dtype=np.float32)
             pts = _canonicalize_ccw(raw_pts)
-            if len(pts) <= max_corners:
+            if len(pts) <= max_corners and Polygon(pts).is_valid:
                 return pts
         tol *= 1.5
 
     # Final fallback: uniform vertex subsampling if still > max_corners
-    raw_pts = np.asarray(poly.exterior.coords[:-1], dtype=np.float32)
+    raw_pts = np.asarray(curr.exterior.coords[:-1], dtype=np.float32)
     pts = _canonicalize_ccw(raw_pts)
     if len(pts) > max_corners:
         idx = np.linspace(0, len(pts) - 1, max_corners, dtype=int)
@@ -237,9 +244,22 @@ def resplan_to_floorplan_graph(plan: Dict[str, Any], cfg: Optional[DataConfig] =
     for u, v in extra_adj_pairs:
         _add_or_merge_edge(u, v, "adjacency")
 
-    # 3. Match front_door polygons to entry room(s)
+    # 3. Match front_door polygons (or LineString fallback) to entry room(s)
     fd_by_room: Dict[str, List[np.ndarray]] = collections.defaultdict(list)
-    for fd_poly in _extract_polygons(plan.get("front_door")):
+    fd_geom_raw = plan.get("front_door")
+    fd_polys = _extract_polygons(fd_geom_raw)
+    if not fd_polys and fd_geom_raw is not None and not getattr(fd_geom_raw, "is_empty", True):
+        # Rare ResPlan case where front_door is stored as a LineString / MultiLineString
+        lines: List[LineString] = []
+        if isinstance(fd_geom_raw, LineString):
+            lines = [fd_geom_raw]
+        elif isinstance(fd_geom_raw, MultiLineString):
+            lines = [g for g in fd_geom_raw.geoms if isinstance(g, LineString) and not g.is_empty]
+        elif hasattr(fd_geom_raw, "geoms"):
+            lines = [g for g in fd_geom_raw.geoms if isinstance(g, LineString) and not g.is_empty]
+        for ln in lines:
+            fd_polys.extend(_extract_polygons(ln.buffer(max(buf * 0.3, 0.5), cap_style=2)))
+    for fd_poly in fd_polys:
         fd_coords = simplify_polygon_ccw(fd_poly, force_four_corners=True)
         touching = [rid for rid in room_ids if fd_poly.intersects(room_bufs[rid])]
         if not touching:
@@ -289,6 +309,11 @@ def resplan_to_floorplan_graph(plan: Dict[str, Any], cfg: Optional[DataConfig] =
             if scored[1][1] >= 0.25 * max(scored[0][1], 1e-3):
                 key = _add_or_merge_edge(r1, r2, "via_window")
                 if edge_table[key]["type"] != "via_door":
+                    edge_table[key]["type"] = "via_window"
+                    edge_table[key]["opening_polys"].append(w_coords)
+                elif not edge_table[key]["opening_polys"]:
+                    # Raw ResPlan graph promoted an interior window to via_door with no door polygon:
+                    # keep the real window geometry instead of leaving a phantom zero-coord door.
                     edge_table[key]["type"] = "via_window"
                     edge_table[key]["opening_polys"].append(w_coords)
                 else:
@@ -345,13 +370,19 @@ def resplan_to_floorplan_graph(plan: Dict[str, Any], cfg: Optional[DataConfig] =
     raw_edges: List[ConnectionEdge] = []
     for (u, v), ed in sorted(edge_table.items()):
         op_list: List[np.ndarray] = ed["opening_polys"]
+        etype = ed["type"]
+        if etype in ("via_door", "via_window") and not op_list:
+            # Never emit a via_door/via_window edge with no matched opening polygon:
+            # otherwise training synthesizes an all-zero [0, 0] dummy opening.
+            # Downgrade to adjacency to preserve the room-to-room graph connection cleanly.
+            etype = "adjacency"
         if op_list:
             all_point_arrays.extend(op_list)
         raw_edges.append(
             ConnectionEdge(
                 source=u,
                 target=v,
-                type=ed["type"],
+                type=etype,
                 count=max(1, len(op_list)),
                 opening_coords=op_list if op_list else None,
                 is_fixed=False,

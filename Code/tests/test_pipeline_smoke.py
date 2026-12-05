@@ -23,6 +23,7 @@ SPLIT_JSON = Path(__file__).resolve().parents[2] / "Dataset" / "split.json"
 def test_end_to_end_pipeline_smoke(tmp_path: Path) -> None:
     cache_dir = tmp_path / "cache"
     ckpt_dir = tmp_path / "ckpts"
+    metrics_dir = tmp_path / "metrics"
     out_dir = tmp_path / "outputs"
 
     data_cfg = DataConfig(
@@ -41,6 +42,10 @@ def test_end_to_end_pipeline_smoke(tmp_path: Path) -> None:
         val_every=3,
         save_every=3,
         checkpoint_dir=str(ckpt_dir),
+        metrics_dir=str(metrics_dir),
+        final_eval_samples=2,
+        final_eval_candidates=2,
+        final_eval_steps=3,
         amp=False,
     )
 
@@ -54,6 +59,21 @@ def test_end_to_end_pipeline_smoke(tmp_path: Path) -> None:
     )
     assert ckpt_path.exists()
     assert (cache_dir / "corner_stats.json").exists()
+
+    # Verify end-of-training metrics_1.json with all training + evaluation metrics
+    import json
+
+    metrics_file = metrics_dir / "metrics_1.json"
+    assert metrics_file.exists()
+    metrics_data = json.loads(metrics_file.read_text(encoding="utf-8"))
+    assert metrics_data["id"] == 1
+    assert metrics_data["status"] == "completed"
+    assert metrics_data["training"]["final_step"] == 3
+    assert metrics_data["training"]["best_val_loss"] is not None
+    assert metrics_data["evaluation"] is not None
+    assert "occupancy_ratio_mean" in metrics_data["evaluation"]
+    assert "edge_match_f1_mean" in metrics_data["evaluation"]
+    assert len(metrics_data["val_history"]) >= 1
 
     pipeline = ConDiffPlanPipeline.from_checkpoint(
         checkpoint_path=ckpt_path,

@@ -117,7 +117,7 @@ class ConditionalGaussianDiffusion(nn.Module):
 
         - Continuous branch: L2 loss between true noise and predicted noise on all timesteps.
         - Discrete branch: L2 loss between binary-encoded ground-truth x_0 and predicted bits
-          on samples with t < discrete_train_t (default 20), with equal weight.
+          on samples with t < discrete_train_t (default 32), with unbiased micro-batch weighting.
         """
         x_0 = batch["coords"]
         fixed_mask = batch["fixed_mask"]
@@ -155,15 +155,26 @@ class ConditionalGaussianDiffusion(nn.Module):
                 x_0_cont = self.predict_x0_from_eps(x_t_sub, t_sub, pred_noise_sub)
                 if self.cfg.clip_denoised:
                     x_0_cont = torch.clamp(x_0_cont, -self.cfg.clip_range, self.cfg.clip_range)
-                x_0_cont = torch.where(fixed_sub.unsqueeze(-1), x_0_sub, x_0_cont).detach()
+                x_0_cont = (
+                    torch.where(fixed_sub.unsqueeze(-1), x_0_sub, x_0_cont)
+                    * pad_sub.unsqueeze(-1).to(x_0_cont.dtype)
+                ).detach()
 
                 pred_bits = model.forward_discrete(x_0_cont, t_sub, batch_sub)  # type: ignore[operator]
                 gt_bits = coords_to_bits(x_0_sub, num_bits=num_bits).to(pred_bits.dtype)
 
                 active_sub = ((~fixed_sub) & pad_sub).unsqueeze(-1).to(pred_bits.dtype)
                 disc_sq_err = ((gt_bits - pred_bits) ** 2) * active_sub
-                disc_denom = (active_sub.sum() * float(2 * num_bits)).clamp(min=1.0)
-                loss_disc = disc_sq_err.sum() / disc_denom
+                # Unbiased importance normalization by expected low-t active tokens:
+                # ensures gradient accumulation across micro-batches produces the exact same
+                # expected loss_disc weight regardless of micro_batch_size.
+                p_disc = float(min(self.cfg.discrete_train_t, self.num_timesteps)) / float(
+                    max(self.num_timesteps, 1)
+                )
+                expected_disc_denom = (
+                    active_f.sum().to(pred_bits.dtype) * p_disc * float(2 * num_bits)
+                ).clamp(min=1.0)
+                loss_disc = disc_sq_err.sum() / expected_disc_denom
                 return loss_cont + float(self.cfg.discrete_loss_weight) * loss_disc
 
         return loss_cont
@@ -283,8 +294,12 @@ class ConditionalGaussianDiffusion(nn.Module):
             else:
                 ab_cur = self.alphas_cumprod[t_cur]
                 ab_prev = self.alphas_cumprod[t_prev]
+                # Re-derive effective eps consistent with clipped / discretely refined x_0_pred
+                eps_eff = (x_t - torch.sqrt(ab_cur) * x_0_pred) / torch.sqrt(
+                    torch.clamp(1.0 - ab_cur, min=1e-12)
+                )
                 sigma = eta * torch.sqrt((1.0 - ab_prev) / (1.0 - ab_cur) * (1.0 - ab_cur / ab_prev))
-                dir_xt = torch.sqrt(torch.clamp(1.0 - ab_prev - sigma ** 2, min=0.0)) * eps
+                dir_xt = torch.sqrt(torch.clamp(1.0 - ab_prev - sigma ** 2, min=0.0)) * eps_eff
                 if eta > 0.0:
                     z = torch.randn(x_ref.shape, dtype=x_ref.dtype, device=x_ref.device, generator=generator)
                 else:
