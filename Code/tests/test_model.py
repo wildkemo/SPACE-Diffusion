@@ -428,3 +428,131 @@ def test_save_training_metrics_incrementing_ids(tmp_path: Path) -> None:
     id3, p3 = save_training_metrics(m_dir, {"status": "early_stopped"})
     assert id3 == 6 and p3.name == "metrics_6.json"
     assert json.loads(p3.read_text(encoding="utf-8"))["id"] == 6
+
+
+def test_weight_sliced_embeddings_and_packed_sdpa_exact_equivalence() -> None:
+    import torch.nn.functional as F
+    from condiffplan.model.embeddings import (
+        CornerFeatureEmbedding,
+        DiscreteCornerFeatureEmbedding,
+        wall_augment,
+    )
+
+    torch.manual_seed(11)
+    cfg = ModelConfig.preset("tiny")
+    cfg.dropout = 0.0
+
+    # 1. Verify no persistent buffer keys leaked into state_dict (strict checkpoint compatibility)
+    model = ConDiffPlanTransformer(cfg)
+    sd_keys = set(model.state_dict().keys())
+    for forbidden in ("_wall_alphas", "_bit_shifts", "_freqs"):
+        assert not any(k.endswith(forbidden) for k in sd_keys), f"Unexpected persistent buffer: {forbidden}"
+
+    # 2. Verify CornerFeatureEmbedding matches dense F.one_hot + Linear forward & backward
+    B, M = 3, 24
+    coords = torch.randn(B, M, 2, requires_grad=True)
+    elem_type = torch.randint(0, cfg.num_elem_types, (B, M))
+    elem_idx = torch.randint(0, cfg.max_elements, (B, M))
+    corner_idx = torch.randint(0, cfg.max_corners, (B, M))
+    next_c = torch.roll(torch.arange(M), -1).unsqueeze(0).expand(B, M).clone()
+    fixed_mask = torch.randint(0, 2, (B, M), dtype=torch.bool)
+    norm_area = torch.rand(B, M)
+    has_area = torch.randint(0, 2, (B, M), dtype=torch.bool)
+
+    ce = CornerFeatureEmbedding(cfg)
+    out_fast = ce(coords, elem_type, elem_idx, corner_idx, next_c, fixed_mask, norm_area, has_area)
+    out_fast.sum().backward()
+    grad_w_fast = ce.proj.weight.grad.clone()
+    grad_c_fast = coords.grad.clone()
+
+    ce.zero_grad()
+    coords2 = coords.detach().clone().requires_grad_(True)
+    au = wall_augment(coords2, next_c, num_points=cfg.wall_aug_points)
+    raw = torch.cat(
+        [
+            au,
+            F.one_hot(elem_type, cfg.num_elem_types).float(),
+            F.one_hot(elem_idx, cfg.max_elements).float(),
+            F.one_hot(corner_idx, cfg.max_corners).float(),
+            fixed_mask.float().unsqueeze(-1),
+            norm_area.float().unsqueeze(-1),
+            has_area.float().unsqueeze(-1),
+        ],
+        dim=-1,
+    )
+    out_ref = ce.norm(ce.proj(raw))
+    out_ref.sum().backward()
+    assert torch.allclose(out_fast, out_ref, atol=1e-5)
+    assert torch.allclose(grad_w_fast, ce.proj.weight.grad, atol=1e-5)
+    assert torch.allclose(grad_c_fast, coords2.grad, atol=1e-5)
+
+    # 3. Verify DiscreteCornerFeatureEmbedding matches dense F.one_hot + Linear
+    de = DiscreteCornerFeatureEmbedding(cfg)
+    c_clamped = coords.detach().clamp(-1.0, 1.0)
+    out_dfast = de(c_clamped, elem_type, elem_idx, corner_idx, next_c, fixed_mask, norm_area, has_area)
+    bits = coords_to_bits(c_clamped, num_bits=cfg.discrete_num_bits)
+    raw_d = torch.cat(
+        [
+            wall_augment(c_clamped, next_c, num_points=cfg.wall_aug_points),
+            bits,
+            F.one_hot(elem_type, cfg.num_elem_types).float(),
+            F.one_hot(elem_idx, cfg.max_elements).float(),
+            F.one_hot(corner_idx, cfg.max_corners).float(),
+            fixed_mask.float().unsqueeze(-1),
+            norm_area.float().unsqueeze(-1),
+            has_area.float().unsqueeze(-1),
+        ],
+        dim=-1,
+    )
+    out_dref = de.norm(de.proj(raw_d))
+    assert torch.allclose(out_dfast, out_dref, atol=1e-5)
+
+    # 4. Verify TriBranchAttention packed Global+Room SDPA matches separate boolean SDPA
+    attn = TriBranchAttention(cfg)
+    attn.eval()
+    x = torch.randn(B, M, cfg.d_model, requires_grad=True)
+    pad = torch.ones(B, M, dtype=torch.bool)
+    pad[0, 16:] = False
+    room = torch.eye(M, dtype=torch.bool).unsqueeze(0).expand(B, M, M).clone()
+    room[:, :8, :8] = True
+    rel = torch.eye(M, dtype=torch.bool).unsqueeze(0).expand(B, M, M).clone()
+    rel[:, :8, 8:16] = True
+    rel[:, 8:16, :8] = True
+    etype = torch.zeros(B, M, M, dtype=torch.long)
+    etype[:, :8, 8:16] = 2
+    etype[:, 8:16, :8] = 2
+
+    out_packed = attn(x, pad, room, rel, etype)
+    out_packed.sum().backward()
+    gx_packed = x.grad.clone()
+
+    x_ref = x.detach().clone().requires_grad_(True)
+    diag = torch.eye(M, dtype=torch.bool).unsqueeze(0)
+    vk = pad.unsqueeze(1)
+    g_allow = (vk.expand(B, M, M) | diag).unsqueeze(1)
+    r_allow = ((room & vk) | diag).unsqueeze(1)
+    rel_allow = ((rel & vk) | diag).unsqueeze(1)
+    rel_bias = attn.edge_bias(etype).permute(0, 3, 1, 2).masked_fill(~rel_allow, float("-inf"))
+    qkv = attn.qkv_all(x_ref).view(B, M, 9, attn.n_heads, attn.head_dim).permute(2, 0, 3, 1, 4)
+    qg, kg, vg, qr, kr, vr, qrel, krel, vrel = qkv.unbind(0)
+    og = F.scaled_dot_product_attention(qg, kg, vg, attn_mask=g_allow)
+    or_ = F.scaled_dot_product_attention(qr, kr, vr, attn_mask=r_allow)
+    orel = F.scaled_dot_product_attention(qrel, krel, vrel, attn_mask=rel_bias)
+    out_sep = attn.out_proj((og + or_ + orel).transpose(1, 2).contiguous().view(B, M, cfg.d_model))
+    out_sep = out_sep * pad.unsqueeze(-1).float()
+    out_sep.sum().backward()
+
+    assert torch.allclose(out_packed, out_sep, atol=1e-5)
+    assert torch.allclose(gx_packed, x_ref.grad, atol=1e-5)
+
+
+def test_precompute_dihedral_variants_exact_match() -> None:
+    from condiffplan.data.dataset import precompute_dihedral_variants
+
+    g = _make_synthetic_graphs()[0]
+    tok = expand_graph_to_tokens(g)
+    pre = precompute_dihedral_variants(tok["coords"], tok["manifest"])
+    assert pre.shape == (8, len(tok["coords"]), 2)
+    for v in range(8):
+        ref, _, _ = apply_dihedral_transform(tok["coords"], tok["manifest"], v & 3, bool(v >> 2))
+        assert np.array_equal(pre[v], ref), f"Mismatch on dihedral variant {v}"

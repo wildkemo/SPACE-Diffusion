@@ -293,6 +293,11 @@ class EMA:
             s_buf.copy_(m_buf.data)
 
 
+def _worker_init_fn(_worker_id: int) -> None:
+    """Prevent DataLoader workers from spawning multi-threaded OpenMP pools on high-core hosts."""
+    torch.set_num_threads(1)
+
+
 def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
@@ -390,10 +395,14 @@ def run_training(
     device_str: str = "auto",
     resume_path: Optional[str] = None,
     limit_per_split: Optional[int] = None,
+    profile_steps: int = 0,
 ) -> Path:
     """Execute training loop and return the path to the latest saved checkpoint."""
     set_seed(train_cfg.seed)
     device = resolve_device(device_str)
+    if device.type == "cuda":
+        # Cap main-process CPU OpenMP threads to prevent spin-wait contention on 64-thread hosts
+        torch.set_num_threads(min(4, max(1, torch.get_num_threads())))
 
     cache_dir = Path(data_cfg.cache_dir)
     train_pt = cache_dir / "train.pt"
@@ -455,6 +464,7 @@ def run_training(
     if effective_workers > 0:
         loader_kwargs["persistent_workers"] = True
         loader_kwargs["prefetch_factor"] = 4
+        loader_kwargs["worker_init_fn"] = _worker_init_fn
 
     train_loader = DataLoader(train_dataset, **loader_kwargs)
     val_loader = DataLoader(
@@ -530,8 +540,14 @@ def run_training(
 
     model: nn.Module = raw_model
     if train_cfg.compile_model and hasattr(torch, "compile"):
-        print("Compiling model with torch.compile(dynamic=True)...", flush=True)
+        print("Compiling continuous + discrete branches with torch.compile(dynamic=True)...", flush=True)
         model = torch.compile(raw_model, dynamic=True)  # type: ignore[assignment]
+        if raw_model.enable_discrete:
+            setattr(
+                model,
+                "_compiled_forward_discrete",
+                torch.compile(raw_model.forward_discrete, dynamic=True),
+            )
 
     ckpt_dir = Path(train_cfg.checkpoint_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -602,6 +618,87 @@ def run_training(
     running_count = 0
     total_steps = train_cfg.total_steps
     current_micro_bsz = hw.micro_batch_size
+
+    if profile_steps > 0:
+        ckpt_saver.close()
+        warmup = min(10, max(2, profile_steps // 5))
+        data_ms = 0.0
+        h2d_ms = 0.0
+        fwd_bwd_ms = 0.0
+        optim_ms = 0.0
+        sync = (lambda: torch.cuda.synchronize(device)) if device.type == "cuda" else (lambda: None)
+        print(
+            f"Profiling {profile_steps} steps (+ {warmup} warmup) on {hw.summary_str} "
+            f"[compile={train_cfg.compile_model}, workers={effective_workers}, micro={current_micro_bsz}]...",
+            flush=True,
+        )
+        for p_idx in range(warmup + profile_steps):
+            sync()
+            t_s0 = time.perf_counter()
+            batch = next(data_iter)
+            t_s1 = time.perf_counter()
+
+            logical_bsz = int(batch["coords"].shape[0])
+            optimizer.zero_grad(set_to_none=True)
+            if current_micro_bsz >= logical_bsz:
+                dev_batch = {
+                    k: v.to(device, non_blocking=True)
+                    for k, v in batch.items()
+                    if torch.is_tensor(v)
+                }
+                sync()
+                t_s2 = time.perf_counter()
+                with torch.amp.autocast("cuda", dtype=hw.amp_dtype, enabled=hw.use_amp):
+                    loss = diffusion.training_loss(model, dev_batch)
+                scaler.scale(loss).backward()
+            else:
+                t_s2 = t_s1
+                for start in range(0, logical_bsz, current_micro_bsz):
+                    end = min(start + current_micro_bsz, logical_bsz)
+                    chunk_weight = float(end - start) / float(logical_bsz)
+                    dev_chunk = {
+                        k: v[start:end].to(device, non_blocking=True)
+                        for k, v in batch.items()
+                        if torch.is_tensor(v)
+                    }
+                    with torch.amp.autocast("cuda", dtype=hw.amp_dtype, enabled=hw.use_amp):
+                        chunk_loss = diffusion.training_loss(model, dev_chunk)
+                    scaler.scale(chunk_loss * chunk_weight).backward()
+            sync()
+            t_s3 = time.perf_counter()
+
+            if train_cfg.grad_clip > 0:
+                if hw.use_grad_scaler:
+                    scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), train_cfg.grad_clip)
+            if hw.use_grad_scaler:
+                scale_before = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                if scaler.get_scale() >= scale_before:
+                    ema.update(raw_model, step=start_step + p_idx + 1)
+            else:
+                optimizer.step()
+                ema.update(raw_model, step=start_step + p_idx + 1)
+            sync()
+            t_s4 = time.perf_counter()
+
+            if p_idx >= warmup:
+                data_ms += (t_s1 - t_s0) * 1000.0
+                h2d_ms += (t_s2 - t_s1) * 1000.0
+                fwd_bwd_ms += (t_s3 - t_s2) * 1000.0
+                optim_ms += (t_s4 - t_s3) * 1000.0
+
+        n_p = float(profile_steps)
+        tot_ms = (data_ms + h2d_ms + fwd_bwd_ms + optim_ms) / n_p
+        print(
+            f"Profile ({profile_steps} steps): "
+            f"data={data_ms/n_p:.2f}ms | h2d={h2d_ms/n_p:.2f}ms | "
+            f"fwd+bwd={fwd_bwd_ms/n_p:.2f}ms | optim+ema={optim_ms/n_p:.2f}ms | "
+            f"total={tot_ms:.2f}ms ({1000.0/max(tot_ms, 1e-6):.1f} it/s)",
+            flush=True,
+        )
+        return latest_ckpt_path
 
     pbar = tqdm(
         range(start_step + 1, total_steps + 1),
@@ -977,6 +1074,12 @@ def main() -> None:
         default=50,
         help="Number of test/val plans to evaluate for metrics_<id>.json at end of training (0 = skip)",
     )
+    parser.add_argument(
+        "--profile-steps",
+        type=int,
+        default=0,
+        help="Run N timed diagnostic steps (data/h2d/fwd+bwd/optim breakdown) and exit without saving",
+    )
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--smoke-test", action="store_true", help="Fast CPU smoke test on 32 plans for 5 steps")
@@ -1062,6 +1165,7 @@ def main() -> None:
         train_cfg=train_cfg,
         device_str=args.device,
         resume_path=args.resume,
+        profile_steps=args.profile_steps,
     )
     print(f"Training completed. Latest checkpoint: {ckpt_path}")
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -11,20 +12,26 @@ import torch.nn.functional as F
 from condiffplan.config import ModelConfig
 
 
-def coords_to_bits(coords: torch.Tensor, num_bits: int = 8) -> torch.Tensor:
+def coords_to_bits(
+    coords: torch.Tensor,
+    num_bits: int = 8,
+    shifts: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     """Quantize normalized 2D coordinates in [-1, 1] to integer [0, 2^B - 1] and convert via int2bit.
 
     Implements HouseDiffusion Section 4.1-4.2 (Analog Bits binary representation).
     Args:
         coords: [..., 2] continuous coordinates in [-1, 1]
         num_bits: B (default 8 -> [0, 255], 16 bits per 2D corner)
+        shifts: optional pre-allocated shift tensor [num_bits] on coords.device
     Returns:
         bits: [..., 2 * num_bits] float tensor with values in {0.0, 1.0}
     """
     max_val = (1 << num_bits) - 1
     scaled = (coords.float().clamp(-1.0, 1.0) + 1.0) * (0.5 * float(max_val))
     x_int = scaled.round().to(torch.long).clamp(0, max_val)
-    shifts = torch.arange(num_bits - 1, -1, -1, device=coords.device, dtype=torch.long)
+    if shifts is None:
+        shifts = torch.arange(num_bits - 1, -1, -1, device=coords.device, dtype=torch.long)
     bits = ((x_int.unsqueeze(-1) >> shifts) & 1).to(dtype=coords.dtype)
     return bits.flatten(start_dim=-2)
 
@@ -54,6 +61,7 @@ def wall_augment(
     coords: torch.Tensor,
     next_corner_idx: torch.Tensor,
     num_points: int = 8,
+    alphas: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Uniformly sample L points along the wall segment from corner (i, j) to corner (i, j+1).
 
@@ -63,19 +71,23 @@ def wall_augment(
         coords: [B, M, 2] corner coordinates at timestep t
         next_corner_idx: [B, M] index of the next corner in the same polygon
         num_points: L (default 8 -> 16D feature vector per corner)
+        alphas: optional pre-allocated [1, 1, L, 1] interpolation tensor
     Returns:
         aug_coords: [B, M, 2 * num_points]
     """
     idx_expanded = next_corner_idx.unsqueeze(-1).expand(-1, -1, 2)
     next_coords = torch.gather(coords, dim=1, index=idx_expanded)  # [B, M, 2]
 
-    alphas = torch.linspace(
-        0.0,
-        1.0 - 1.0 / max(num_points, 1),
-        steps=num_points,
-        device=coords.device,
-        dtype=coords.dtype,
-    ).view(1, 1, num_points, 1)
+    if alphas is None:
+        alphas = torch.linspace(
+            0.0,
+            1.0 - 1.0 / max(num_points, 1),
+            steps=num_points,
+            device=coords.device,
+            dtype=coords.dtype,
+        ).view(1, 1, num_points, 1)
+    elif alphas.dtype != coords.dtype:
+        alphas = alphas.to(coords.dtype)
 
     c_curr = coords.unsqueeze(2)       # [B, M, 1, 2]
     c_next = next_coords.unsqueeze(2)  # [B, M, 1, 2]
@@ -84,13 +96,27 @@ def wall_augment(
 
 
 class CornerFeatureEmbedding(nn.Module):
-    """Constructs per-corner feature vector P^t_{i,j} (Eq. 8) and projects to d_model."""
+    """Constructs per-corner feature vector P^t_{i,j} (Eq. 8) and projects to d_model.
+
+    Uses exact weight-sliced F.embedding lookups on `self.proj.weight` instead of materializing
+    139-channel F.one_hot tensors, preserving 100% checkpoint compatibility and math equivalence.
+    """
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
         self.cfg = cfg
         self.proj = nn.Linear(cfg.token_input_dim, cfg.d_model)
         self.norm = nn.LayerNorm(cfg.d_model)
+        self.register_buffer(
+            "_wall_alphas",
+            torch.linspace(
+                0.0,
+                1.0 - 1.0 / max(cfg.wall_aug_points, 1),
+                steps=cfg.wall_aug_points,
+                dtype=torch.float32,
+            ).view(1, 1, cfg.wall_aug_points, 1),
+            persistent=False,
+        )
 
     def forward(
         self,
@@ -103,39 +129,69 @@ class CornerFeatureEmbedding(nn.Module):
         norm_area: torch.Tensor,
         has_area: torch.Tensor,
     ) -> torch.Tensor:
-        au = wall_augment(coords_t, next_corner_idx, num_points=self.cfg.wall_aug_points)
+        dtype = coords_t.dtype
+        au = wall_augment(
+            coords_t,
+            next_corner_idx,
+            num_points=self.cfg.wall_aug_points,
+            alphas=self._wall_alphas,
+        )
+        cont_feat = torch.cat(
+            [
+                au,
+                fixed_mask.to(dtype).unsqueeze(-1),
+                norm_area.to(dtype).unsqueeze(-1),
+                has_area.to(dtype).unsqueeze(-1),
+            ],
+            dim=-1,
+        )
 
-        type_oh = F.one_hot(
-            elem_type.clamp(0, self.cfg.num_elem_types - 1),
-            num_classes=self.cfg.num_elem_types,
-        ).to(coords_t.dtype)
+        # Weight column layout: [au(2*L), elem_type(nt), elem_idx(ne), corner_idx(nc), f(1), a(1), has_a(1)]
+        l2 = 2 * self.cfg.wall_aug_points
+        nt = self.cfg.num_elem_types
+        ne = self.cfg.max_elements
+        nc = self.cfg.max_corners
+        o_t = l2
+        o_e = o_t + nt
+        o_c = o_e + ne
+        o_tail = o_c + nc
 
-        eidx_oh = F.one_hot(
-            elem_idx.clamp(0, self.cfg.max_elements - 1),
-            num_classes=self.cfg.max_elements,
-        ).to(coords_t.dtype)
-
-        cidx_oh = F.one_hot(
-            corner_idx.clamp(0, self.cfg.max_corners - 1),
-            num_classes=self.cfg.max_corners,
-        ).to(coords_t.dtype)
-
-        f_flag = fixed_mask.to(coords_t.dtype).unsqueeze(-1)
-        a_val = norm_area.to(coords_t.dtype).unsqueeze(-1)
-        a_flag = has_area.to(coords_t.dtype).unsqueeze(-1)
-
-        raw_feat = torch.cat([au, type_oh, eidx_oh, cidx_oh, f_flag, a_val, a_flag], dim=-1)
-        return self.norm(self.proj(raw_feat))
+        w = self.proj.weight
+        w_cont = torch.cat([w[:, :o_t], w[:, o_tail:]], dim=1)
+        out = F.linear(cont_feat, w_cont, self.proj.bias)
+        w_emb_dtype = out.dtype
+        out = out + F.embedding(elem_type.clamp(0, nt - 1), w[:, o_t:o_e].t().to(w_emb_dtype))
+        out = out + F.embedding(elem_idx.clamp(0, ne - 1), w[:, o_e:o_c].t().to(w_emb_dtype))
+        out = out + F.embedding(corner_idx.clamp(0, nc - 1), w[:, o_c:o_tail].t().to(w_emb_dtype))
+        return self.norm(out)
 
 
 class DiscreteCornerFeatureEmbedding(nn.Module):
-    """Constructs HouseDiffusion Eq. (4) discrete corner embedding: [AU(C^0), int2bit(C^0), conds]."""
+    """Constructs HouseDiffusion Eq. (4) discrete corner embedding: [AU(C^0), int2bit(C^0), conds].
+
+    Uses exact weight-sliced F.embedding lookups on `self.proj.weight` (100% checkpoint-compatible).
+    """
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
         self.cfg = cfg
         self.proj = nn.Linear(cfg.discrete_token_input_dim, cfg.d_model)
         self.norm = nn.LayerNorm(cfg.d_model)
+        self.register_buffer(
+            "_wall_alphas",
+            torch.linspace(
+                0.0,
+                1.0 - 1.0 / max(cfg.wall_aug_points, 1),
+                steps=cfg.wall_aug_points,
+                dtype=torch.float32,
+            ).view(1, 1, cfg.wall_aug_points, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_bit_shifts",
+            torch.arange(cfg.discrete_num_bits - 1, -1, -1, dtype=torch.long),
+            persistent=False,
+        )
 
     def forward(
         self,
@@ -148,30 +204,46 @@ class DiscreteCornerFeatureEmbedding(nn.Module):
         norm_area: torch.Tensor,
         has_area: torch.Tensor,
     ) -> torch.Tensor:
-        au = wall_augment(coords_0, next_corner_idx, num_points=self.cfg.wall_aug_points)
-        bits = coords_to_bits(coords_0, num_bits=self.cfg.discrete_num_bits).to(coords_0.dtype)
+        dtype = coords_0.dtype
+        au = wall_augment(
+            coords_0,
+            next_corner_idx,
+            num_points=self.cfg.wall_aug_points,
+            alphas=self._wall_alphas,
+        )
+        bits = coords_to_bits(
+            coords_0,
+            num_bits=self.cfg.discrete_num_bits,
+            shifts=self._bit_shifts,
+        ).to(dtype)
+        cont_feat = torch.cat(
+            [
+                au,
+                bits,
+                fixed_mask.to(dtype).unsqueeze(-1),
+                norm_area.to(dtype).unsqueeze(-1),
+                has_area.to(dtype).unsqueeze(-1),
+            ],
+            dim=-1,
+        )
 
-        type_oh = F.one_hot(
-            elem_type.clamp(0, self.cfg.num_elem_types - 1),
-            num_classes=self.cfg.num_elem_types,
-        ).to(coords_0.dtype)
+        # Weight column layout: [au(2*L), bits(2*B), elem_type(nt), elem_idx(ne), corner_idx(nc), f, a, has_a]
+        o_t = 2 * self.cfg.wall_aug_points + self.cfg.discrete_out_dim
+        nt = self.cfg.num_elem_types
+        ne = self.cfg.max_elements
+        nc = self.cfg.max_corners
+        o_e = o_t + nt
+        o_c = o_e + ne
+        o_tail = o_c + nc
 
-        eidx_oh = F.one_hot(
-            elem_idx.clamp(0, self.cfg.max_elements - 1),
-            num_classes=self.cfg.max_elements,
-        ).to(coords_0.dtype)
-
-        cidx_oh = F.one_hot(
-            corner_idx.clamp(0, self.cfg.max_corners - 1),
-            num_classes=self.cfg.max_corners,
-        ).to(coords_0.dtype)
-
-        f_flag = fixed_mask.to(coords_0.dtype).unsqueeze(-1)
-        a_val = norm_area.to(coords_0.dtype).unsqueeze(-1)
-        a_flag = has_area.to(coords_0.dtype).unsqueeze(-1)
-
-        raw_feat = torch.cat([au, bits, type_oh, eidx_oh, cidx_oh, f_flag, a_val, a_flag], dim=-1)
-        return self.norm(self.proj(raw_feat))
+        w = self.proj.weight
+        w_cont = torch.cat([w[:, :o_t], w[:, o_tail:]], dim=1)
+        out = F.linear(cont_feat, w_cont, self.proj.bias)
+        w_emb_dtype = out.dtype
+        out = out + F.embedding(elem_type.clamp(0, nt - 1), w[:, o_t:o_e].t().to(w_emb_dtype))
+        out = out + F.embedding(elem_idx.clamp(0, ne - 1), w[:, o_e:o_c].t().to(w_emb_dtype))
+        out = out + F.embedding(corner_idx.clamp(0, nc - 1), w[:, o_c:o_tail].t().to(w_emb_dtype))
+        return self.norm(out)
 
 
 class SinusoidalTimestepEmbedding(nn.Module):
@@ -185,14 +257,13 @@ class SinusoidalTimestepEmbedding(nn.Module):
             nn.SiLU(),
             nn.Linear(d_model * 2, d_model),
         )
+        half_dim = d_model // 2
+        emb_scale = math.log(10000.0) / max(half_dim - 1, 1)
+        freqs = torch.exp(torch.arange(half_dim, dtype=torch.float32) * (-emb_scale))
+        self.register_buffer("_freqs", freqs.unsqueeze(0), persistent=False)
 
     def forward(self, timesteps: torch.Tensor) -> torch.Tensor:
-        half_dim = self.d_model // 2
-        emb_scale = math.log(10000.0) / max(half_dim - 1, 1)
-        freqs = torch.exp(
-            torch.arange(half_dim, device=timesteps.device, dtype=torch.float32) * (-emb_scale)
-        )
-        args = timesteps.float().unsqueeze(-1) * freqs.unsqueeze(0)
+        args = timesteps.float().unsqueeze(-1) * self._freqs
         emb = torch.cat([torch.sin(args), torch.cos(args)], dim=-1)
         if self.d_model % 2 == 1:
             emb = F.pad(emb, (0, 1))

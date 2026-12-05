@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -400,6 +402,50 @@ def apply_dihedral_transform(
     return pts, corner_idx, next_corner_idx
 
 
+def precompute_dihedral_variants(
+    coords: np.ndarray,
+    manifest: Sequence[ElementManifestItem],
+) -> np.ndarray:
+    """Precompute all 8 canonical CCW dihedral symmetries into a [8, M, 2] float32 array.
+
+    Bit-for-bit identical to `apply_dihedral_transform(coords, manifest, v & 3, bool(v >> 2))`
+    for v in 0..7, shared copy-on-write across forked DataLoader workers on Linux.
+    """
+    m = len(coords)
+    out = np.empty((8, m, 2), dtype=np.float32)
+    x = coords[:, 0]
+    y = coords[:, 1]
+    rots = (
+        coords,
+        np.stack([-y, x], axis=-1),
+        -coords,
+        np.stack([y, -x], axis=-1),
+    )
+    slices = [(it.start_token, it.end_token) for it in manifest]
+    for v in range(8):
+        k = v & 3
+        flip = bool(v >> 2)
+        pts = rots[k].copy() if flip else rots[k]
+        if flip:
+            pts[:, 0] = -pts[:, 0]
+        dst = out[v]
+        for s, e in slices:
+            poly = pts[s:e]
+            if flip:
+                poly = poly[::-1]
+            py = poly[:, 1]
+            ymin = py.min()
+            cands = np.flatnonzero(py == ymin)
+            idx = int(cands[0]) if len(cands) == 1 else int(cands[int(np.argmin(poly[cands, 0]))])
+            if idx == 0:
+                dst[s:e] = poly
+            else:
+                n = e - s
+                dst[s : s + n - idx] = poly[idx:]
+                dst[s + n - idx : e] = poly[:idx]
+    return out
+
+
 class BucketBatchSampler(Sampler[List[int]]):
     """Randomized length-bucketed batch sampler to eliminate O(M^2) padding waste.
 
@@ -546,7 +592,6 @@ class ResPlanDiffusionDataset(Dataset):
                 "room_items": [it for it in manifest if it.category == "room"],
                 "bnd_items": [it for it in manifest if it.category == "boundary"],
                 "opening_items": [it for it in manifest if it.category == "opening" and it.connected_rooms],
-                "dihedral_cache": [None] * 8,
             }
             if include_metadata:
                 rec["graph"] = expanded["graph"]
@@ -554,12 +599,29 @@ class ResPlanDiffusionDataset(Dataset):
             self.lengths.append(int(expanded["coords"].shape[0]))
         del raw_list
 
+        # Precompute all 8 canonical dihedral variants BEFORE DataLoader forks so all
+        # workers share the read-only arrays via copy-on-write with zero cold cache misses.
+        if self.is_train and self.cfg.random_dihedral and self._records:
+            def _fill_dihedral(rec_item: Dict[str, Any]) -> None:
+                rec_item["dihedral_coords"] = precompute_dihedral_variants(
+                    rec_item["coords"], rec_item["manifest"]
+                )
+
+            if len(self._records) >= 256:
+                try:
+                    n_threads = min(8, max(2, len(os.sched_getaffinity(0))))
+                except AttributeError:
+                    n_threads = min(8, max(2, os.cpu_count() or 2))
+                with ThreadPoolExecutor(max_workers=n_threads) as pool:
+                    list(pool.map(_fill_dihedral, self._records))
+            else:
+                for rec_item in self._records:
+                    _fill_dihedral(rec_item)
+
     def __len__(self) -> int:
         return len(self._records)
 
     def _get_rng(self) -> np.random.Generator:
-        import os
-
         pid = os.getpid()
         if self._rng is None or self._rng_pid != pid:
             self._rng_pid = pid
@@ -592,21 +654,16 @@ class ResPlanDiffusionDataset(Dataset):
             elem_adj = elem_adj[inv_perm][:, inv_perm]
             elem_etype = elem_etype[inv_perm][:, inv_perm]
 
-        # 1. Optional random dihedral augmentation during training (lazy-cached across the 8 variants)
+        # 1. Optional random dihedral augmentation during training (O(1) lookup from pre-fork cache)
         if self.is_train and self.cfg.random_dihedral:
             variant = int(rng.integers(0, 8))
-            cached_coords = rec["dihedral_cache"][variant]
-            if cached_coords is None:
-                if variant == 0:
-                    cached_coords = coords
-                else:
-                    k_rot = variant & 3
-                    flip_x = bool(variant >> 2)
-                    cached_coords, _, _ = apply_dihedral_transform(
-                        coords, manifest, k_rot90=k_rot, flip_x=flip_x
-                    )
-                rec["dihedral_cache"][variant] = cached_coords
-            coords = cached_coords
+            dihedral_coords = rec.get("dihedral_coords")
+            if dihedral_coords is not None:
+                coords = dihedral_coords[variant]
+            else:
+                coords, _, _ = apply_dihedral_transform(
+                    coords, manifest, k_rot90=variant & 3, flip_x=bool(variant >> 2)
+                )
 
         # 2. Heuristic conditional masking (Section 3.4.3 of ConDiffPlan)
         fixed_mask = np.zeros(len(coords), dtype=bool)

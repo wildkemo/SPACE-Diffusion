@@ -53,11 +53,13 @@ class ConDiffPlanBlock(nn.Module):
         room_mask: torch.Tensor,
         rel_mask: torch.Tensor,
         rel_edge_type: torch.Tensor,
-        precomputed_masks: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        precomputed_masks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        pad_mask_f: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
             self.adaLN_modulation(t_emb).chunk(6, dim=-1)
         )
+        pf = pad_mask_f if pad_mask_f is not None else padding_mask.unsqueeze(-1).to(x.dtype)
         h_attn = self.attn(
             _modulate(self.norm1(x), shift_msa, scale_msa),
             padding_mask=padding_mask,
@@ -65,11 +67,12 @@ class ConDiffPlanBlock(nn.Module):
             rel_mask=rel_mask,
             rel_edge_type=rel_edge_type,
             precomputed_masks=precomputed_masks,
+            pad_mask_f=pf,
         )
         x = x + gate_msa.unsqueeze(1) * h_attn
         h_ffn = self.ffn(_modulate(self.norm2(x), shift_mlp, scale_mlp))
         x = x + gate_mlp.unsqueeze(1) * h_ffn
-        return x * padding_mask.unsqueeze(-1).to(x.dtype)
+        return x * pf
 
 
 class ConDiffPlanTransformer(nn.Module):
@@ -123,7 +126,8 @@ class ConDiffPlanTransformer(nn.Module):
         room_mask: torch.Tensor,
         rel_mask: torch.Tensor,
         rel_edge_type: torch.Tensor,
-        precomputed_masks: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        precomputed_masks: Tuple[torch.Tensor, torch.Tensor],
+        pad_mask_f: torch.Tensor,
     ) -> torch.Tensor:
         if self.training and self.cfg.grad_checkpointing:
             return grad_checkpoint(
@@ -135,6 +139,7 @@ class ConDiffPlanTransformer(nn.Module):
                 rel_mask,
                 rel_edge_type,
                 precomputed_masks,
+                pad_mask_f,
                 use_reentrant=False,
             )
         return blk(
@@ -145,6 +150,7 @@ class ConDiffPlanTransformer(nn.Module):
             rel_mask=rel_mask,
             rel_edge_type=rel_edge_type,
             precomputed_masks=precomputed_masks,
+            pad_mask_f=pad_mask_f,
         )
 
     def forward(
@@ -156,7 +162,6 @@ class ConDiffPlanTransformer(nn.Module):
         """Continuous denoising branch: predict noise epsilon_theta(P^t_{i,j}, t) of shape [B, M, 2]."""
         padding_mask = batch["padding_mask"]
         room_mask, rel_mask, rel_edge_type = materialize_attention_masks_gpu(batch)
-        precomputed_masks = prepare_tri_branch_masks(padding_mask, room_mask, rel_mask)
 
         x = self.corner_embed(
             coords_t=coords_t,
@@ -169,6 +174,9 @@ class ConDiffPlanTransformer(nn.Module):
             has_area=batch["has_area"],
         )
         t_emb = self.time_embed(timesteps)
+        edge_ids = rel_edge_type if rel_edge_type.dtype == torch.long else rel_edge_type.long()
+        precomputed_masks = prepare_tri_branch_masks(padding_mask, room_mask, rel_mask, dtype=x.dtype)
+        pad_mask_f = padding_mask.unsqueeze(-1).to(x.dtype)
 
         for blk in self.blocks:
             x = self._run_block(
@@ -178,8 +186,9 @@ class ConDiffPlanTransformer(nn.Module):
                 padding_mask=padding_mask,
                 room_mask=room_mask,
                 rel_mask=rel_mask,
-                rel_edge_type=rel_edge_type,
+                rel_edge_type=edge_ids,
                 precomputed_masks=precomputed_masks,
+                pad_mask_f=pad_mask_f,
             )
 
         shift_f, scale_f = self.final_adaLN(t_emb).chunk(2, dim=-1)
@@ -199,7 +208,6 @@ class ConDiffPlanTransformer(nn.Module):
 
         padding_mask = batch["padding_mask"]
         room_mask, rel_mask, rel_edge_type = materialize_attention_masks_gpu(batch)
-        precomputed_masks = prepare_tri_branch_masks(padding_mask, room_mask, rel_mask)
 
         x = self.discrete_embed(
             coords_0=coords_0,
@@ -214,6 +222,9 @@ class ConDiffPlanTransformer(nn.Module):
         # Detach shared timestep embedding so sparse low-t discrete gradients never destabilize
         # the continuous branch's time_embed MLP (discrete blocks have their own AdaLN MLPs).
         t_emb = self.time_embed(timesteps).detach()
+        edge_ids = rel_edge_type if rel_edge_type.dtype == torch.long else rel_edge_type.long()
+        precomputed_masks = prepare_tri_branch_masks(padding_mask, room_mask, rel_mask, dtype=x.dtype)
+        pad_mask_f = padding_mask.unsqueeze(-1).to(x.dtype)
 
         for blk in self.discrete_blocks:
             x = self._run_block(
@@ -223,8 +234,9 @@ class ConDiffPlanTransformer(nn.Module):
                 padding_mask=padding_mask,
                 room_mask=room_mask,
                 rel_mask=rel_mask,
-                rel_edge_type=rel_edge_type,
+                rel_edge_type=edge_ids,
                 precomputed_masks=precomputed_masks,
+                pad_mask_f=pad_mask_f,
             )
 
         assert self.discrete_final_adaLN is not None

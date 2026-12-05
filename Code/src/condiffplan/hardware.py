@@ -114,15 +114,18 @@ def resolve_micro_batch_size(
 
 
 def resolve_num_workers(requested: int, device_type: str) -> int:
-    """Resolve DataLoader worker count for zero GPU idle time without Windows spawn thrashing."""
+    """Resolve DataLoader worker count using container-accessible CPU affinity when available."""
     if device_type != "cuda":
         return 0
     if requested >= 0:
         return int(requested)
     if os.name == "nt":
         return 0
-    cpu_cnt = os.cpu_count() or 2
-    return min(8, max(2, cpu_cnt // 2))
+    try:
+        cpu_cnt = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cpu_cnt = os.cpu_count() or 2
+    return min(8, max(2, cpu_cnt // 2), max(1, cpu_cnt))
 
 
 def configure_hardware(

@@ -22,22 +22,34 @@ def prepare_tri_branch_masks(
     padding_mask: torch.Tensor,
     room_mask: torch.Tensor,
     rel_mask: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Precompute boolean SDPA attention masks once per forward pass across all layers.
+    dtype: Optional[torch.dtype] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Precompute contiguous additive float SDPA attention masks once per forward pass.
+
+    Packing Global + Room into a single `[2*B, 1, M, M]` float mask (0.0 allowed, -inf masked)
+    lets PyTorch CUDA SDPA dispatch fused Memory-Efficient / cuDNN kernels instead of falling
+    back to the unfused Math backend on boolean masks, while halving Global+Room kernel launches.
 
     Returns:
-        global_allow: [B, 1, M, M] bool (True = attend)
-        room_allow:   [B, 1, M, M] bool (True = attend)
-        rel_allow:    [B, 1, M, M] bool (True = attend)
+        gr_bias:       [2*B, 1, M, M] additive float mask (first B = Global, next B = Room)
+        rel_mask_bias: [B, 1, M, M] additive float mask for Relational attention
     """
     bsz, seqlen = padding_mask.shape
+    mask_dtype = dtype if dtype is not None else torch.float32
     diag = torch.eye(seqlen, device=padding_mask.device, dtype=torch.bool).unsqueeze(0)  # [1, M, M]
 
     valid_keys = padding_mask.unsqueeze(1)  # [B, 1, M]
-    global_allow = (valid_keys.expand(bsz, seqlen, seqlen) | diag).unsqueeze(1)
-    room_allow = ((room_mask & valid_keys) | diag).unsqueeze(1)
-    rel_allow = ((rel_mask & valid_keys) | diag).unsqueeze(1)
-    return global_allow, room_allow, rel_allow
+    global_allow = valid_keys.expand(bsz, seqlen, seqlen) | diag
+    room_allow = (room_mask & valid_keys) | diag
+    rel_allow = (rel_mask & valid_keys) | diag
+
+    gr_allow = torch.cat([global_allow, room_allow], dim=0).unsqueeze(1)  # [2*B, 1, M, M]
+    gr_bias = torch.zeros(gr_allow.shape, device=padding_mask.device, dtype=mask_dtype)
+    gr_bias = gr_bias.masked_fill(~gr_allow, float("-inf"))
+
+    rel_mask_bias = torch.zeros((bsz, 1, seqlen, seqlen), device=padding_mask.device, dtype=mask_dtype)
+    rel_mask_bias = rel_mask_bias.masked_fill(~rel_allow.unsqueeze(1), float("-inf"))
+    return gr_bias, rel_mask_bias
 
 
 class TriBranchAttention(nn.Module):
@@ -100,7 +112,8 @@ class TriBranchAttention(nn.Module):
         room_mask: torch.Tensor,
         rel_mask: torch.Tensor,
         rel_edge_type: torch.Tensor,
-        precomputed_masks: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        precomputed_masks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        pad_mask_f: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Compute summed Global + Room-wise + Relational self-attention.
 
@@ -110,38 +123,47 @@ class TriBranchAttention(nn.Module):
             room_mask: [B, M, M] bool (True = same element)
             rel_mask: [B, M, M] bool (True = connected in graph)
             rel_edge_type: [B, M, M] uint8 or long (relational edge type ID in 0..7)
-            precomputed_masks: optional (global_allow, room_allow, rel_allow) boolean masks
+            precomputed_masks: optional (gr_bias, rel_mask_bias) additive float masks
+            pad_mask_f: optional pre-cast [B, M, 1] padding mask matching x.dtype
         """
         bsz, seqlen, _ = x.shape
         dtype = x.dtype
 
         if precomputed_masks is not None:
-            global_allow, room_allow, rel_allow = precomputed_masks
+            gr_bias, rel_mask_bias = precomputed_masks
         else:
-            global_allow, room_allow, rel_allow = prepare_tri_branch_masks(
+            gr_bias, rel_mask_bias = prepare_tri_branch_masks(
                 padding_mask=padding_mask,
                 room_mask=room_mask,
                 rel_mask=rel_mask,
+                dtype=dtype,
             )
 
-        # Relational attention bias with learnable typed-edge embedding: [B, H, M, M]
+        # Cast the tiny [8, H] edge_bias table to dtype BEFORE indexing [B, M, M] (halves memory traffic)
         edge_ids = rel_edge_type if rel_edge_type.dtype == torch.long else rel_edge_type.long()
-        eb = self.edge_bias(edge_ids).permute(0, 3, 1, 2).to(dtype)
-        rel_bias = eb.masked_fill(~rel_allow, float("-inf"))
+        eb = F.embedding(edge_ids, self.edge_bias.weight.to(dtype)).permute(0, 3, 1, 2)
+        rel_bias = eb + rel_mask_bias
 
         drop_p = self.dropout_p if self.training else 0.0
 
-        # Single fused projection -> [9, B, H, M, D_h]
-        qkv = self.qkv_all(x).view(bsz, seqlen, 9, self.n_heads, self.head_dim)
-        qkv = qkv.permute(2, 0, 3, 1, 4)
-        qg, kg, vg, qr, kr, vr, qrel, krel, vrel = qkv.unbind(dim=0)
+        # Single fused projection -> [B, M, 3 branches (G, R, Rel), 3 (Q, K, V), H, D_h]
+        qkv = self.qkv_all(x).view(bsz, seqlen, 3, 3, self.n_heads, self.head_dim)
 
-        out_global = F.scaled_dot_product_attention(qg, kg, vg, attn_mask=global_allow, dropout_p=drop_p)
-        out_room = F.scaled_dot_product_attention(qr, kr, vr, attn_mask=room_allow, dropout_p=drop_p)
+        # Pack Global + Room into one fused Memory-Efficient / cuDNN SDPA call over [2*B, H, M, D_h]
+        qkv_gr = qkv[:, :, :2].permute(3, 2, 0, 4, 1, 5).reshape(
+            3, 2 * bsz, self.n_heads, seqlen, self.head_dim
+        )
+        q_gr, k_gr, v_gr = qkv_gr.unbind(dim=0)
+        out_gr = F.scaled_dot_product_attention(q_gr, k_gr, v_gr, attn_mask=gr_bias, dropout_p=drop_p)
+        out_g_plus_r = out_gr.view(2, bsz, self.n_heads, seqlen, self.head_dim).sum(dim=0)
+
+        # Relational branch with learnable typed-edge bias
+        qrel, krel, vrel = qkv[:, :, 2].permute(2, 0, 3, 1, 4).unbind(dim=0)
         out_rel = F.scaled_dot_product_attention(qrel, krel, vrel, attn_mask=rel_bias, dropout_p=drop_p)
 
         # Sum the results of the three attentions (Section 3.4.3)
-        merged = (out_global + out_room + out_rel).transpose(1, 2).contiguous().view(bsz, seqlen, self.d_model)
+        merged = (out_g_plus_r + out_rel).transpose(1, 2).contiguous().view(bsz, seqlen, self.d_model)
         out = self.resid_dropout(self.out_proj(merged))
         # Mask out padded positions
-        return out * padding_mask.unsqueeze(-1).to(dtype)
+        pf = pad_mask_f if pad_mask_f is not None else padding_mask.unsqueeze(-1).to(dtype)
+        return out * pf

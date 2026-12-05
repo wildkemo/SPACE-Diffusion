@@ -173,7 +173,8 @@ class ConditionalGaussianDiffusion(nn.Module):
                     * pad_sub.unsqueeze(-1).to(x_0_cont.dtype)
                 ).detach()
 
-                pred_bits = model.forward_discrete(x_0_cont, t_sub, batch_sub)  # type: ignore[operator]
+                disc_fn = getattr(model, "_compiled_forward_discrete", None) or model.forward_discrete
+                pred_bits = disc_fn(x_0_cont, t_sub, batch_sub)  # type: ignore[operator]
                 gt_bits = coords_to_bits(x_0_sub, num_bits=num_bits).to(pred_bits.dtype)
 
                 active_sub = ((~fixed_sub) & pad_sub).unsqueeze(-1).to(pred_bits.dtype)
@@ -211,7 +212,8 @@ class ConditionalGaussianDiffusion(nn.Module):
 
         enable_discrete, num_bits = _discrete_settings(model)
         if enable_discrete and t_index < self.cfg.discrete_sample_t:
-            pred_bits = model.forward_discrete(x_0_pred, t, batch)  # type: ignore[operator]
+            disc_fn = getattr(model, "_compiled_forward_discrete", None) or model.forward_discrete
+            pred_bits = disc_fn(x_0_pred, t, batch)  # type: ignore[operator]
             x_0_disc = bits_to_coords(pred_bits, num_bits=num_bits).to(x_0_pred.dtype)
             x_0_pred = torch.where(fixed_mask, x_fixed, x_0_disc) * padding_mask
 
