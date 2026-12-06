@@ -42,7 +42,8 @@ data_cache/
 *.pkl
 
 # Model checkpoints, logs & outputs
-checkpoints/
+checkpoints/*
+!checkpoints/best.pt
 runs/
 outputs/
 wandb/
@@ -51,11 +52,14 @@ wandb/
 *.ckpt
 *.npz
 *.safetensors
+!Code/checkpoints/best.pt
+!checkpoints/best.pt
 
 # Generated figures / exports in working dirs
 Code/outputs/
 Code/runs/
-Code/checkpoints/
+Code/checkpoints/*
+!Code/checkpoints/best.pt
 
 # Jupyter Notebook
 .ipynb_checkpoints/

@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 from shapely.geometry import LineString, MultiLineString, MultiPolygon, Polygon, box
+from shapely.ops import unary_union
 from shapely.validation import make_valid
 from tqdm import tqdm
 
@@ -130,6 +131,78 @@ def _contact_score(opening_poly: Polygon, room_poly: Polygon, buf: float) -> flo
         return float(opening_poly.boundary.intersection(room_poly.buffer(buf * 0.6)).length)
     except Exception:
         return 0.0
+
+
+def _largest_valid_polygon(geom: Any, fallback: Polygon) -> Polygon:
+    if geom is None or getattr(geom, "is_empty", True):
+        return fallback
+    g = geom if getattr(geom, "is_valid", False) else make_valid(geom)
+    if isinstance(g, Polygon) and not g.is_empty:
+        return g
+    if hasattr(g, "geoms"):
+        polys = [p for p in g.geoms if isinstance(p, Polygon) and not p.is_empty]
+        if polys:
+            return max(polys, key=lambda p: p.area)
+    return fallback
+
+
+def merge_interior_room_gaps(
+    room_polys: Dict[str, Polygon],
+    room_types: Dict[str, str],
+    main_inner: Optional[Polygon],
+    wall_depth: float = 4.0,
+) -> Dict[str, Polygon]:
+    """ConDiffPlan Stage-2 Gap Removal: expand interior rooms symmetrically to shared wall centerlines.
+
+    In raw ResPlan, ~90% of adjacent interior room pairs are separated by a physical wall band
+    (`wall_depth` ~ 2.4-6.8 px). Growing each interior room in two symmetric mitered half-steps
+    clipped to `main_inner` (while blocking invasions into other rooms) merges interior wall gaps
+    into clean shared walls (`x_A == x_B`) without introducing room overlaps. Balconies remain
+    untouched outside `main_inner`.
+    """
+    if main_inner is None or main_inner.is_empty:
+        return room_polys
+
+    interior_ids = [rid for rid in room_polys if room_types.get(rid) != "balcony"]
+    if len(interior_ids) <= 1:
+        return room_polys
+
+    inner_clean = _largest_valid_polygon(main_inner, main_inner)
+    half_wd = max(float(wall_depth) * 0.55, 1.5)
+
+    # Compact non-living rooms get priority first; living room (corridor/hub) absorbs irregular junctions
+    order = sorted(
+        interior_ids,
+        key=lambda r: (1 if room_types.get(r) == "living" else 0, room_polys[r].area),
+    )
+
+    curr: Dict[str, Polygon] = {}
+    for rid in interior_ids:
+        p = _largest_valid_polygon(room_polys[rid], room_polys[rid])
+        # Pre-simplify tiny near-zero segments to avoid miter-buffer numerical warnings
+        p_s = _largest_valid_polygon(p.simplify(0.05, preserve_topology=True), p)
+        curr[rid] = p_s
+
+    for step_frac in (0.55, 0.55):
+        step_d = half_wd * step_frac
+        for rid in order:
+            others = [curr[o] for o in interior_ids if o != rid]
+            blockers = unary_union(others) if others else Polygon()
+            try:
+                grown = curr[rid].buffer(step_d, join_style=2, mitre_limit=2.0)
+                if not grown.is_valid:
+                    grown = make_valid(grown)
+                grown = grown.intersection(inner_clean).difference(blockers)
+            except Exception:
+                continue
+            cand = _largest_valid_polygon(grown, curr[rid])
+            if cand.is_valid and not cand.is_empty and cand.area >= curr[rid].area * 0.95:
+                curr[rid] = cand
+
+    out = dict(room_polys)
+    for rid in interior_ids:
+        out[rid] = curr[rid]
+    return out
 
 
 def resplan_to_floorplan_graph(plan: Dict[str, Any], cfg: Optional[DataConfig] = None) -> FloorplanGraph:
@@ -321,7 +394,17 @@ def resplan_to_floorplan_graph(plan: Dict[str, Any], cfg: Optional[DataConfig] =
             else:
                 ext_win_by_room[r1].append(w_coords)
 
-    # 6. Respect max_elements budget (boundary + rooms + openings <= cfg.max_elements)
+    # 6. Optional ConDiffPlan Stage-2 Gap Removal: merge interior wall gaps into shared walls
+    geom_room_polys = room_polys
+    if cfg.merge_wall_gaps and main_inner is not None:
+        geom_room_polys = merge_interior_room_gaps(
+            room_polys=room_polys,
+            room_types=room_types,
+            main_inner=main_inner,
+            wall_depth=float(plan.get("wall_depth") or 4.0),
+        )
+
+    # 7. Simplify polygons and collect normalized coordinates
     bnd_coords = (
         simplify_polygon_ccw(
             main_inner,
@@ -339,7 +422,7 @@ def resplan_to_floorplan_graph(plan: Dict[str, Any], cfg: Optional[DataConfig] =
     raw_nodes: List[RoomNode] = []
     for rid in room_ids:
         rcoords = simplify_polygon_ccw(
-            room_polys[rid],
+            geom_room_polys[rid],
             base_tol=cfg.simplify_tolerance,
             max_corners=cfg.max_corners_per_elem,
         )
@@ -351,7 +434,7 @@ def resplan_to_floorplan_graph(plan: Dict[str, Any], cfg: Optional[DataConfig] =
         if ew_list:
             all_point_arrays.extend(ew_list)
 
-        norm_area = float(np.clip(np.sqrt(room_polys[rid].area / plan_area), 0.01, 1.0))
+        norm_area = float(np.clip(np.sqrt(geom_room_polys[rid].area / plan_area), 0.01, 1.0))
         raw_nodes.append(
             RoomNode(
                 id=rid,
@@ -533,6 +616,11 @@ def main() -> None:
     parser.add_argument("--tol", type=float, default=1.0, help="Base Shapely simplify tolerance")
     parser.add_argument("--limit", type=int, default=None, help="Optional limit per split for quick runs")
     parser.add_argument("--include-augmented", action="store_true", help="Also preprocess augmented split")
+    parser.add_argument(
+        "--no-merge-wall-gaps",
+        action="store_true",
+        help="Disable Stage-2 wall-gap removal (keep raw ResPlan interior wall gaps)",
+    )
     args = parser.parse_args()
 
     cfg = DataConfig(
@@ -541,6 +629,7 @@ def main() -> None:
         cache_dir=args.cache_dir,
         simplify_tolerance=args.tol,
         include_augmented_split=args.include_augmented,
+        merge_wall_gaps=not args.no_merge_wall_gaps,
     )
     paths = preprocess_resplan_splits(cfg=cfg, limit_per_split=args.limit, show_progress=True)
     for k, p in paths.items():

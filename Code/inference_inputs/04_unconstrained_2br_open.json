@@ -1,0 +1,53 @@
+{
+  "plan_id": "04_unconstrained_2br_open",
+  "boundary": {
+    "is_fixed": false,
+    "num_corners": 10
+  },
+  "nodes": [
+    {
+      "id": "living_0",
+      "type": "living",
+      "area_ratio": 0.36,
+      "has_front_door": true,
+      "num_exterior_windows": 2
+    },
+    {
+      "id": "kitchen_0",
+      "type": "kitchen",
+      "area_ratio": 0.10,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bedroom_0",
+      "type": "bedroom",
+      "area_ratio": 0.18,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bedroom_1",
+      "type": "bedroom",
+      "area_ratio": 0.16,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bathroom_0",
+      "type": "bathroom",
+      "area_ratio": 0.05,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "balcony_0",
+      "type": "balcony",
+      "area_ratio": 0.06,
+      "num_exterior_windows": 0
+    }
+  ],
+  "edges": [
+    {"source": "living_0", "target": "kitchen_0", "type": "adjacency"},
+    {"source": "living_0", "target": "bedroom_0", "type": "via_door"},
+    {"source": "living_0", "target": "bedroom_1", "type": "via_door"},
+    {"source": "living_0", "target": "bathroom_0", "type": "via_door"},
+    {"source": "living_0", "target": "balcony_0", "type": "via_door"}
+  ]
+}

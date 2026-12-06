@@ -86,6 +86,7 @@ class DataConfig:
     p_fix_rooms: float = 0.5
     p_condition_area: float = 0.5
     random_dihedral: bool = True
+    merge_wall_gaps: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -155,6 +156,11 @@ class DiffusionConfig:
     discrete_train_t: int = 32
     discrete_sample_t: int = 32
     discrete_loss_weight: float = 1.0
+    geom_loss_t: int = 200
+    overlap_loss_weight: float = 0.5
+    ortho_loss_weight: float = 0.1
+    shared_wall_loss_weight: float = 0.25
+    boundary_loss_weight: float = 0.25
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

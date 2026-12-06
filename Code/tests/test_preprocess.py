@@ -92,3 +92,32 @@ def test_preprocess_real_resplan_records() -> None:
     stats = compute_corner_stats(graphs)
     assert "living" in stats and "boundary" in stats and "door" in stats
     assert stats["door"] == {4: sum(stats["door"].values())}
+
+
+@pytest.mark.skipif(not RESPLAN_PKL.exists(), reason="Dataset/ResPlan.pkl not found")
+def test_stage2_wall_gap_merging_increases_occupancy_without_overlap() -> None:
+    from condiffplan.postprocess import tokens_to_vector_floorplan
+
+    with open(RESPLAN_PKL, "rb") as f:
+        plans = pickle.load(f)[:15]
+
+    cfg_raw = DataConfig(merge_wall_gaps=False)
+    cfg_merged = DataConfig(merge_wall_gaps=True)
+
+    or_raw, or_merged, ov_merged, val_merged = [], [], [], []
+    for p in plans:
+        fg_raw = resplan_to_floorplan_graph(p, cfg=cfg_raw)
+        tok_raw = expand_graph_to_tokens(fg_raw)
+        vp_raw = tokens_to_vector_floorplan(tok_raw["coords"], tok_raw["manifest"], tok_raw["graph"])
+        or_raw.append(vp_raw.metrics["occupancy_ratio"])
+
+        fg_m = resplan_to_floorplan_graph(p, cfg=cfg_merged)
+        tok_m = expand_graph_to_tokens(fg_m)
+        vp_m = tokens_to_vector_floorplan(tok_m["coords"], tok_m["manifest"], tok_m["graph"])
+        or_merged.append(vp_m.metrics["occupancy_ratio"])
+        ov_merged.append(vp_m.metrics["overlap_ratio"])
+        val_merged.append(vp_m.metrics["valid_polygon_rate"])
+
+    assert float(np.mean(or_merged)) > float(np.mean(or_raw))
+    assert float(np.mean(ov_merged)) < 0.015
+    assert float(np.mean(val_merged)) > 0.98

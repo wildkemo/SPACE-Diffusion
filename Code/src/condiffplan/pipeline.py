@@ -18,7 +18,11 @@ from condiffplan.data.dataset import (
 )
 from condiffplan.model.diffusion import ConditionalGaussianDiffusion
 from condiffplan.model.transformer import ConDiffPlanTransformer
-from condiffplan.postprocess import select_best_candidate, tokens_to_vector_floorplan
+from condiffplan.postprocess import (
+    cleanup_vector_floorplan,
+    select_best_candidate,
+    tokens_to_vector_floorplan,
+)
 from condiffplan.schema import FloorplanGraph, VectorFloorplan
 
 
@@ -135,17 +139,22 @@ class ConDiffPlanPipeline:
         eta: float = 0.0,
         seed: Optional[int] = None,
         return_all_candidates: bool = False,
+        cleanup: bool = True,
+        snap_shared_walls: bool = True,
+        resolve_overlaps: bool = True,
     ) -> Union[VectorFloorplan, List[VectorFloorplan]]:
         """Generate vector floorplan coordinates from a room-only connection graph.
 
         Args:
             graph: Input room-only FloorplanGraph with room attributes and typed edges.
             num_candidates: Number of parallel candidates N for Multi-Candidate Selection (default 10).
-            sampler: 'ddim' (fast strided sampling) or 'ddpm' (full 1000-step sampling).
-            num_steps: Number of denoising steps when sampler == 'ddim'.
+            sampler: 'ddim' (fast strided sampling + dense discrete tail) or 'ddpm' (full 1000-step sampling).
+            num_steps: Number of coarse denoising steps when sampler == 'ddim'.
             eta: DDIM stochasticity parameter in [0, 1].
             seed: Optional random seed for deterministic generation.
             return_all_candidates: If True, return all N candidates sorted best-first.
+            cleanup: If True, apply non-destructive orthogonal snapping, micro-notch pruning,
+                and opening rectification (always preserving 0.0 drift on fixed elements).
         """
         n_cand = max(1, int(num_candidates))
         rng = np.random.default_rng(seed)
@@ -197,8 +206,14 @@ class ConDiffPlanPipeline:
                 coords_norm=sampled_np[i, :m_i],
                 manifest=manifest_i,
                 graph=graph_i,
-                compute_metrics=True,
+                compute_metrics=not cleanup,
             )
+            if cleanup:
+                vplan = cleanup_vector_floorplan(
+                    vplan,
+                    snap_shared_walls=snap_shared_walls,
+                    resolve_overlaps=resolve_overlaps,
+                )
             candidates.append(vplan)
 
         if return_all_candidates:

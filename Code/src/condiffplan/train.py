@@ -1046,6 +1046,17 @@ def main() -> None:
     parser.add_argument("--discrete-train-t", type=int, default=32, help="Train discrete branch on t < this value")
     parser.add_argument("--discrete-sample-t", type=int, default=32, help="Use discrete branch in sampling on t < this value")
     parser.add_argument(
+        "--no-merge-wall-gaps",
+        action="store_true",
+        help="Disable Stage-2 wall-gap merging during preprocessing",
+    )
+    parser.add_argument(
+        "--geom-loss-weight",
+        type=float,
+        default=1.0,
+        help="Global scale multiplier for geometric auxiliary losses (0.0 disables)",
+    )
+    parser.add_argument(
         "--early-stop-patience",
         type=int,
         default=0,
@@ -1130,15 +1141,22 @@ def main() -> None:
         data_path=args.data,
         split_path=args.split,
         cache_dir=args.cache_dir,
+        merge_wall_gaps=not args.no_merge_wall_gaps,
     )
     model_cfg = ModelConfig.preset(args.preset)
     model_cfg.enable_discrete = not args.no_discrete
     model_cfg.discrete_num_bits = args.discrete_bits
     model_cfg.grad_checkpointing = args.grad_checkpointing
+    g_scale = max(float(args.geom_loss_weight), 0.0)
+    base_diff = DiffusionConfig()
     diff_cfg = DiffusionConfig(
         num_timesteps=args.timesteps,
         discrete_train_t=args.discrete_train_t,
         discrete_sample_t=args.discrete_sample_t,
+        overlap_loss_weight=base_diff.overlap_loss_weight * g_scale,
+        ortho_loss_weight=base_diff.ortho_loss_weight * g_scale,
+        shared_wall_loss_weight=base_diff.shared_wall_loss_weight * g_scale,
+        boundary_loss_weight=base_diff.boundary_loss_weight * g_scale,
     )
     train_cfg = TrainConfig(
         batch_size=args.batch_size,

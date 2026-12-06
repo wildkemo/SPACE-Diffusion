@@ -1,0 +1,77 @@
+{
+  "plan_id": "03_modern_3br_stepped",
+  "boundary": {
+    "is_fixed": true,
+    "coords": [
+      [0.0, 0.0],
+      [14.0, 0.0],
+      [14.0, 7.0],
+      [11.0, 7.0],
+      [11.0, 11.0],
+      [3.0, 11.0],
+      [3.0, 8.0],
+      [0.0, 8.0]
+    ]
+  },
+  "nodes": [
+    {
+      "id": "living_0",
+      "type": "living",
+      "area_sqm": 44.0,
+      "has_front_door": true,
+      "num_exterior_windows": 2
+    },
+    {
+      "id": "kitchen_0",
+      "type": "kitchen",
+      "area_sqm": 13.0,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bedroom_0",
+      "type": "bedroom",
+      "area_sqm": 20.0,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bedroom_1",
+      "type": "bedroom",
+      "area_sqm": 17.0,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bedroom_2",
+      "type": "bedroom",
+      "area_sqm": 15.0,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bathroom_0",
+      "type": "bathroom",
+      "area_sqm": 6.0,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bathroom_1",
+      "type": "bathroom",
+      "area_sqm": 6.0,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "balcony_0",
+      "type": "balcony",
+      "area_sqm": 9.0,
+      "num_exterior_windows": 0
+    }
+  ],
+  "edges": [
+    {"source": "living_0", "target": "kitchen_0", "type": "adjacency"},
+    {"source": "living_0", "target": "bedroom_0", "type": "via_door"},
+    {"source": "living_0", "target": "bedroom_1", "type": "via_door"},
+    {"source": "living_0", "target": "bedroom_2", "type": "via_door"},
+    {"source": "bedroom_0", "target": "bathroom_0", "type": "via_door"},
+    {"source": "living_0", "target": "bathroom_1", "type": "via_door"},
+    {"source": "living_0", "target": "balcony_0", "type": "via_door"},
+    {"source": "bedroom_0", "target": "balcony_0", "type": "via_window"}
+  ]
+}

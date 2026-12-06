@@ -25,7 +25,8 @@ from condiffplan.schema import VectorFloorplan
 
 CATEGORY_COLORS: Dict[str, str] = {
     "boundary": "#f7f7f7",
-    "living": "#d9d9d9",
+    "wall": "#2f2f2f",
+    "living": "#e2e2e2",
     "bedroom": "#66c2a5",
     "bathroom": "#fc8d62",
     "kitchen": "#8da0cb",
@@ -33,7 +34,7 @@ CATEGORY_COLORS: Dict[str, str] = {
     "window": "#a6d854",
     "front_door": "#a63603",
     "balcony": "#b3b3b3",
-    "storage": "#FF8C69",
+    "storage": "#e5a07a",
     "stair": "#9e9ac8",
 }
 
@@ -130,6 +131,7 @@ def to_svg(
     path: Optional[Union[str, Path]] = None,
     canvas_size: int = 512,
     padding: int = 24,
+    show_walls: bool = True,
 ) -> str:
     """Export VectorFloorplan to a standalone SVG string (and optionally write to `path`)."""
     elems = plan.all_elements
@@ -168,13 +170,19 @@ def to_svg(
 
     for el in ordered:
         pts_svg = " ".join(f"{_map_pt(float(p[0]), float(p[1]))[0]:.2f},{_map_pt(float(p[0]), float(p[1]))[1]:.2f}" for p in el.coords)
-        fill = CATEGORY_COLORS.get(el.type, "#cccccc")
-        fill_opacity = "0.25" if el.type == "boundary" else "0.85"
-        stroke_dash = ' stroke-dasharray="6,3"' if el.is_fixed else ""
-        stroke_w = "2.2" if el.is_fixed else "1.4"
+        if el.type == "boundary" and show_walls:
+            fill = CATEGORY_COLORS["wall"]
+            fill_opacity = "1.0"
+            stroke_w = "2.4" if el.is_fixed else "1.8"
+            stroke_dash = ""
+        else:
+            fill = CATEGORY_COLORS.get(el.type, "#cccccc")
+            fill_opacity = "0.25" if el.type == "boundary" else "1.0"
+            stroke_dash = ' stroke-dasharray="6,3"' if el.is_fixed else ""
+            stroke_w = "2.2" if el.is_fixed else "1.6"
         lines.append(
             f'  <polygon id="{el.id}" data-type="{el.type}" points="{pts_svg}" '
-            f'fill="{fill}" fill-opacity="{fill_opacity}" stroke="#222222" stroke-width="{stroke_w}"{stroke_dash}/>'
+            f'fill="{fill}" fill-opacity="{fill_opacity}" stroke="#1a1a1a" stroke-width="{stroke_w}"{stroke_dash}/>'
         )
 
     lines.append("</svg>")
@@ -190,10 +198,11 @@ def plot_vector_floorplan(
     plan: VectorFloorplan,
     ax: Optional[plt.Axes] = None,
     show_graph: bool = True,
+    show_walls: bool = True,
     title: Optional[str] = None,
     save_path: Optional[Union[str, Path]] = None,
 ) -> plt.Axes:
-    """Render a VectorFloorplan using Matplotlib with optional connectivity graph overlay."""
+    """Render a VectorFloorplan using Matplotlib with optional wall fill and graph overlay."""
     created_fig = False
     if ax is None:
         fig, ax = plt.subplots(figsize=(7, 7))
@@ -202,17 +211,30 @@ def plot_vector_floorplan(
     present_types: List[str] = []
 
     if plan.boundary is not None:
-        bnd_patch = MplPolygon(
-            plan.boundary.coords,
-            closed=True,
-            facecolor=CATEGORY_COLORS["boundary"],
-            edgecolor="#333333",
-            linewidth=2.0 if plan.boundary.is_fixed else 1.2,
-            linestyle="--" if plan.boundary.is_fixed else "-",
-            alpha=0.35,
-        )
-        ax.add_patch(bnd_patch)
-        present_types.append("boundary")
+        if show_walls:
+            bnd_patch = MplPolygon(
+                plan.boundary.coords,
+                closed=True,
+                facecolor=CATEGORY_COLORS["wall"],
+                edgecolor="#1a1a1a",
+                linewidth=2.2 if plan.boundary.is_fixed else 1.6,
+                linestyle="-",
+                alpha=1.0,
+            )
+            ax.add_patch(bnd_patch)
+            present_types.append("wall")
+        else:
+            bnd_patch = MplPolygon(
+                plan.boundary.coords,
+                closed=True,
+                facecolor=CATEGORY_COLORS["boundary"],
+                edgecolor="#333333",
+                linewidth=2.0 if plan.boundary.is_fixed else 1.2,
+                linestyle="--" if plan.boundary.is_fixed else "-",
+                alpha=0.35,
+            )
+            ax.add_patch(bnd_patch)
+            present_types.append("boundary")
 
     room_centroids: Dict[str, tuple[float, float]] = {}
     for r in plan.rooms:
@@ -221,9 +243,9 @@ def plot_vector_floorplan(
             r.coords,
             closed=True,
             facecolor=color,
-            edgecolor="#111111",
-            linewidth=2.0 if r.is_fixed else 1.0,
-            alpha=0.85,
+            edgecolor="#1a1a1a",
+            linewidth=2.2 if r.is_fixed else (1.6 if show_walls else 0.85),
+            alpha=1.0 if show_walls else 0.85,
         )
         ax.add_patch(patch)
         present_types.append(r.type)
@@ -238,9 +260,9 @@ def plot_vector_floorplan(
             op.coords,
             closed=True,
             facecolor=color,
-            edgecolor="#000000",
-            linewidth=1.0,
-            alpha=0.95,
+            edgecolor="#111111",
+            linewidth=0.9,
+            alpha=1.0,
         )
         ax.add_patch(patch)
         present_types.append(op.type)

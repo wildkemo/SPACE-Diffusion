@@ -1,0 +1,51 @@
+{
+  "plan_id": "01_compact_1br_rect",
+  "boundary": {
+    "is_fixed": true,
+    "coords": [
+      [0.0, 0.0],
+      [10.0, 0.0],
+      [10.0, 8.0],
+      [0.0, 8.0]
+    ]
+  },
+  "nodes": [
+    {
+      "id": "living_0",
+      "type": "living",
+      "area_sqm": 34.0,
+      "has_front_door": true,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "kitchen_0",
+      "type": "kitchen",
+      "area_sqm": 12.0,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bedroom_0",
+      "type": "bedroom",
+      "area_sqm": 22.0,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bathroom_0",
+      "type": "bathroom",
+      "area_sqm": 8.0,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "balcony_0",
+      "type": "balcony",
+      "area_sqm": 7.0,
+      "num_exterior_windows": 0
+    }
+  ],
+  "edges": [
+    {"source": "living_0", "target": "kitchen_0", "type": "adjacency"},
+    {"source": "living_0", "target": "bedroom_0", "type": "via_door"},
+    {"source": "living_0", "target": "bathroom_0", "type": "via_door"},
+    {"source": "living_0", "target": "balcony_0", "type": "via_door"}
+  ]
+}

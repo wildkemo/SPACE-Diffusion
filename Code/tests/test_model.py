@@ -556,3 +556,33 @@ def test_precompute_dihedral_variants_exact_match() -> None:
     for v in range(8):
         ref, _, _ = apply_dihedral_transform(tok["coords"], tok["manifest"], v & 3, bool(v >> 2))
         assert np.array_equal(pre[v], ref), f"Mismatch on dihedral variant {v}"
+
+
+def test_geometric_auxiliary_losses_zero_at_gt_and_repel_overlaps_and_double_walls() -> None:
+    g = _make_synthetic_graphs()[0]
+    ds = ResPlanDiffusionDataset([g], is_train=False)
+    batch = collate_floorplans([ds[0]])
+    diff = ConditionalGaussianDiffusion(DiffusionConfig(num_timesteps=1000, geom_loss_t=200))
+
+    x_0 = batch["coords"].clone()
+    t_sub = torch.tensor([10], dtype=torch.long)
+
+    # 1. Exact GT prediction must produce 0.0 geometric loss
+    x_exact = x_0.clone().requires_grad_(True)
+    loss_zero = diff._geometric_auxiliary_loss(x_exact, x_0, t_sub, batch, total_bsz=1)
+    assert loss_zero.item() == 0.0
+
+    # 2. Perturbing bedroom_0 left into living_0 (creating overlap + separating shared wall + slanting)
+    # must produce strictly positive loss with finite non-zero gradients
+    x_bad = x_0.clone()
+    # Tokens 4..7 = living_0, tokens 8..11 = bedroom_0 (originally sharing x=0.0 wall)
+    x_bad[0, 8:12, 0] -= 0.15  # overlap living_0 AND separate shared wall x=0.0
+    x_bad[0, 9, 1] += 0.05     # slant horizontal edge
+    x_bad.requires_grad_(True)
+
+    loss_bad = diff._geometric_auxiliary_loss(x_bad, x_0, t_sub, batch, total_bsz=1)
+    assert torch.isfinite(loss_bad)
+    assert loss_bad.item() > 0.0
+    loss_bad.backward()
+    assert x_bad.grad is not None and torch.isfinite(x_bad.grad).all()
+    assert x_bad.grad[0, 8:12].norm().item() > 0.0

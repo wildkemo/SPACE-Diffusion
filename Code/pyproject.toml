@@ -31,6 +31,7 @@ dev = [
 condiff-preprocess = "condiffplan.data.preprocess:main"
 condiff-train = "condiffplan.train:main"
 condiff-sample = "condiffplan.sample:main"
+condiff-infer = "condiffplan.infer:main"
 condiff-eval = "condiffplan.eval:main"
 
 [tool.hatch.build.targets.wheel]
