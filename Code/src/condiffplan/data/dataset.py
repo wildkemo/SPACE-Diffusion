@@ -16,8 +16,11 @@ from condiffplan.config import (
     DEFAULT_CORNER_COUNTS,
     ELEM_TYPE_TO_ID,
     REL_EDGE_TYPE_TO_ID,
+    ROOM_ROLE_TO_ID,
+    ZONE_TYPE_TO_ID,
     DataConfig,
 )
+from condiffplan.data.preprocess import infer_zones_and_roles
 from condiffplan.schema import FloorplanGraph
 
 
@@ -89,6 +92,14 @@ def expand_graph_to_tokens(
     fixed_mask_list: List[np.ndarray] = []
     norm_area_list: List[np.ndarray] = []
     has_area_list: List[np.ndarray] = []
+    zone_id_list: List[np.ndarray] = []
+    role_id_list: List[np.ndarray] = []
+    quality_score_list: List[np.ndarray] = []
+    has_quality_list: List[np.ndarray] = []
+
+    inferred_zones, inferred_roles = infer_zones_and_roles(g.nodes, g.edges)
+    plan_has_q = g.quality_score is not None
+    plan_q_val = float(np.clip(float(g.quality_score), 0.0, 1.0)) if plan_has_q else 0.0
 
     token_cursor = 0
     elem_cursor = 0
@@ -102,6 +113,8 @@ def expand_graph_to_tokens(
         is_fixed: bool,
         target_area: Optional[float] = None,
         connected_rooms: Tuple[str, ...] = (),
+        zone: str = "none",
+        role: str = "none",
     ) -> Optional[int]:
         nonlocal token_cursor, elem_cursor
         if elem_cursor >= max_elements:
@@ -137,6 +150,10 @@ def expand_graph_to_tokens(
         a_val = float(target_area) if has_a else 0.0
         norm_area_list.append(np.full(n_c, a_val, dtype=np.float32))
         has_area_list.append(np.full(n_c, has_a, dtype=bool))
+        zone_id_list.append(np.full(n_c, ZONE_TYPE_TO_ID.get(zone, 0), dtype=np.int64))
+        role_id_list.append(np.full(n_c, ROOM_ROLE_TO_ID.get(role, 0), dtype=np.int64))
+        quality_score_list.append(np.full(n_c, plan_q_val, dtype=np.float32))
+        has_quality_list.append(np.full(n_c, plan_has_q, dtype=bool))
 
         manifest.append(
             ElementManifestItem(
@@ -189,6 +206,8 @@ def expand_graph_to_tokens(
             num_corners=n.num_corners,
             is_fixed=n.is_fixed,
             target_area=n.target_area,
+            zone=inferred_zones.get(n.id, "none"),
+            role=inferred_roles.get(n.id, "none"),
         )
         if r_idx is not None:
             room_id_to_elem_idx[n.id] = r_idx
@@ -311,6 +330,10 @@ def expand_graph_to_tokens(
     fixed_mask_arr = np.concatenate(fixed_mask_list, axis=0)
     norm_area_arr = np.concatenate(norm_area_list, axis=0)
     has_area_arr = np.concatenate(has_area_list, axis=0)
+    zone_id_arr = np.concatenate(zone_id_list, axis=0)
+    role_id_arr = np.concatenate(role_id_list, axis=0)
+    quality_score_arr = np.concatenate(quality_score_list, axis=0)
+    has_quality_arr = np.concatenate(has_quality_list, axis=0)
 
     if elem_rel_edges:
         pairs = list(elem_rel_edges.keys())
@@ -329,6 +352,10 @@ def expand_graph_to_tokens(
         "fixed_mask": fixed_mask_arr,
         "norm_area": norm_area_arr,
         "has_area": has_area_arr,
+        "zone_id": zone_id_arr,
+        "role_id": role_id_arr,
+        "quality_score": quality_score_arr,
+        "has_quality": has_quality_arr,
         "edge_index": edge_index,
         "edge_type": edge_type,
         "manifest": manifest,
@@ -460,6 +487,7 @@ class BucketBatchSampler(Sampler[List[int]]):
         drop_last: bool = True,
         pool_multiplier: int = 16,
         seed: int = 42,
+        weights: Optional[Sequence[float]] = None,
     ) -> None:
         self.lengths = np.asarray(lengths, dtype=np.int64)
         self.batch_size = max(int(batch_size), 1)
@@ -467,6 +495,12 @@ class BucketBatchSampler(Sampler[List[int]]):
         self.pool_size = max(self.batch_size * max(int(pool_multiplier), 1), self.batch_size)
         self.seed = int(seed)
         self._epoch = 0
+        if weights is not None and len(weights) == len(self.lengths):
+            w = np.asarray(weights, dtype=np.float64)
+            w = np.clip(w, 1e-6, None)
+            self._probs: Optional[np.ndarray] = w / w.sum()
+        else:
+            self._probs = None
 
     def __len__(self) -> int:
         n = len(self.lengths)
@@ -479,7 +513,10 @@ class BucketBatchSampler(Sampler[List[int]]):
         self._epoch += 1
 
         n = len(self.lengths)
-        order = rng.permutation(n)
+        if self._probs is not None:
+            order = rng.choice(n, size=n, replace=True, p=self._probs)
+        else:
+            order = rng.permutation(n)
 
         batches: List[List[int]] = []
         for pool_start in range(0, n, self.pool_size):
@@ -557,6 +594,7 @@ class ResPlanDiffusionDataset(Dataset):
 
         self._records: List[Dict[str, Any]] = []
         self.lengths: List[int] = []
+        self.quality_scores: List[float] = []
         self._rng_pid: int = -1
         self._rng: Optional[np.random.Generator] = None
 
@@ -586,6 +624,10 @@ class ResPlanDiffusionDataset(Dataset):
                 "next_corner_idx": expanded["next_corner_idx"],
                 "norm_area": expanded["norm_area"],
                 "has_area": expanded["has_area"],
+                "zone_id": expanded["zone_id"],
+                "role_id": expanded["role_id"],
+                "quality_score": expanded["quality_score"],
+                "has_quality": expanded["has_quality"],
                 "elem_adj": elem_adj,
                 "elem_etype": elem_etype,
                 "manifest": manifest,
@@ -597,6 +639,7 @@ class ResPlanDiffusionDataset(Dataset):
                 rec["graph"] = expanded["graph"]
             self._records.append(rec)
             self.lengths.append(int(expanded["coords"].shape[0]))
+            self.quality_scores.append(float(g.quality_score) if g.quality_score is not None else 0.5)
         del raw_list
 
         # Precompute all 8 canonical dihedral variants BEFORE DataLoader forks so all
@@ -637,6 +680,10 @@ class ResPlanDiffusionDataset(Dataset):
         next_corner_idx = rec["next_corner_idx"]
         norm_area = rec["norm_area"].copy()
         has_area = rec["has_area"].copy()
+        zone_id = rec["zone_id"].copy()
+        role_id = rec["role_id"].copy()
+        quality_score = rec["quality_score"].copy()
+        has_quality = rec["has_quality"].copy()
         elem_adj = rec["elem_adj"]
         elem_etype = rec["elem_etype"]
         manifest: List[ElementManifestItem] = rec["manifest"]
@@ -706,6 +753,20 @@ class ResPlanDiffusionDataset(Dataset):
             norm_area[:] = 0.0
             has_area[:] = False
 
+        # Classifier-Free Guidance (CFG) dropout on architectural conditioning (zone, role, quality, wet_wall)
+        if self.is_train and self.cfg.p_drop_arch_cond > 0.0 and (rng.random() < self.cfg.p_drop_arch_cond):
+            zone_id[:] = 0
+            role_id[:] = 0
+            quality_score[:] = 0.0
+            has_quality[:] = False
+            wet_id = REL_EDGE_TYPE_TO_ID["wet_wall"]
+            if (elem_etype == wet_id).any():
+                elem_adj = elem_adj.copy()
+                elem_etype = elem_etype.copy()
+                wet_mask = elem_etype == wet_id
+                elem_adj[wet_mask] = False
+                elem_etype[wet_mask] = 0
+
         sample: Dict[str, Any] = {
             "coords": torch.from_numpy(coords),
             "elem_type": torch.from_numpy(elem_type),
@@ -715,6 +776,10 @@ class ResPlanDiffusionDataset(Dataset):
             "fixed_mask": torch.from_numpy(fixed_mask),
             "norm_area": torch.from_numpy(norm_area),
             "has_area": torch.from_numpy(has_area),
+            "zone_id": torch.from_numpy(zone_id),
+            "role_id": torch.from_numpy(role_id),
+            "quality_score": torch.from_numpy(quality_score),
+            "has_quality": torch.from_numpy(has_quality),
         }
 
         if self.compact_masks:
@@ -752,6 +817,10 @@ def collate_floorplans(batch: Sequence[Dict[str, Any]], pad_to_multiple: int = 8
     fixed_mask = torch.zeros((bsz, max_m), dtype=torch.bool)
     norm_area = torch.zeros((bsz, max_m), dtype=torch.float32)
     has_area = torch.zeros((bsz, max_m), dtype=torch.bool)
+    zone_id = torch.zeros((bsz, max_m), dtype=torch.long)
+    role_id = torch.zeros((bsz, max_m), dtype=torch.long)
+    quality_score = torch.zeros((bsz, max_m), dtype=torch.float32)
+    has_quality = torch.zeros((bsz, max_m), dtype=torch.bool)
     padding_mask = torch.zeros((bsz, max_m), dtype=torch.bool)
 
     use_compact = ("elem_adj" in batch[0]) and ("room_mask" not in batch[0])
@@ -785,6 +854,14 @@ def collate_floorplans(batch: Sequence[Dict[str, Any]], pad_to_multiple: int = 8
         fixed_mask[i, :m] = item["fixed_mask"]
         norm_area[i, :m] = item["norm_area"]
         has_area[i, :m] = item["has_area"]
+        if "zone_id" in item:
+            zone_id[i, :m] = item["zone_id"]
+        if "role_id" in item:
+            role_id[i, :m] = item["role_id"]
+        if "quality_score" in item:
+            quality_score[i, :m] = item["quality_score"]
+        if "has_quality" in item:
+            has_quality[i, :m] = item["has_quality"]
         padding_mask[i, :m] = True
 
         if use_compact:
@@ -809,6 +886,10 @@ def collate_floorplans(batch: Sequence[Dict[str, Any]], pad_to_multiple: int = 8
         "fixed_mask": fixed_mask,
         "norm_area": norm_area,
         "has_area": has_area,
+        "zone_id": zone_id,
+        "role_id": role_id,
+        "quality_score": quality_score,
+        "has_quality": has_quality,
         "padding_mask": padding_mask,
     }
     if use_compact:

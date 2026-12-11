@@ -182,6 +182,10 @@ class ConDiffPlanTransformer(nn.Module):
             fixed_mask=batch["fixed_mask"],
             norm_area=batch["norm_area"],
             has_area=batch["has_area"],
+            zone_id=batch.get("zone_id"),
+            role_id=batch.get("role_id"),
+            quality_score=batch.get("quality_score"),
+            has_quality=batch.get("has_quality"),
         )
         t_emb = self.time_embed(timesteps)
         attn_dtype = _active_compute_dtype(x)
@@ -231,6 +235,10 @@ class ConDiffPlanTransformer(nn.Module):
             fixed_mask=batch["fixed_mask"],
             norm_area=batch["norm_area"],
             has_area=batch["has_area"],
+            zone_id=batch.get("zone_id"),
+            role_id=batch.get("role_id"),
+            quality_score=batch.get("quality_score"),
+            has_quality=batch.get("has_quality"),
         )
         # Detach shared timestep embedding so sparse low-t discrete gradients never destabilize
         # the continuous branch's time_embed MLP (discrete blocks have their own AdaLN MLPs).

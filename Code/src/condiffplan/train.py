@@ -451,11 +451,18 @@ def run_training(
         "pin_memory": (device.type == "cuda"),
     }
     if train_cfg.bucket_batching and len(train_dataset) > 0:
+        sample_weights = None
+        if data_cfg.quality_sampling_power > 0.0 and getattr(train_dataset, "quality_scores", None):
+            sample_weights = [
+                (0.25 + float(q)) ** float(data_cfg.quality_sampling_power)
+                for q in train_dataset.quality_scores
+            ]
         loader_kwargs["batch_sampler"] = BucketBatchSampler(
             lengths=train_dataset.lengths,
             batch_size=eff_bsz,
             drop_last=drop_last,
             seed=train_cfg.seed,
+            weights=sample_weights,
         )
     else:
         loader_kwargs["batch_size"] = eff_bsz

@@ -212,3 +212,202 @@ def test_cleanup_merges_double_walls_and_resolves_room_overlaps() -> None:
     kit_xmax = float(cleaned.rooms[0].coords_norm[:, 0].max())
     bed_xmin = float(cleaned.rooms[1].coords_norm[:, 0].min())
     assert abs(kit_xmax - bed_xmin) < 1e-4
+
+
+def test_cleanup_rectifies_slanted_edge_and_absorbs_boundary_cavity() -> None:
+    from condiffplan.postprocess import cleanup_vector_floorplan
+    from condiffplan.schema import CoordFrame, VectorElement, VectorFloorplan
+
+    cf = CoordFrame(center_x=5.0, center_y=5.0, scale=5.0)
+    bnd = np.array([[-0.95, -0.95], [0.95, -0.95], [0.95, 0.95], [-0.95, 0.95]], dtype=np.float32)
+
+    # Living occupies bottom half; bedroom occupies right-top; storage occupies left-top with a slanted corner
+    # plus a dead-space cavity at [-0.95..-0.75, 0.0..0.95]
+    living = np.array([[-0.95, -0.95], [0.95, -0.95], [0.95, 0.0], [-0.95, 0.0]], dtype=np.float32)
+    bedroom = np.array([[0.0, 0.0], [0.95, 0.0], [0.95, 0.95], [0.0, 0.95]], dtype=np.float32)
+    # Chamfered top-left corner + gap along x in [-0.95, -0.75]
+    storage = np.array(
+        [[-0.75, 0.0], [0.0, 0.0], [0.0, 0.95], [-0.55, 0.95], [-0.75, 0.75]],
+        dtype=np.float32,
+    )
+
+    plan = VectorFloorplan(
+        rooms=[
+            VectorElement("living_0", "living", cf.denormalize(living), living, is_fixed=True),
+            VectorElement("bedroom_0", "bedroom", cf.denormalize(bedroom), bedroom, is_fixed=False),
+            VectorElement("storage_0", "storage", cf.denormalize(storage), storage, is_fixed=False),
+        ],
+        openings=[],
+        boundary=VectorElement("boundary", "boundary", cf.denormalize(bnd), bnd, is_fixed=True),
+        edges=[],
+        coord_frame=cf,
+    )
+
+    cleaned = cleanup_vector_floorplan(plan)
+    assert cleaned.boundary is not None
+    # Fixed boundary and fixed living_0 remain untouched (0.0 drift)
+    assert np.array_equal(cleaned.boundary.coords_norm, bnd)
+    assert np.array_equal(cleaned.rooms[0].coords_norm, living)
+
+    # Storage has no remaining diagonal edges
+    st_pts = cleaned.rooms[2].coords_norm
+    for i in range(len(st_pts)):
+        j = (i + 1) % len(st_pts)
+        dx = abs(float(st_pts[j, 0] - st_pts[i, 0]))
+        dy = abs(float(st_pts[j, 1] - st_pts[i, 1]))
+        assert min(dx, dy) < 1e-3, f"Found diagonal edge ({dx}, {dy})"
+
+    # Cavity absorbed cleanly with zero overlap
+    assert cleaned.metrics["occupancy_ratio"] > 0.995
+    assert cleaned.metrics["overlap_ratio"] == pytest.approx(0.0, abs=1e-4)
+
+
+def test_cleanup_grounds_doors_avoids_balcony_front_door_and_prunes_impossible_windows() -> None:
+    from condiffplan.postprocess import cleanup_vector_floorplan
+    from condiffplan.schema import ConnectionEdge, CoordFrame, VectorElement, VectorFloorplan
+
+    cf = CoordFrame(center_x=5.0, center_y=5.0, scale=5.0)
+    bnd = np.array([[-0.95, -0.95], [0.95, -0.95], [0.95, 0.95], [-0.95, 0.95]], dtype=np.float32)
+
+    # Living on left [-0.95..0.0, -0.95..0.95], bedroom on top-right, storage on bottom-right,
+    # interior bathroom completely surrounded (no exterior wall), balcony outside bottom of living
+    living = np.array([[-0.95, -0.95], [0.0, -0.95], [0.0, 0.95], [-0.95, 0.95]], dtype=np.float32)
+    bedroom = np.array([[0.0, 0.0], [0.95, 0.0], [0.95, 0.95], [0.0, 0.95]], dtype=np.float32)
+    storage = np.array([[0.0, -0.95], [0.95, -0.95], [0.95, 0.0], [0.0, 0.0]], dtype=np.float32)
+    balcony = np.array([[-0.95, -1.30], [0.0, -1.30], [0.0, -0.95], [-0.95, -0.95]], dtype=np.float32)
+
+    # 1. Front door mistakenly placed on the bottom edge touching balcony (y = -0.95)
+    bad_front_door = np.array(
+        [[-0.60, -0.97], [-0.40, -0.97], [-0.40, -0.93], [-0.60, -0.93]], dtype=np.float32
+    )
+    # 2. Bedroom <-> storage door drifted far from their shared y=0.0 wall
+    drifted_door = np.array(
+        [[0.30, 0.40], [0.50, 0.40], [0.50, 0.44], [0.30, 0.44]], dtype=np.float32
+    )
+    # 3. Exterior window on bedroom drifted into the middle of the room
+    drifted_window = np.array(
+        [[0.40, 0.50], [0.60, 0.50], [0.60, 0.54], [0.40, 0.54]], dtype=np.float32
+    )
+
+    plan = VectorFloorplan(
+        rooms=[
+            VectorElement("living_0", "living", cf.denormalize(living), living, is_fixed=False),
+            VectorElement("bedroom_0", "bedroom", cf.denormalize(bedroom), bedroom, is_fixed=False),
+            VectorElement("storage_0", "storage", cf.denormalize(storage), storage, is_fixed=False),
+            VectorElement("balcony_0", "balcony", cf.denormalize(balcony), balcony, is_fixed=False),
+        ],
+        openings=[
+            VectorElement(
+                "front_door_0",
+                "front_door",
+                cf.denormalize(bad_front_door),
+                bad_front_door,
+                is_fixed=False,
+                connected_rooms=("living_0",),
+            ),
+            VectorElement(
+                "door_0",
+                "door",
+                cf.denormalize(drifted_door),
+                drifted_door,
+                is_fixed=False,
+                connected_rooms=("bedroom_0", "storage_0"),
+            ),
+            VectorElement(
+                "window_0",
+                "window",
+                cf.denormalize(drifted_window),
+                drifted_window,
+                is_fixed=False,
+                connected_rooms=("bedroom_0",),
+            ),
+        ],
+        boundary=VectorElement("boundary", "boundary", cf.denormalize(bnd), bnd, is_fixed=True),
+        edges=[
+            ConnectionEdge("bedroom_0", "storage_0", "via_door"),
+        ],
+        coord_frame=cf,
+    )
+
+    cleaned = cleanup_vector_floorplan(plan)
+    ops_by_id = {op.id: op for op in cleaned.openings}
+
+    # Front door must be relocated away from the balcony wall (y = -0.95) onto a free exterior wall of living_0
+    fd_c = ops_by_id["front_door_0"].coords_norm.mean(axis=0)
+    assert abs(float(fd_c[1]) - (-0.95)) > 0.05
+
+    # Door between bedroom_0 and storage_0 must be grounded onto their shared wall y = 0.0
+    d_c = ops_by_id["door_0"].coords_norm.mean(axis=0)
+    assert abs(float(d_c[1]) - 0.0) < 1e-3
+    assert 0.0 < float(d_c[0]) < 0.95
+
+    # Exterior window on bedroom_0 must lie on bedroom_0's exterior boundary (x=0.95 or y=0.95)
+    w_c = ops_by_id["window_0"].coords_norm.mean(axis=0)
+    assert min(abs(float(w_c[0]) - 0.95), abs(float(w_c[1]) - 0.95)) < 1e-3
+
+
+def test_load_inference_graph_reserves_headroom_for_unfixed_balconies() -> None:
+    spec = {
+        "plan_id": "balcony_headroom_test",
+        "boundary": {
+            "is_fixed": True,
+            "coords": [[0.0, 0.0], [12.0, 0.0], [12.0, 10.0], [0.0, 10.0]],
+        },
+        "nodes": [
+            {"id": "living_0", "type": "living", "area_sqm": 60.0, "has_front_door": True},
+            {"id": "bedroom_0", "type": "bedroom", "area_sqm": 50.0},
+            {"id": "balcony_0", "type": "balcony", "area_sqm": 8.0},
+        ],
+        "edges": [
+            {"source": "living_0", "target": "bedroom_0", "type": "via_door"},
+            {"source": "living_0", "target": "balcony_0", "type": "via_door"},
+        ],
+    }
+    g = load_inference_graph(spec)
+    assert g.boundary is not None and g.boundary.coords is not None
+    # Boundary sits inside [-0.78, 0.78] leaving >= 0.22 normalized exterior headroom for balconies
+    assert float(np.max(np.abs(g.boundary.coords))) == pytest.approx(0.78, abs=1e-4)
+
+
+def test_cleanup_rectifies_sliver_balcony_to_usable_depth_and_target_area() -> None:
+    from shapely.geometry import Polygon
+    from condiffplan.postprocess import cleanup_vector_floorplan
+    from condiffplan.schema import ConnectionEdge, CoordFrame, VectorElement, VectorFloorplan
+
+    # 10m x 8m boundary centered at (5, 4) with scale=6.5 (headroom outside boundary)
+    cf = CoordFrame(center_x=5.0, center_y=4.0, scale=6.5)
+    bnd_raw = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 8.0], [0.0, 8.0]], dtype=np.float32)
+    liv_raw = np.array([[0.0, 0.0], [5.0, 0.0], [5.0, 8.0], [0.0, 8.0]], dtype=np.float32)
+    bed_raw = np.array([[5.0, 0.0], [10.0, 0.0], [10.0, 8.0], [5.0, 8.0]], dtype=np.float32)
+    # Floating 0.30m-deep sliver balcony detached 0.15m below bedroom_0 (y in [-0.45, -0.15])
+    sliver_balc_raw = np.array([[5.5, -0.45], [9.5, -0.45], [9.5, -0.15], [5.5, -0.15]], dtype=np.float32)
+
+    plan = VectorFloorplan(
+        rooms=[
+            VectorElement("living_0", "living", liv_raw, cf.normalize(liv_raw), is_fixed=False),
+            VectorElement("bedroom_0", "bedroom", bed_raw, cf.normalize(bed_raw), is_fixed=False),
+            VectorElement("balcony_0", "balcony", sliver_balc_raw, cf.normalize(sliver_balc_raw), is_fixed=False),
+        ],
+        openings=[],
+        boundary=VectorElement("boundary", "boundary", bnd_raw, cf.normalize(bnd_raw), is_fixed=True),
+        edges=[ConnectionEdge("bedroom_0", "balcony_0", "via_door")],
+        coord_frame=cf,
+    )
+
+    # Target area: 6.0 sqm out of 80.0 sqm boundary -> sqrt(6/80)
+    cleaned = cleanup_vector_floorplan(
+        plan, target_areas={"balcony_0": math.sqrt(6.0 / 80.0)}
+    )
+    balc = next(r for r in cleaned.rooms if r.id == "balcony_0")
+    bpts = balc.coords
+    depth = float(bpts[:, 1].max() - bpts[:, 1].min())
+    area = float(Polygon(bpts).area)
+
+    # Inner edge must snap flush to boundary y=0.0, depth must reach >= 1.25m, area close to 6.0 m²
+    assert float(bpts[:, 1].max()) == pytest.approx(0.0, abs=1e-2)
+    assert depth >= 1.25
+    assert area == pytest.approx(6.0, rel=0.12)
+    assert cleaned.metrics["overlap_ratio"] == pytest.approx(0.0, abs=1e-4)
+    assert cleaned.metrics["usability_score"] > 0.90
+
+

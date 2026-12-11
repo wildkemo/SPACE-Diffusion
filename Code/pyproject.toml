@@ -21,6 +21,12 @@ dependencies = [
 dev = [
     "pytest>=7.4.0",
 ]
+cad = [
+    "ezdxf>=1.3.0",
+]
+bim = [
+    "ifcopenshell>=0.8.0",
+]
 
 [dependency-groups]
 dev = [
@@ -33,9 +39,11 @@ condiff-train = "condiffplan.train:main"
 condiff-sample = "condiffplan.sample:main"
 condiff-infer = "condiffplan.infer:main"
 condiff-eval = "condiffplan.eval:main"
+condiff-dxf = "cad_export.cli:main"
+condiff-ifc = "ifc_export.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/condiffplan"]
+packages = ["src/condiffplan", "src/cad_export", "src/ifc_export"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

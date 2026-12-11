@@ -3,33 +3,51 @@
   "boundary": {
     "is_fixed": true,
     "coords": [
-      [0.0, 0.0],
-      [12.0, 0.0],
-      [12.0, 6.0],
-      [8.0, 6.0],
-      [8.0, 12.0],
-      [0.0, 12.0]
+      [
+        0.0,
+        0.0
+      ],
+      [
+        13.0,
+        0.0
+      ],
+      [
+        13.0,
+        6.0
+      ],
+      [
+        8.0,
+        6.0
+      ],
+      [
+        8.0,
+        11.0
+      ],
+      [
+        0.0,
+        11.0
+      ]
     ]
   },
   "nodes": [
     {
       "id": "living_0",
       "type": "living",
-      "area_sqm": 42.0,
+      "area_sqm": 38.5,
       "has_front_door": true,
       "num_exterior_windows": 2
     },
     {
       "id": "kitchen_0",
       "type": "kitchen",
-      "area_sqm": 12.0,
+      "area_sqm": 13.5,
       "num_exterior_windows": 1
     },
     {
       "id": "bedroom_0",
       "type": "bedroom",
-      "area_sqm": 20.0,
-      "num_exterior_windows": 1
+      "area_sqm": 21.5,
+      "num_exterior_windows": 2
     },
     {
       "id": "bedroom_1",
@@ -40,14 +58,14 @@
     {
       "id": "bathroom_0",
       "type": "bathroom",
-      "area_sqm": 6.0,
+      "area_sqm": 7.0,
       "num_exterior_windows": 1
     },
     {
       "id": "bathroom_1",
       "type": "bathroom",
       "area_sqm": 6.0,
-      "num_exterior_windows": 1
+      "num_exterior_windows": 0
     },
     {
       "id": "storage_0",
@@ -56,19 +74,74 @@
       "num_exterior_windows": 0
     },
     {
+      "id": "storage_1",
+      "type": "storage",
+      "area_sqm": 5.0,
+      "num_exterior_windows": 0
+    },
+    {
       "id": "balcony_0",
       "type": "balcony",
       "area_sqm": 8.0,
       "num_exterior_windows": 0
+    },
+    {
+      "id": "balcony_1",
+      "type": "balcony",
+      "area_sqm": 4.5,
+      "num_exterior_windows": 0
     }
   ],
   "edges": [
-    {"source": "living_0", "target": "kitchen_0", "type": "via_door"},
-    {"source": "living_0", "target": "bedroom_0", "type": "via_door"},
-    {"source": "living_0", "target": "bedroom_1", "type": "via_door"},
-    {"source": "bedroom_0", "target": "bathroom_0", "type": "via_door"},
-    {"source": "living_0", "target": "bathroom_1", "type": "via_door"},
-    {"source": "living_0", "target": "storage_0", "type": "via_door"},
-    {"source": "living_0", "target": "balcony_0", "type": "via_door"}
+    {
+      "source": "living_0",
+      "target": "kitchen_0",
+      "type": "adjacency"
+    },
+    {
+      "source": "kitchen_0",
+      "target": "storage_0",
+      "type": "via_door"
+    },
+    {
+      "source": "kitchen_0",
+      "target": "balcony_1",
+      "type": "via_door"
+    },
+    {
+      "source": "living_0",
+      "target": "bedroom_0",
+      "type": "via_door"
+    },
+    {
+      "source": "living_0",
+      "target": "bedroom_1",
+      "type": "via_door"
+    },
+    {
+      "source": "living_0",
+      "target": "bathroom_1",
+      "type": "via_door"
+    },
+    {
+      "source": "living_0",
+      "target": "balcony_0",
+      "type": "via_door"
+    },
+    {
+      "source": "bedroom_0",
+      "target": "bathroom_0",
+      "type": "via_door"
+    },
+    {
+      "source": "bedroom_0",
+      "target": "storage_1",
+      "type": "via_door"
+    },
+    {
+      "source": "bedroom_0",
+      "target": "balcony_0",
+      "type": "via_window"
+    }
   ]
 }

@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, Optional
 
-# Strict 7-class room vocabulary allowed in FloorplanGraph.nodes
+# 9-class room vocabulary allowed in FloorplanGraph.nodes
+# Note: corridor & foyer are appended after the original 7 classes so legacy indices remain unchanged.
 ROOM_TYPES: tuple[str, ...] = (
     "living",
     "bedroom",
@@ -14,10 +15,13 @@ ROOM_TYPES: tuple[str, ...] = (
     "balcony",
     "storage",
     "stair",
+    "corridor",
+    "foyer",
 )
 ROOM_TYPE_TO_ID: dict[str, int] = {t: i for i, t in enumerate(ROOM_TYPES)}
 
-# Internal 11-class geometric element vocabulary used by the diffusion Transformer
+# Internal 13-class geometric element vocabulary used by the diffusion Transformer
+# Indices 0..10 match legacy 11-class checkpoints verbatim for backward compatibility.
 ELEM_TYPES: tuple[str, ...] = (
     "boundary",    # 0 (ResPlan 'inner')
     "living",      # 1
@@ -30,6 +34,8 @@ ELEM_TYPES: tuple[str, ...] = (
     "front_door",  # 8 (instantiated from room.has_front_door)
     "door",        # 9 (instantiated from via_door edge)
     "window",      # 10 (instantiated from via_window edge / room.num_exterior_windows)
+    "corridor",    # 11 (decomposed private bedroom/bathroom hallway)
+    "foyer",       # 12 (decomposed entrance vestibule)
 )
 ELEM_TYPE_TO_ID: dict[str, int] = {t: i for i, t in enumerate(ELEM_TYPES)}
 
@@ -38,9 +44,10 @@ GRAPH_EDGE_TYPES: tuple[str, ...] = (
     "via_door",
     "adjacency",
     "via_window",
+    "wet_wall",
 )
 
-# Internal 8-class relational attention edge vocabulary
+# Internal 9-class relational attention edge vocabulary (0..7 preserved for legacy checkpoints)
 REL_EDGE_TYPES: tuple[str, ...] = (
     "none",            # 0 (no direct link / self)
     "via_door",        # 1 (room <-> room connected via door)
@@ -50,19 +57,44 @@ REL_EDGE_TYPES: tuple[str, ...] = (
     "door_to_room",    # 5 (door polygon <-> connected rooms)
     "window_to_room",  # 6 (window polygon <-> connected room(s))
     "in_boundary",     # 7 (room / opening <-> house boundary)
+    "wet_wall",        # 8 (shared plumbing/service wall between wet rooms)
 )
 REL_EDGE_TYPE_TO_ID: dict[str, int] = {t: i for i, t in enumerate(REL_EDGE_TYPES)}
+
+# Architectural functional zones (0 = 'none' / dropped for CFG)
+ZONE_TYPES: tuple[str, ...] = (
+    "none",        # 0
+    "public",      # 1 (living)
+    "private",     # 2 (bedroom, private storage)
+    "service",     # 3 (kitchen, bathroom, pantry/utility)
+    "circulation", # 4 (corridor, foyer, stair)
+    "outdoor",     # 5 (balcony)
+)
+ZONE_TYPE_TO_ID: dict[str, int] = {t: i for i, t in enumerate(ZONE_TYPES)}
+
+# Architectural room sub-roles (0 = 'none' / dropped for CFG)
+ROOM_ROLE_TYPES: tuple[str, ...] = (
+    "none",      # 0
+    "master",    # 1 (primary bedroom)
+    "standard",  # 2 (secondary bedroom)
+    "ensuite",   # 3 (private bathroom attached to one bedroom)
+    "shared",    # 4 (shared family bathroom off corridor/multiple bedrooms)
+    "powder",    # 5 (guest half-bath near living/foyer)
+)
+ROOM_ROLE_TO_ID: dict[str, int] = {t: i for i, t in enumerate(ROOM_ROLE_TYPES)}
 
 # Default corner count fallbacks per element type if corner_stats.json is unavailable
 DEFAULT_CORNER_COUNTS: dict[str, int] = {
     "boundary": 12,
-    "living": 12,
+    "living": 8,
     "bedroom": 4,
     "bathroom": 4,
-    "kitchen": 6,
+    "kitchen": 4,
     "balcony": 4,
     "storage": 4,
     "stair": 6,
+    "corridor": 6,
+    "foyer": 4,
     "front_door": 4,
     "door": 4,
     "window": 4,
@@ -87,6 +119,10 @@ class DataConfig:
     p_condition_area: float = 0.5
     random_dihedral: bool = True
     merge_wall_gaps: bool = True
+    decompose_circulation: bool = True
+    extract_wet_walls: bool = True
+    p_drop_arch_cond: float = 0.15
+    quality_sampling_power: float = 2.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -109,18 +145,25 @@ class ModelConfig:
     enable_discrete: bool = True
     discrete_num_bits: int = 8
     discrete_n_layers: int = 2
+    enable_arch_cond: bool = True
+    num_zone_types: int = len(ZONE_TYPES)
+    num_role_types: int = len(ROOM_ROLE_TYPES)
     grad_checkpointing: bool = False
 
     @property
     def token_input_dim(self) -> int:
-        # 2*L wall points + num_elem_types + max_elements + max_corners + fixed_flag(1) + norm_area(1) + has_area(1)
-        return (
+        # Base: 2*L wall points + num_elem_types + max_elements + max_corners + fixed_flag(1) + norm_area(1) + has_area(1)
+        # Arch cond (optional): + num_zone_types + num_role_types + quality_score(1) + has_quality(1)
+        base = (
             2 * self.wall_aug_points
             + self.num_elem_types
             + self.max_elements
             + self.max_corners
             + 3
         )
+        if self.enable_arch_cond:
+            return base + self.num_zone_types + self.num_role_types + 2
+        return base
 
     @property
     def discrete_out_dim(self) -> int:
@@ -161,6 +204,11 @@ class DiffusionConfig:
     ortho_loss_weight: float = 0.1
     shared_wall_loss_weight: float = 0.25
     boundary_loss_weight: float = 0.25
+    opening_ground_loss_weight: float = 0.25
+    compactness_loss_weight: float = 0.15
+    adjacency_contact_loss_weight: float = 0.25
+    zoning_cohesion_loss_weight: float = 0.10
+    area_loss_weight: float = 0.30
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

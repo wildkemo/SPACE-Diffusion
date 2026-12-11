@@ -458,9 +458,16 @@ def test_weight_sliced_embeddings_and_packed_sdpa_exact_equivalence() -> None:
     fixed_mask = torch.randint(0, 2, (B, M), dtype=torch.bool)
     norm_area = torch.rand(B, M)
     has_area = torch.randint(0, 2, (B, M), dtype=torch.bool)
+    zone_id = torch.randint(0, cfg.num_zone_types, (B, M))
+    role_id = torch.randint(0, cfg.num_role_types, (B, M))
+    quality_score = torch.rand(B, M)
+    has_quality = torch.randint(0, 2, (B, M), dtype=torch.bool)
 
     ce = CornerFeatureEmbedding(cfg)
-    out_fast = ce(coords, elem_type, elem_idx, corner_idx, next_c, fixed_mask, norm_area, has_area)
+    out_fast = ce(
+        coords, elem_type, elem_idx, corner_idx, next_c, fixed_mask, norm_area, has_area,
+        zone_id=zone_id, role_id=role_id, quality_score=quality_score, has_quality=has_quality,
+    )
     out_fast.sum().backward()
     grad_w_fast = ce.proj.weight.grad.clone()
     grad_c_fast = coords.grad.clone()
@@ -474,9 +481,13 @@ def test_weight_sliced_embeddings_and_packed_sdpa_exact_equivalence() -> None:
             F.one_hot(elem_type, cfg.num_elem_types).float(),
             F.one_hot(elem_idx, cfg.max_elements).float(),
             F.one_hot(corner_idx, cfg.max_corners).float(),
+            F.one_hot(zone_id, cfg.num_zone_types).float(),
+            F.one_hot(role_id, cfg.num_role_types).float(),
             fixed_mask.float().unsqueeze(-1),
             norm_area.float().unsqueeze(-1),
             has_area.float().unsqueeze(-1),
+            quality_score.float().unsqueeze(-1),
+            has_quality.float().unsqueeze(-1),
         ],
         dim=-1,
     )
@@ -489,7 +500,10 @@ def test_weight_sliced_embeddings_and_packed_sdpa_exact_equivalence() -> None:
     # 3. Verify DiscreteCornerFeatureEmbedding matches dense F.one_hot + Linear
     de = DiscreteCornerFeatureEmbedding(cfg)
     c_clamped = coords.detach().clamp(-1.0, 1.0)
-    out_dfast = de(c_clamped, elem_type, elem_idx, corner_idx, next_c, fixed_mask, norm_area, has_area)
+    out_dfast = de(
+        c_clamped, elem_type, elem_idx, corner_idx, next_c, fixed_mask, norm_area, has_area,
+        zone_id=zone_id, role_id=role_id, quality_score=quality_score, has_quality=has_quality,
+    )
     bits = coords_to_bits(c_clamped, num_bits=cfg.discrete_num_bits)
     raw_d = torch.cat(
         [
@@ -498,9 +512,13 @@ def test_weight_sliced_embeddings_and_packed_sdpa_exact_equivalence() -> None:
             F.one_hot(elem_type, cfg.num_elem_types).float(),
             F.one_hot(elem_idx, cfg.max_elements).float(),
             F.one_hot(corner_idx, cfg.max_corners).float(),
+            F.one_hot(zone_id, cfg.num_zone_types).float(),
+            F.one_hot(role_id, cfg.num_role_types).float(),
             fixed_mask.float().unsqueeze(-1),
             norm_area.float().unsqueeze(-1),
             has_area.float().unsqueeze(-1),
+            quality_score.float().unsqueeze(-1),
+            has_quality.float().unsqueeze(-1),
         ],
         dim=-1,
     )
@@ -586,3 +604,136 @@ def test_geometric_auxiliary_losses_zero_at_gt_and_repel_overlaps_and_double_wal
     loss_bad.backward()
     assert x_bad.grad is not None and torch.isfinite(x_bad.grad).all()
     assert x_bad.grad[0, 8:12].norm().item() > 0.0
+
+    # 3. Verify Shoelace area loss & all-room compactness supervise balconies too
+    bnd = np.array([[-0.7, -0.7], [0.7, -0.7], [0.7, 0.7], [-0.7, 0.7]], dtype=np.float32)
+    liv = np.array([[-0.7, -0.7], [0.7, -0.7], [0.7, 0.7], [-0.7, 0.7]], dtype=np.float32)
+    bal = np.array([[-0.4, -0.95], [0.4, -0.95], [0.4, -0.7], [-0.4, -0.7]], dtype=np.float32)
+    g_bal = FloorplanGraph(
+        nodes=[
+            RoomNode("living_0", "living", coords=liv, target_area=1.0),
+            RoomNode("balcony_0", "balcony", coords=bal, target_area=0.35),
+        ],
+        edges=[ConnectionEdge("living_0", "balcony_0", "via_door", count=1)],
+        boundary=BoundarySpec(coords=bnd, is_fixed=True),
+    )
+    ds_b = ResPlanDiffusionDataset([g_bal], is_train=False)
+    b_bal = collate_floorplans([ds_b[0]])
+    xb0 = b_bal["coords"].clone()
+    assert diff._geometric_auxiliary_loss(xb0.clone().requires_grad_(True), xb0, t_sub, b_bal, total_bsz=1).item() == 0.0
+
+    # Squash balcony_0 (elem_type == 5) into a thin sliver -> must incur strictly positive area + compactness loss
+    xb_sliver = xb0.clone()
+    is_bal_tok = b_bal["elem_type"][0] == 5
+    xb_sliver[0, is_bal_tok, 1] = torch.clamp(xb_sliver[0, is_bal_tok, 1], min=-0.74)
+    xb_sliver.requires_grad_(True)
+    loss_sliver = diff._geometric_auxiliary_loss(xb_sliver, xb0, t_sub, b_bal, total_bsz=1)
+    assert loss_sliver.item() > 0.0
+    loss_sliver.backward()
+    assert xb_sliver.grad[0, is_bal_tok].norm().item() > 0.0
+
+
+def test_architectural_decomposition_wet_walls_cfg_and_legacy_checkpoint_compat(tmp_path: Path) -> None:
+    """Verify circulation decomposition, wet_wall/zone/role/quality scoring, CFG sampling, and legacy ckpt loading."""
+    from shapely.geometry import Polygon
+    from condiffplan.config import DataConfig
+    from condiffplan.data.preprocess import (
+        decompose_living_circulation,
+        infer_zones_and_roles,
+    )
+
+    # 1. Synthetic sprawling L+corridor living polygon with a narrow bedroom hallway arm + foyer neck
+    # Main lounge [2..8, 2..8] (6x6=36) + bedroom hallway [8..12, 4..5.4] (4x1.4=5.6) + foyer [0..2, 4..5.5] (2x1.5=3.0)
+    from shapely.ops import unary_union
+    lounge = Polygon([(2, 2), (8, 2), (8, 8), (2, 8)])
+    hall = Polygon([(8, 4), (12, 4), (12, 5.4), (8, 5.4)])
+    vest = Polygon([(0, 4), (2, 4), (2, 5.5), (0, 5.5)])
+    sprawling_living = unary_union([lounge, hall, vest])
+
+    bed0 = Polygon([(8, 5.4), (12, 5.4), (12, 8.5), (8, 8.5)])
+    bed1 = Polygon([(8, 1.0), (12, 1.0), (12, 4.0), (8, 4.0)])
+    fd_poly = Polygon([(-0.1, 4.3), (0.2, 4.3), (0.2, 5.2), (-0.1, 5.2)])
+
+    room_polys = {"living_0": sprawling_living, "bedroom_0": bed0, "bedroom_1": bed1}
+    room_types = {"living_0": "living", "bedroom_0": "bedroom", "bedroom_1": "bedroom"}
+    split_parent_map = {k: [k] for k in room_polys}
+    extra_adj: list[tuple[str, str]] = []
+
+    decompose_living_circulation(
+        room_polys=room_polys,
+        room_types=room_types,
+        split_parent_map=split_parent_map,
+        extra_adj_pairs=extra_adj,
+        fd_polys=[fd_poly],
+        plan_area=100.0,
+        wall_depth=0.2,
+        buf=0.25,
+    )
+    assert "corridor" in room_types.values(), f"Expected corridor decomposition, got {room_types}"
+    assert "foyer" in room_types.values(), f"Expected foyer decomposition, got {room_types}"
+
+    # 2. Zone & role inference + wet_wall edge + CFG sampling
+    g_arch = FloorplanGraph(
+        nodes=[
+            RoomNode("foyer_0", "foyer", target_area=0.25, has_front_door=True),
+            RoomNode("living_0", "living", target_area=0.55, num_exterior_windows=2),
+            RoomNode("corridor_0", "corridor", target_area=0.30),
+            RoomNode("bedroom_0", "bedroom", target_area=0.45, num_exterior_windows=1),
+            RoomNode("bedroom_1", "bedroom", target_area=0.38, num_exterior_windows=1),
+            RoomNode("bathroom_0", "bathroom", target_area=0.24, num_exterior_windows=1),
+            RoomNode("bathroom_1", "bathroom", target_area=0.22, num_exterior_windows=1),
+            RoomNode("bathroom_2", "bathroom", target_area=0.18),
+        ],
+        edges=[
+            ConnectionEdge("foyer_0", "living_0", "adjacency"),
+            ConnectionEdge("foyer_0", "bathroom_2", "via_door"),
+            ConnectionEdge("living_0", "corridor_0", "adjacency"),
+            ConnectionEdge("corridor_0", "bedroom_0", "via_door"),
+            ConnectionEdge("corridor_0", "bedroom_1", "via_door"),
+            ConnectionEdge("corridor_0", "bathroom_1", "via_door"),
+            ConnectionEdge("bedroom_0", "bathroom_0", "via_door"),
+            ConnectionEdge("bathroom_0", "bathroom_1", "wet_wall"),
+        ],
+        boundary=BoundarySpec(num_corners=8, is_fixed=False),
+        quality_score=1.0,
+    )
+    zones, roles = infer_zones_and_roles(g_arch.nodes, g_arch.edges)
+    assert zones["foyer_0"] == "circulation" and zones["corridor_0"] == "circulation"
+    assert roles["bedroom_0"] == "master" and roles["bedroom_1"] == "standard"
+    assert roles["bathroom_0"] == "ensuite" and roles["bathroom_1"] == "shared" and roles["bathroom_2"] == "powder"
+
+    # Batched CFG sampling with guidance_scale=1.8
+    cfg_v2 = ModelConfig.preset("tiny")
+    model_v2 = ConDiffPlanTransformer(cfg_v2)
+    diff_v2 = ConditionalGaussianDiffusion(DiffusionConfig(num_timesteps=12, discrete_sample_t=4))
+    pipe_v2 = ConDiffPlanPipeline(model_v2, diff_v2, device="cpu")
+    plan_cfg = pipe_v2.generate(g_arch, num_candidates=2, sampler="ddim", num_steps=4, seed=9, guidance_scale=1.8)
+    assert len(plan_cfg.rooms) == len(g_arch.nodes)
+
+    # 3. Quality-weighted BucketBatchSampler
+    sampler = BucketBatchSampler(lengths=[40, 42, 44, 46, 80, 82], batch_size=2, weights=[0.1, 0.1, 0.1, 1.0, 1.0, 1.0], seed=5)
+    batches = list(sampler)
+    assert len(batches) == 3
+
+    # 4. Legacy 11-class / 8-edge / enable_arch_cond=False checkpoint still loads & generates cleanly!
+    legacy_cfg = ModelConfig.preset("tiny")
+    legacy_cfg.num_elem_types = 11
+    legacy_cfg.num_rel_edge_types = 8
+    legacy_cfg.enable_arch_cond = False
+    legacy_model = ConDiffPlanTransformer(legacy_cfg)
+    legacy_dict = legacy_cfg.to_dict()
+    legacy_dict.pop("enable_arch_cond")  # simulate pre-v2 checkpoint missing key
+    ckpt_path = tmp_path / "legacy_11class.pt"
+    torch.save(
+        {
+            "model_state_dict": legacy_model.state_dict(),
+            "model_config": legacy_dict,
+            "diffusion_config": DiffusionConfig(num_timesteps=12, discrete_sample_t=4).to_dict(),
+        },
+        ckpt_path,
+    )
+    legacy_pipe = ConDiffPlanPipeline.from_checkpoint(ckpt_path, device="cpu")
+    assert legacy_pipe.model.cfg.enable_arch_cond is False
+    g_legacy = _make_synthetic_graphs()[0]
+    out_legacy = legacy_pipe.generate(g_legacy, num_candidates=1, sampler="ddim", num_steps=4, seed=3)
+    assert len(out_legacy.rooms) == len(g_legacy.nodes)

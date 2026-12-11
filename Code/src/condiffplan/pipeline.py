@@ -64,9 +64,11 @@ class ConDiffPlanPipeline:
         ckpt = torch.load(checkpoint_path, map_location=dev, weights_only=False)
 
         raw_model_cfg = dict(ckpt["model_config"])
-        # Backward compatibility: checkpoints saved before discrete denoising lacked `enable_discrete`
+        # Backward compatibility: checkpoints saved before discrete denoising or arch conditioning
         if "enable_discrete" not in raw_model_cfg:
             raw_model_cfg["enable_discrete"] = False
+        if "enable_arch_cond" not in raw_model_cfg:
+            raw_model_cfg["enable_arch_cond"] = False
         valid_model_keys = {f.name for f in dataclass_fields(ModelConfig)}
         model_cfg = ModelConfig(**{k: v for k, v in raw_model_cfg.items() if k in valid_model_keys})
 
@@ -122,6 +124,10 @@ class ConDiffPlanPipeline:
             "fixed_mask": torch.from_numpy(expanded["fixed_mask"]),
             "norm_area": torch.from_numpy(expanded["norm_area"]),
             "has_area": torch.from_numpy(expanded["has_area"]),
+            "zone_id": torch.from_numpy(expanded["zone_id"]),
+            "role_id": torch.from_numpy(expanded["role_id"]),
+            "quality_score": torch.from_numpy(expanded["quality_score"]),
+            "has_quality": torch.from_numpy(expanded["has_quality"]),
             "room_mask": torch.from_numpy(room_mask),
             "rel_mask": torch.from_numpy(rel_mask),
             "rel_edge_type": torch.from_numpy(rel_edge_type),
@@ -142,6 +148,7 @@ class ConDiffPlanPipeline:
         cleanup: bool = True,
         snap_shared_walls: bool = True,
         resolve_overlaps: bool = True,
+        guidance_scale: Optional[float] = None,
     ) -> Union[VectorFloorplan, List[VectorFloorplan]]:
         """Generate vector floorplan coordinates from a room-only connection graph.
 
@@ -155,11 +162,32 @@ class ConDiffPlanPipeline:
             return_all_candidates: If True, return all N candidates sorted best-first.
             cleanup: If True, apply non-destructive orthogonal snapping, micro-notch pruning,
                 and opening rectification (always preserving 0.0 drift on fixed elements).
+            guidance_scale: Classifier-Free Guidance scale on architectural conditioning
+                (default 1.5 when model has enable_arch_cond=True, else 1.0).
         """
         n_cand = max(1, int(num_candidates))
         rng = np.random.default_rng(seed)
 
-        items = [self._prepare_candidate_item(graph, rng) for _ in range(n_cand)]
+        # Target top-tier architectural quality by default when arch conditioning is active
+        eff_graph = graph
+        if self.model.cfg.enable_arch_cond and graph.quality_score is None:
+            eff_graph = FloorplanGraph(
+                nodes=graph.nodes,
+                edges=graph.edges,
+                boundary=graph.boundary,
+                coord_frame=graph.coord_frame,
+                coords_are_normalized=graph.coords_are_normalized,
+                plan_id=graph.plan_id,
+                quality_score=1.0,
+            )
+
+        eff_guidance = (
+            float(guidance_scale)
+            if guidance_scale is not None
+            else (1.5 if self.model.cfg.enable_arch_cond else 1.0)
+        )
+
+        items = [self._prepare_candidate_item(eff_graph, rng) for _ in range(n_cand)]
         batch = collate_floorplans(items)
 
         tensor_keys = [
@@ -171,6 +199,10 @@ class ConDiffPlanPipeline:
             "fixed_mask",
             "norm_area",
             "has_area",
+            "zone_id",
+            "role_id",
+            "quality_score",
+            "has_quality",
             "padding_mask",
             "room_mask",
             "rel_mask",
@@ -184,7 +216,9 @@ class ConDiffPlanPipeline:
             gen.manual_seed(int(seed))
 
         if sampler == "ddpm":
-            sampled_coords = self.diffusion.sample_ddpm(self.model, device_batch, generator=gen)
+            sampled_coords = self.diffusion.sample_ddpm(
+                self.model, device_batch, generator=gen, guidance_scale=eff_guidance
+            )
         elif sampler == "ddim":
             sampled_coords = self.diffusion.sample_ddim(
                 self.model,
@@ -192,6 +226,7 @@ class ConDiffPlanPipeline:
                 num_steps=num_steps,
                 eta=eta,
                 generator=gen,
+                guidance_scale=eff_guidance,
             )
         else:
             raise ValueError(f"Unknown sampler: {sampler!r}")
@@ -209,10 +244,16 @@ class ConDiffPlanPipeline:
                 compute_metrics=not cleanup,
             )
             if cleanup:
+                target_areas_i = {
+                    n.id: float(n.target_area)
+                    for n in graph_i.nodes
+                    if n.target_area is not None and float(n.target_area) > 0.0
+                }
                 vplan = cleanup_vector_floorplan(
                     vplan,
                     snap_shared_walls=snap_shared_walls,
                     resolve_overlaps=resolve_overlaps,
+                    target_areas=target_areas_i or None,
                 )
             candidates.append(vplan)
 

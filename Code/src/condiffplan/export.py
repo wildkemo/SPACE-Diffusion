@@ -36,6 +36,8 @@ CATEGORY_COLORS: Dict[str, str] = {
     "balcony": "#b3b3b3",
     "storage": "#e5a07a",
     "stair": "#9e9ac8",
+    "corridor": "#d9d2e9",
+    "foyer": "#fce5cd",
 }
 
 
@@ -272,6 +274,7 @@ def plot_vector_floorplan(
             "via_door": "#1f4e78",
             "adjacency": "#2e7d32",
             "via_window": "#ef6c00",
+            "wet_wall": "#0277bd",
         }
         for e in plan.edges:
             if e.source in room_centroids and e.target in room_centroids:

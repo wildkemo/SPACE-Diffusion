@@ -152,6 +152,8 @@ def load_inference_graph(
                 target_area=target_area,
                 has_front_door=bool(n_raw.get("has_front_door", False)),
                 num_exterior_windows=int(n_raw.get("num_exterior_windows", 0)),
+                zone=n_raw.get("zone"),
+                role=n_raw.get("role"),
                 front_door_coords=fd_coords if n_is_fixed else None,
                 exterior_window_coords=ew_coords if n_is_fixed else None,
             )
@@ -195,7 +197,11 @@ def load_inference_graph(
     if cf_raw is not None:
         coord_frame = CoordFrame.from_dict(cf_raw)
     elif (not coords_are_norm) and (all_pts is not None):
-        coord_frame = CoordFrame.from_point_cloud(all_pts, margin=norm_margin)
+        has_unfixed_balcony = any(n.type == "balcony" and not n.is_fixed for n in nodes)
+        has_bnd_coords = bnd_spec is not None and bnd_spec.coords is not None
+        # Reserve exterior headroom inside [-1, 1] when unfixed balconies must attach outside boundary
+        eff_margin = min(float(norm_margin), 0.78) if (has_unfixed_balcony and has_bnd_coords) else float(norm_margin)
+        coord_frame = CoordFrame.from_point_cloud(all_pts, margin=eff_margin)
     else:
         # Unconstrained or already normalized without explicit frame: default 10m-scale display frame
         coord_frame = CoordFrame(center_x=5.0, center_y=5.0, scale=5.0 / norm_margin)
@@ -207,6 +213,11 @@ def load_inference_graph(
         coord_frame=coord_frame,
         coords_are_normalized=coords_are_norm,
         plan_id=payload.get("plan_id") or default_plan_id,
+        quality_score=(
+            float(payload["quality_score"])
+            if payload.get("quality_score") is not None
+            else 1.0
+        ),
     )
     return graph.normalized_copy()
 
@@ -284,6 +295,7 @@ def run_inference(
     show_walls: bool = True,
     snap_shared_walls: bool = True,
     resolve_overlaps: bool = True,
+    guidance_scale: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Run standalone inference on a single JSON spec or directory of JSON specs."""
     input_files = _collect_input_paths(input_path)
@@ -331,6 +343,7 @@ def run_inference(
             cleanup=cleanup,
             snap_shared_walls=snap_shared_walls,
             resolve_overlaps=resolve_overlaps,
+            guidance_scale=guidance_scale,
         )
         assert isinstance(all_candidates, list)
         best_plan = all_candidates[0]
@@ -452,6 +465,12 @@ def main() -> None:
     parser.add_argument("--no-walls", action="store_true", help="Disable dark architectural wall fill inside boundary")
     parser.add_argument("--no-shared-wall-snap", action="store_true", help="Disable cross-room shared-wall snapping")
     parser.add_argument("--no-resolve-overlaps", action="store_true", help="Disable post-process overlap partitioning")
+    parser.add_argument(
+        "--guidance-scale",
+        type=float,
+        default=None,
+        help="Optional Classifier-Free Guidance scale on architectural conditioning (default: 1.5 for v2 models, 1.0 for legacy)",
+    )
     args = parser.parse_args()
 
     run_inference(
@@ -472,6 +491,7 @@ def main() -> None:
         show_walls=not args.no_walls,
         snap_shared_walls=not args.no_shared_wall_snap,
         resolve_overlaps=not args.no_resolve_overlaps,
+        guidance_scale=args.guidance_scale,
     )
 
 

@@ -18,7 +18,13 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Un
 import networkx as nx
 import numpy as np
 
-from condiffplan.config import ELEM_TYPES, GRAPH_EDGE_TYPES, ROOM_TYPES
+from condiffplan.config import (
+    ELEM_TYPES,
+    GRAPH_EDGE_TYPES,
+    ROOM_ROLE_TYPES,
+    ROOM_TYPES,
+    ZONE_TYPES,
+)
 
 
 def _as_coords_array(coords: Optional[Union[Sequence[Sequence[float]], np.ndarray]]) -> Optional[np.ndarray]:
@@ -131,6 +137,8 @@ class RoomNode:
     target_area: Optional[float] = None
     has_front_door: bool = False
     num_exterior_windows: int = 0
+    zone: Optional[str] = None
+    role: Optional[str] = None
     # Optional reference coordinates for attached openings (used in training / fixed-room edits)
     front_door_coords: Optional[List[np.ndarray]] = None
     exterior_window_coords: Optional[List[np.ndarray]] = None
@@ -139,6 +147,14 @@ class RoomNode:
         if self.type not in ROOM_TYPES:
             raise ValueError(
                 f"RoomNode.type must be one of {ROOM_TYPES} (nodes are strictly rooms), got {self.type!r} for node {self.id!r}"
+            )
+        if self.zone is not None and self.zone not in ZONE_TYPES:
+            raise ValueError(
+                f"RoomNode.zone must be one of {ZONE_TYPES}, got {self.zone!r} for node {self.id!r}"
+            )
+        if self.role is not None and self.role not in ROOM_ROLE_TYPES:
+            raise ValueError(
+                f"RoomNode.role must be one of {ROOM_ROLE_TYPES}, got {self.role!r} for node {self.id!r}"
             )
         self.coords = _as_coords_array(self.coords)
         if self.coords is not None:
@@ -164,6 +180,10 @@ class RoomNode:
             "has_front_door": bool(self.has_front_door),
             "num_exterior_windows": int(self.num_exterior_windows),
         }
+        if self.zone is not None:
+            out["zone"] = self.zone
+        if self.role is not None:
+            out["role"] = self.role
         if self.front_door_coords is not None:
             out["front_door_coords"] = [c.tolist() for c in self.front_door_coords]
         if self.exterior_window_coords is not None:
@@ -181,6 +201,8 @@ class RoomNode:
             target_area=d.get("target_area"),
             has_front_door=bool(d.get("has_front_door", False)),
             num_exterior_windows=int(d.get("num_exterior_windows", 0)),
+            zone=d.get("zone"),
+            role=d.get("role"),
             front_door_coords=d.get("front_door_coords"),
             exterior_window_coords=d.get("exterior_window_coords"),
         )
@@ -243,6 +265,7 @@ class FloorplanGraph:
     coord_frame: CoordFrame = field(default_factory=CoordFrame)
     coords_are_normalized: bool = True
     plan_id: Optional[Union[int, str]] = None
+    quality_score: Optional[float] = None
 
     def __post_init__(self) -> None:
         self.validate()
@@ -282,6 +305,8 @@ class FloorplanGraph:
                     target_area=n.target_area,
                     has_front_door=n.has_front_door,
                     num_exterior_windows=n.num_exterior_windows,
+                    zone=n.zone,
+                    role=n.role,
                     front_door_coords=[cf.normalize(c) for c in n.front_door_coords]
                     if n.front_door_coords
                     else None,
@@ -320,10 +345,11 @@ class FloorplanGraph:
             coord_frame=cf,
             coords_are_normalized=True,
             plan_id=self.plan_id,
+            quality_score=self.quality_score,
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "plan_id": self.plan_id,
             "coords_are_normalized": bool(self.coords_are_normalized),
             "coord_frame": self.coord_frame.to_dict(),
@@ -331,6 +357,9 @@ class FloorplanGraph:
             "nodes": [n.to_dict() for n in self.nodes],
             "edges": [e.to_dict() for e in self.edges],
         }
+        if self.quality_score is not None:
+            out["quality_score"] = float(self.quality_score)
+        return out
 
     def to_json(self, indent: int = 2) -> str:
         return json.dumps(self.to_dict(), indent=indent)
@@ -346,6 +375,11 @@ class FloorplanGraph:
             coord_frame=CoordFrame.from_dict(cf_raw) if cf_raw is not None else CoordFrame(),
             coords_are_normalized=bool(payload.get("coords_are_normalized", True)),
             plan_id=payload.get("plan_id"),
+            quality_score=(
+                float(payload["quality_score"])
+                if payload.get("quality_score") is not None
+                else None
+            ),
         )
 
     @classmethod
@@ -355,6 +389,7 @@ class FloorplanGraph:
     def to_networkx(self) -> nx.Graph:
         G = nx.Graph(
             plan_id=self.plan_id,
+            quality_score=self.quality_score,
             coord_frame=self.coord_frame.to_dict(),
             coords_are_normalized=self.coords_are_normalized,
             boundary=self.boundary.to_dict() if self.boundary is not None else None,
@@ -369,6 +404,8 @@ class FloorplanGraph:
                 target_area=n.target_area,
                 has_front_door=n.has_front_door,
                 num_exterior_windows=n.num_exterior_windows,
+                zone=n.zone,
+                role=n.role,
                 front_door_coords=n.front_door_coords,
                 exterior_window_coords=n.exterior_window_coords,
             )
@@ -429,6 +466,8 @@ class FloorplanGraph:
                 target_area=ndata.get("target_area"),
                 has_front_door=bool(ndata.get("has_front_door", False)) or (str(nid) in front_door_rooms),
                 num_exterior_windows=int(ndata.get("num_exterior_windows", 0)),
+                zone=ndata.get("zone"),
+                role=ndata.get("role"),
                 front_door_coords=ndata.get("front_door_coords"),
                 exterior_window_coords=ndata.get("exterior_window_coords"),
             )
@@ -469,6 +508,7 @@ class FloorplanGraph:
             coord_frame=coord_frame,
             coords_are_normalized=coords_are_normalized,
             plan_id=G.graph.get("plan_id"),
+            quality_score=G.graph.get("quality_score"),
         )
 
     def with_fixed_rooms(
@@ -512,6 +552,8 @@ class FloorplanGraph:
                     target_area=n.target_area,
                     has_front_door=n.has_front_door,
                     num_exterior_windows=n.num_exterior_windows,
+                    zone=n.zone,
+                    role=n.role,
                     front_door_coords=fd_by_room.get(n.id) if is_fix else None,
                     exterior_window_coords=ext_win_by_room.get(n.id) if is_fix else None,
                 )
@@ -548,6 +590,7 @@ class FloorplanGraph:
             coord_frame=vector_plan.coord_frame,
             coords_are_normalized=True,
             plan_id=self.plan_id,
+            quality_score=self.quality_score,
         )
 
 

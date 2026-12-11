@@ -128,6 +128,10 @@ class CornerFeatureEmbedding(nn.Module):
         fixed_mask: torch.Tensor,
         norm_area: torch.Tensor,
         has_area: torch.Tensor,
+        zone_id: Optional[torch.Tensor] = None,
+        role_id: Optional[torch.Tensor] = None,
+        quality_score: Optional[torch.Tensor] = None,
+        has_quality: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         dtype = coords_t.dtype
         au = wall_augment(
@@ -136,17 +140,29 @@ class CornerFeatureEmbedding(nn.Module):
             num_points=self.cfg.wall_aug_points,
             alphas=self._wall_alphas,
         )
-        cont_feat = torch.cat(
-            [
-                au,
-                fixed_mask.to(dtype).unsqueeze(-1),
-                norm_area.to(dtype).unsqueeze(-1),
-                has_area.to(dtype).unsqueeze(-1),
-            ],
-            dim=-1,
-        )
+        cont_parts = [
+            au,
+            fixed_mask.to(dtype).unsqueeze(-1),
+            norm_area.to(dtype).unsqueeze(-1),
+            has_area.to(dtype).unsqueeze(-1),
+        ]
+        if self.cfg.enable_arch_cond:
+            q_s = (
+                quality_score.to(dtype)
+                if quality_score is not None
+                else torch.zeros_like(norm_area, dtype=dtype)
+            )
+            h_q = (
+                has_quality.to(dtype)
+                if has_quality is not None
+                else torch.zeros_like(norm_area, dtype=dtype)
+            )
+            cont_parts.extend([q_s.unsqueeze(-1), h_q.unsqueeze(-1)])
+        cont_feat = torch.cat(cont_parts, dim=-1)
 
-        # Weight column layout: [au(2*L), elem_type(nt), elem_idx(ne), corner_idx(nc), f(1), a(1), has_a(1)]
+        # Weight column layout:
+        # Base: [au(2*L), elem_type(nt), elem_idx(ne), corner_idx(nc), f(1), a(1), has_a(1)]
+        # Arch: [au(2*L), elem_type(nt), elem_idx(ne), corner_idx(nc), zone(nz), role(nr), f(1), a(1), has_a(1), q(1), has_q(1)]
         l2 = 2 * self.cfg.wall_aug_points
         nt = self.cfg.num_elem_types
         ne = self.cfg.max_elements
@@ -154,7 +170,14 @@ class CornerFeatureEmbedding(nn.Module):
         o_t = l2
         o_e = o_t + nt
         o_c = o_e + ne
-        o_tail = o_c + nc
+        o_z = o_c + nc
+        if self.cfg.enable_arch_cond:
+            nz = self.cfg.num_zone_types
+            nr = self.cfg.num_role_types
+            o_r = o_z + nz
+            o_tail = o_r + nr
+        else:
+            o_tail = o_z
 
         w = self.proj.weight
         w_cont = torch.cat([w[:, :o_t], w[:, o_tail:]], dim=1)
@@ -162,7 +185,20 @@ class CornerFeatureEmbedding(nn.Module):
         w_emb_dtype = out.dtype
         out = out + F.embedding(elem_type.clamp(0, nt - 1), w[:, o_t:o_e].t().to(w_emb_dtype))
         out = out + F.embedding(elem_idx.clamp(0, ne - 1), w[:, o_e:o_c].t().to(w_emb_dtype))
-        out = out + F.embedding(corner_idx.clamp(0, nc - 1), w[:, o_c:o_tail].t().to(w_emb_dtype))
+        out = out + F.embedding(corner_idx.clamp(0, nc - 1), w[:, o_c:o_z].t().to(w_emb_dtype))
+        if self.cfg.enable_arch_cond:
+            z_ids = (
+                zone_id.clamp(0, nz - 1)
+                if zone_id is not None
+                else torch.zeros_like(elem_type)
+            )
+            r_ids = (
+                role_id.clamp(0, nr - 1)
+                if role_id is not None
+                else torch.zeros_like(elem_type)
+            )
+            out = out + F.embedding(z_ids, w[:, o_z:o_r].t().to(w_emb_dtype))
+            out = out + F.embedding(r_ids, w[:, o_r:o_tail].t().to(w_emb_dtype))
         return self.norm(out)
 
 
@@ -203,6 +239,10 @@ class DiscreteCornerFeatureEmbedding(nn.Module):
         fixed_mask: torch.Tensor,
         norm_area: torch.Tensor,
         has_area: torch.Tensor,
+        zone_id: Optional[torch.Tensor] = None,
+        role_id: Optional[torch.Tensor] = None,
+        quality_score: Optional[torch.Tensor] = None,
+        has_quality: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         dtype = coords_0.dtype
         au = wall_augment(
@@ -216,25 +256,44 @@ class DiscreteCornerFeatureEmbedding(nn.Module):
             num_bits=self.cfg.discrete_num_bits,
             shifts=self._bit_shifts,
         ).to(dtype)
-        cont_feat = torch.cat(
-            [
-                au,
-                bits,
-                fixed_mask.to(dtype).unsqueeze(-1),
-                norm_area.to(dtype).unsqueeze(-1),
-                has_area.to(dtype).unsqueeze(-1),
-            ],
-            dim=-1,
-        )
+        cont_parts = [
+            au,
+            bits,
+            fixed_mask.to(dtype).unsqueeze(-1),
+            norm_area.to(dtype).unsqueeze(-1),
+            has_area.to(dtype).unsqueeze(-1),
+        ]
+        if self.cfg.enable_arch_cond:
+            q_s = (
+                quality_score.to(dtype)
+                if quality_score is not None
+                else torch.zeros_like(norm_area, dtype=dtype)
+            )
+            h_q = (
+                has_quality.to(dtype)
+                if has_quality is not None
+                else torch.zeros_like(norm_area, dtype=dtype)
+            )
+            cont_parts.extend([q_s.unsqueeze(-1), h_q.unsqueeze(-1)])
+        cont_feat = torch.cat(cont_parts, dim=-1)
 
-        # Weight column layout: [au(2*L), bits(2*B), elem_type(nt), elem_idx(ne), corner_idx(nc), f, a, has_a]
+        # Weight column layout:
+        # Base: [au(2*L), bits(2*B), elem_type(nt), elem_idx(ne), corner_idx(nc), f, a, has_a]
+        # Arch: [au(2*L), bits(2*B), elem_type(nt), elem_idx(ne), corner_idx(nc), zone(nz), role(nr), f, a, has_a, q, has_q]
         o_t = 2 * self.cfg.wall_aug_points + self.cfg.discrete_out_dim
         nt = self.cfg.num_elem_types
         ne = self.cfg.max_elements
         nc = self.cfg.max_corners
         o_e = o_t + nt
         o_c = o_e + ne
-        o_tail = o_c + nc
+        o_z = o_c + nc
+        if self.cfg.enable_arch_cond:
+            nz = self.cfg.num_zone_types
+            nr = self.cfg.num_role_types
+            o_r = o_z + nz
+            o_tail = o_r + nr
+        else:
+            o_tail = o_z
 
         w = self.proj.weight
         w_cont = torch.cat([w[:, :o_t], w[:, o_tail:]], dim=1)
@@ -242,7 +301,20 @@ class DiscreteCornerFeatureEmbedding(nn.Module):
         w_emb_dtype = out.dtype
         out = out + F.embedding(elem_type.clamp(0, nt - 1), w[:, o_t:o_e].t().to(w_emb_dtype))
         out = out + F.embedding(elem_idx.clamp(0, ne - 1), w[:, o_e:o_c].t().to(w_emb_dtype))
-        out = out + F.embedding(corner_idx.clamp(0, nc - 1), w[:, o_c:o_tail].t().to(w_emb_dtype))
+        out = out + F.embedding(corner_idx.clamp(0, nc - 1), w[:, o_c:o_z].t().to(w_emb_dtype))
+        if self.cfg.enable_arch_cond:
+            z_ids = (
+                zone_id.clamp(0, nz - 1)
+                if zone_id is not None
+                else torch.zeros_like(elem_type)
+            )
+            r_ids = (
+                role_id.clamp(0, nr - 1)
+                if role_id is not None
+                else torch.zeros_like(elem_type)
+            )
+            out = out + F.embedding(z_ids, w[:, o_z:o_r].t().to(w_emb_dtype))
+            out = out + F.embedding(r_ids, w[:, o_r:o_tail].t().to(w_emb_dtype))
         return self.norm(out)
 
 

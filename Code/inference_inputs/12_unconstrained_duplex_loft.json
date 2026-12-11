@@ -1,0 +1,90 @@
+{
+  "plan_id": "12_unconstrained_duplex_loft",
+  "boundary": {
+    "is_fixed": false,
+    "num_corners": 12
+  },
+  "nodes": [
+    {
+      "id": "living_0",
+      "type": "living",
+      "area_ratio": 0.27,
+      "has_front_door": true,
+      "num_exterior_windows": 3
+    },
+    {
+      "id": "kitchen_0",
+      "type": "kitchen",
+      "area_ratio": 0.095,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "stair_0",
+      "type": "stair",
+      "area_ratio": 0.055,
+      "num_exterior_windows": 0
+    },
+    {
+      "id": "bedroom_0",
+      "type": "bedroom",
+      "area_ratio": 0.145,
+      "num_exterior_windows": 2
+    },
+    {
+      "id": "bedroom_1",
+      "type": "bedroom",
+      "area_ratio": 0.11,
+      "num_exterior_windows": 2
+    },
+    {
+      "id": "bedroom_2",
+      "type": "bedroom",
+      "area_ratio": 0.10,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bathroom_0",
+      "type": "bathroom",
+      "area_ratio": 0.045,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bathroom_1",
+      "type": "bathroom",
+      "area_ratio": 0.04,
+      "num_exterior_windows": 0
+    },
+    {
+      "id": "storage_0",
+      "type": "storage",
+      "area_ratio": 0.025,
+      "num_exterior_windows": 0
+    },
+    {
+      "id": "storage_1",
+      "type": "storage",
+      "area_ratio": 0.03,
+      "num_exterior_windows": 0
+    },
+    {
+      "id": "balcony_0",
+      "type": "balcony",
+      "area_ratio": 0.055,
+      "num_exterior_windows": 0
+    }
+  ],
+  "edges": [
+    {"source": "living_0", "target": "kitchen_0", "type": "adjacency"},
+    {"source": "living_0", "target": "stair_0", "type": "adjacency"},
+    {"source": "kitchen_0", "target": "storage_0", "type": "via_door"},
+    {"source": "living_0", "target": "balcony_0", "type": "via_door"},
+    {"source": "living_0", "target": "bedroom_0", "type": "via_door"},
+    {"source": "living_0", "target": "bedroom_1", "type": "via_door"},
+    {"source": "living_0", "target": "bedroom_2", "type": "via_door"},
+    {"source": "living_0", "target": "bathroom_1", "type": "via_door"},
+    {"source": "bedroom_0", "target": "bathroom_0", "type": "via_door"},
+    {"source": "bedroom_0", "target": "storage_1", "type": "via_door"},
+    {"source": "bedroom_0", "target": "balcony_0", "type": "via_door"},
+    {"source": "bedroom_0", "target": "balcony_0", "type": "via_window"}
+  ]
+}
