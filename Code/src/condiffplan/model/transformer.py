@@ -56,26 +56,45 @@ class SpatialProximityBias(nn.Module):
         padding_mask: torch.Tensor,
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Compute [B, H, M, M] additive spatial attention bias."""
+        """Compute contiguous [B, H, M, M] additive spatial attention bias (stride[-1] == 1).
+
+        Computes the 2-layer MLP in channels-first [B, C, M*M] layout via batched GEMMs
+        instead of NHWC .permute(0, 3, 1, 2) so Inductor+grad_checkpointing SDPA
+        recomputation always receives a bias with contiguous last dimension.
+        """
+        bsz, seqlen, _ = coords.shape
         c = coords.float()
         delta = c.unsqueeze(1) - c.unsqueeze(2)  # [B, M, M, 2] (p_j - p_i)
         dx = delta[..., 0]
         dy = delta[..., 1]
         d2 = dx * dx + dy * dy
         d = torch.sqrt(d2 + 1e-6)
-        feats = torch.stack(
-            [
-                dx,
-                dy,
-                d,
-                torch.log1p(d),
-                torch.exp(-d2 / 0.05),
-                torch.exp(-d2 / 0.25),
-            ],
-            dim=-1,
-        ).to(out_dtype)  # [B, M, M, 6]
+        feats = (
+            torch.stack(
+                [
+                    dx,
+                    dy,
+                    d,
+                    torch.log1p(d),
+                    torch.exp(-d2 / 0.05),
+                    torch.exp(-d2 / 0.25),
+                ],
+                dim=1,
+            )
+            .to(out_dtype)
+            .reshape(bsz, 6, seqlen * seqlen)
+        )  # [B, 6, M*M]
 
-        bias = self.mlp(feats).permute(0, 3, 1, 2)  # [B, H, M, M]
+        lin1: nn.Linear = self.mlp[0]  # type: ignore[assignment]
+        lin2: nn.Linear = self.mlp[2]  # type: ignore[assignment]
+        w1 = lin1.weight.to(out_dtype).unsqueeze(0).expand(bsz, -1, -1)
+        b1 = lin1.bias.to(out_dtype).view(1, -1, 1)
+        w2 = lin2.weight.to(out_dtype).unsqueeze(0).expand(bsz, -1, -1)
+        b2 = lin2.bias.to(out_dtype).view(1, -1, 1)
+        # Use explicit torch.bmm (not 2D@3D torch.matmul, which PyTorch decomposes into
+        # transposed aten.mm -> stride[-1]=H) so output is natively contiguous [B, H, M, M].
+        h = F.silu(torch.bmm(w1, feats) + b1)  # [B, hidden, M*M]
+        bias = (torch.bmm(w2, h) + b2).view(bsz, -1, seqlen, seqlen)  # [B, H, M, M]
         gate = torch.sigmoid(self.t_gate(t_emb)).to(out_dtype).unsqueeze(-1).unsqueeze(-1)  # [B, H, 1, 1]
         valid = (padding_mask.unsqueeze(2) & padding_mask.unsqueeze(1)).unsqueeze(1)
         return (bias * gate).masked_fill(~valid, 0.0)
@@ -220,8 +239,12 @@ class ConDiffPlanTransformer(nn.Module):
         if hop_emb is not None:
             hop_dist = materialize_hop_dist_gpu(batch, max_hop_dist=self.max_hop_dist)
             if hop_dist is not None:
-                hop_oh = F.one_hot(hop_dist, num_classes=self.max_hop_dist + 1).to(attn_dtype)
-                hb = torch.matmul(hop_oh, hop_emb.weight.to(attn_dtype)).permute(0, 3, 1, 2)
+                bsz, seqlen, _ = hop_dist.shape
+                num_hops = self.max_hop_dist + 1
+                h_ids = torch.arange(num_hops, device=hop_dist.device, dtype=hop_dist.dtype).view(1, num_hops, 1)
+                hop_oh = (hop_dist.reshape(bsz, 1, seqlen * seqlen) == h_ids).to(attn_dtype)  # [B, C, M*M]
+                w_hop = hop_emb.weight.t().to(attn_dtype).unsqueeze(0).expand(bsz, -1, -1)
+                hb = torch.bmm(w_hop, hop_oh).view(bsz, hop_emb.embedding_dim, seqlen, seqlen)
                 extra = hb if extra is None else (extra + hb)
         return extra
 
@@ -294,7 +317,11 @@ class ConDiffPlanTransformer(nn.Module):
         t_emb = self.time_embed(timesteps)
         attn_dtype = _active_compute_dtype(x)
         edge_ids = rel_edge_type if rel_edge_type.dtype == torch.long else rel_edge_type.long()
-        rel_edge_oh = F.one_hot(edge_ids, num_classes=self.cfg.num_rel_edge_types).to(attn_dtype)
+        bsz, seqlen = padding_mask.shape
+        e_classes = torch.arange(
+            self.cfg.num_rel_edge_types, device=edge_ids.device, dtype=edge_ids.dtype
+        ).view(1, self.cfg.num_rel_edge_types, 1)
+        rel_edge_oh = (edge_ids.reshape(bsz, 1, seqlen * seqlen) == e_classes).to(attn_dtype)
         precomputed_masks = prepare_tri_branch_masks(padding_mask, room_mask, rel_mask, dtype=attn_dtype)
         pad_mask_f = padding_mask.unsqueeze(-1).to(x.dtype)
         global_extra_bias = self._build_global_extra_bias(
@@ -359,7 +386,11 @@ class ConDiffPlanTransformer(nn.Module):
         t_emb = self.time_embed(timesteps).detach()
         attn_dtype = _active_compute_dtype(x)
         edge_ids = rel_edge_type if rel_edge_type.dtype == torch.long else rel_edge_type.long()
-        rel_edge_oh = F.one_hot(edge_ids, num_classes=self.cfg.num_rel_edge_types).to(attn_dtype)
+        bsz, seqlen = padding_mask.shape
+        e_classes = torch.arange(
+            self.cfg.num_rel_edge_types, device=edge_ids.device, dtype=edge_ids.dtype
+        ).view(1, self.cfg.num_rel_edge_types, 1)
+        rel_edge_oh = (edge_ids.reshape(bsz, 1, seqlen * seqlen) == e_classes).to(attn_dtype)
         precomputed_masks = prepare_tri_branch_masks(padding_mask, room_mask, rel_mask, dtype=attn_dtype)
         pad_mask_f = padding_mask.unsqueeze(-1).to(x.dtype)
         global_extra_bias = self._build_global_extra_bias(

@@ -833,3 +833,44 @@ def test_v4_default_large_presets_spatial_hop_bias_and_exact_sdf_door_losses() -
     loss_tr.backward()
     assert model_t.spatial_bias is not None and model_t.hop_bias is not None
     assert model_t.hop_bias.weight.grad is not None and torch.isfinite(model_t.hop_bias.weight.grad).all()
+
+
+def test_sdpa_biases_have_contiguous_last_dim_with_grad_checkpointing() -> None:
+    """Every SDPA additive attention bias must keep stride(-1) == 1 (including under grad checkpointing)."""
+    import torch.nn.functional as F
+
+    graphs = _make_synthetic_graphs()
+    ds = ResPlanDiffusionDataset(graphs, is_train=False, compact_masks=True)
+    # Single-sample batch (B=1) with non-multiple-of-8 token count exercises the exact
+    # Inductor + grad_checkpointing SDPA efficient-attention bias contiguity requirement.
+    batch = collate_floorplans([ds[0]])
+    cfg = ModelConfig.preset("tiny")
+    cfg.dropout = 0.1
+    cfg.grad_checkpointing = True
+    model = ConDiffPlanTransformer(cfg)
+    model.train()
+
+    orig_sdpa = F.scaled_dot_product_attention
+    checked = 0
+
+    def _spy_sdpa(q, k, v, attn_mask=None, **kw):
+        nonlocal checked
+        if attn_mask is not None:
+            assert attn_mask.stride(-1) == 1, f"SDPA bias last dim must be contiguous, got stride={attn_mask.stride()}"
+            checked += 1
+        return orig_sdpa(q, k, v, attn_mask=attn_mask, **kw)
+
+    t = torch.tensor([5], dtype=torch.long)
+    F.scaled_dot_product_attention = _spy_sdpa
+    try:
+        out_cont = model(batch["coords"], t, batch)
+        out_disc = model.forward_discrete(batch["coords"], t, batch)
+        (out_cont.sum() + out_disc.sum()).backward()
+    finally:
+        F.scaled_dot_product_attention = orig_sdpa
+
+    assert checked >= 6
+    assert model.spatial_bias is not None and model.hop_bias is not None
+    assert model.hop_bias.weight.grad is not None and torch.isfinite(model.hop_bias.weight.grad).all()
+    assert model.discrete_hop_bias is not None
+    assert model.discrete_hop_bias.weight.grad is not None and torch.isfinite(model.discrete_hop_bias.weight.grad).all()

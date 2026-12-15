@@ -21,30 +21,59 @@ python preprocess.py --data ../Dataset/ResPlan.pkl --split ../Dataset/split.json
 Saves checkpoints to `Code/checkpoints/best.pt`, `latest.pt`, and `step_<N>.pt`.
 
 Model presets:
-- `default` — **12L × 768d × 12H** (`d_ff=3072`, `4L` discrete branch, **~231M params**, 2D spatial proximity bias, graph hop-distance bias, QK-Norm, learnable branch gates, `48×48` exact-polygon SDF & door-wall losses, Min-SNR-5, complexity-balanced sampling).
-- `large` — 10L × 640d × 10H (~115M params, `3L` discrete branch).
-- `medium` — 6L × 512d × 8H (~55M params, `2L` discrete branch).
-- `small` / `tiny` — lightweight debugging presets.
+- `default` — **12L × 768d × 12H** (`d_ff=3072`, `4L` discrete branch, **~232M params**, 2D spatial proximity bias, graph hop-distance bias, QK-Norm, learnable branch gates, `48×48` exact-polygon SDF & door-wall losses, Min-SNR-5, complexity-balanced sampling).
+- `large` — 10L × 640d × 10H (~132M params, `3L` discrete branch).
+- `medium` — 6L × 512d × 8H (~53M params, `2L` discrete branch).
+- `small` / `tiny` — lightweight debugging presets (~10M / ~1.2M params).
 
-Recommended full training (NVIDIA 24 GB+ GPU with Linux `torch.compile`):
+Before running on Linux with `--compile`, set these once per terminal session to avoid CUDA allocator fragmentation across variable-length buckets and silence the Triton FP-fusion notice:
+```bash
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export TRITON_DEFAULT_FP_FUSION=1
+```
+
+### VRAM-Specific Training Commands (Effective `batch_size=64`)
+
+**80 GB VRAM (A100 80GB / H100 — full single-shot batch, no checkpointing):**
 ```bash
 python train.py --preset default --batch-size 64 --steps 500000 --compile --include-augmented
 ```
+*(For faster throughput on 80 GB, you can also use `--batch-size 128`.)*
 
-High-VRAM GPU (40–80 GB, e.g. A100/H100/L40S):
+**40–48 GB VRAM (A100 40GB / L40S / A6000 / A40):**
 ```bash
-python train.py --preset default --batch-size 128 --steps 500000 --compile --include-augmented
+python train.py --preset default --batch-size 64 --micro-batch-size 32 --steps 500000 --compile --include-augmented
 ```
 
-Mid-VRAM GPU (12–16 GB, effective batch size 64):
+**32 GB VRAM (RTX 5090):**
 ```bash
+# Recommended (OOM-proof across all buckets, 2× grad accumulation):
 python train.py --preset default --batch-size 64 --micro-batch-size 32 --grad-checkpointing --steps 500000 --compile --include-augmented
+
+# Alternative without gradient checkpointing (4× grad accumulation, no recompute overhead):
+python train.py --preset default --batch-size 64 --micro-batch-size 16 --steps 500000 --compile --include-augmented
 ```
 
-Lower-VRAM GPU (8–10 GB, effective batch size 64):
+**24 GB VRAM (RTX 4090 / RTX 3090 / L4):**
 ```bash
-python train.py --preset large --batch-size 64 --micro-batch-size 16 --grad-checkpointing --steps 500000
+python train.py --preset default --batch-size 64 --micro-batch-size 16 --grad-checkpointing --steps 500000 --compile --include-augmented
 ```
+
+**12–16 GB VRAM (RTX 4070 Ti / 4080 / T4):**
+```bash
+# Default 232M model:
+python train.py --preset default --batch-size 64 --micro-batch-size 8 --grad-checkpointing --steps 500000 --compile --include-augmented
+
+# Faster alternative with the 132M large preset:
+python train.py --preset large --batch-size 64 --micro-batch-size 16 --grad-checkpointing --steps 500000 --compile --include-augmented
+```
+
+**8–10 GB VRAM (RTX 3070 / 3080 / 4060):**
+```bash
+python train.py --preset medium --batch-size 64 --micro-batch-size 16 --grad-checkpointing --steps 500000 --include-augmented
+```
+
+*(Tip: add `--profile-steps 10` to any command above to benchmark step speed and verify VRAM fit before starting a full run.)*
 
 Useful training flags:
 - `--complexity-sampling-power 1.0` — upsampling exponent for larger multi-room floorplans in `BucketBatchSampler`.

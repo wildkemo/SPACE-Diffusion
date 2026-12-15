@@ -176,7 +176,7 @@ class TriBranchAttention(nn.Module):
             rel_edge_type: [B, M, M] uint8 or long (relational edge type ID)
             precomputed_masks: optional (gr_bias, rel_mask_bias) additive float masks
             pad_mask_f: optional pre-cast [B, M, 1] padding mask
-            rel_edge_oh: optional precomputed [B, M, M, num_rel_edge_types] one-hot tensor
+            rel_edge_oh: optional precomputed [B, num_rel_edge_types, M*M] (or [B, M, M, C]) one-hot tensor
             global_extra_bias: optional [B, H, M, M] 2D spatial + graph hop-distance bias
         """
         bsz, seqlen, _ = x.shape
@@ -192,12 +192,22 @@ class TriBranchAttention(nn.Module):
                 dtype=attn_dtype,
             )
 
-        # Compute typed-edge bias via matmul on one-hot edge IDs (zero atomicAdd contention in
-        # backward, especially under torch.compile/Triton where embedding backward uses atomic_add).
+        # Compute typed-edge bias in channels-first [B, H, M, M] layout via matmul on one-hot IDs:
+        # 1) Zero atomicAdd contention in backward (unlike nn.Embedding backward under Triton).
+        # 2) Guarantees contiguous last dimension (stride[-1] == 1) without NHWC .permute(0,3,1,2),
+        #    preventing Inductor + grad_checkpointing SDPA recomputation from crashing with
+        #    `RuntimeError: (*bias): last dimension must be contiguous`.
+        num_e = self.edge_bias.num_embeddings
         if rel_edge_oh is None:
             edge_ids = rel_edge_type if rel_edge_type.dtype == torch.long else rel_edge_type.long()
-            rel_edge_oh = F.one_hot(edge_ids, num_classes=self.edge_bias.num_embeddings).to(attn_dtype)
-        eb = torch.matmul(rel_edge_oh, self.edge_bias.weight.to(attn_dtype)).permute(0, 3, 1, 2)
+            e_classes = torch.arange(num_e, device=edge_ids.device, dtype=edge_ids.dtype).view(1, num_e, 1)
+            rel_edge_oh_c = (edge_ids.reshape(bsz, 1, seqlen * seqlen) == e_classes).to(attn_dtype)
+        elif rel_edge_oh.ndim == 4:
+            rel_edge_oh_c = rel_edge_oh.permute(0, 3, 1, 2).reshape(bsz, num_e, seqlen * seqlen)
+        else:
+            rel_edge_oh_c = rel_edge_oh
+        w_edge = self.edge_bias.weight.t().to(attn_dtype).unsqueeze(0).expand(bsz, -1, -1)
+        eb = torch.bmm(w_edge, rel_edge_oh_c).view(bsz, self.n_heads, seqlen, seqlen)
         rel_bias = eb + rel_mask_bias
 
         drop_p = self.dropout_p if self.training else 0.0
