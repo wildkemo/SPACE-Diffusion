@@ -294,7 +294,7 @@ class TrainConfig:
     num_workers: int = -1
     log_every: int = 100
     val_every: int = 2_000
-    save_every: int = 10_000
+    save_every: int = 0  # Disabled by default; only best.pt and latest.pt are written
     early_stop_patience: int = 0       # 0 = disabled; N = stop after N val checks without improvement
     early_stop_min_delta: float = 1e-4
     early_stop_min_steps: int = 50_000

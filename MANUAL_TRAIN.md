@@ -18,7 +18,7 @@ python preprocess.py --data ../Dataset/ResPlan.pkl --split ../Dataset/split.json
 ```
 
 ## 4. Train Model
-Saves checkpoints to `Code/checkpoints/best.pt`, `latest.pt`, and `step_<N>.pt`.
+Saves checkpoints to `Code/checkpoints/best.pt` and `latest.pt`.
 
 Model presets:
 - `default` — **12L × 768d × 12H** (`d_ff=3072`, `4L` discrete branch, **~232M params**, 2D spatial proximity bias, graph hop-distance bias, QK-Norm, learnable branch gates, `48×48` exact-polygon SDF & door-wall losses, Min-SNR-5, complexity-balanced sampling).

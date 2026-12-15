@@ -160,7 +160,7 @@ def _print_banner(
         ),
         (
             "Checkpoints",
-            f"{train_cfg.checkpoint_dir}  (val every {train_cfg.val_every:,}, save every {train_cfg.save_every:,})",
+            f"{train_cfg.checkpoint_dir}  (val every {train_cfg.val_every:,}; best.pt & latest.pt only)",
         ),
     ]
     if resume_path is not None and start_step > 0:
@@ -243,6 +243,10 @@ class _AsyncCheckpointSaver:
                 torch.save(payload, tmp_path)
                 os.replace(tmp_path, path)
             except BaseException as exc:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 self._error = exc
             finally:
                 self._q.task_done()
@@ -950,13 +954,6 @@ def run_training(
                     )
                     early_stopped = True
                     break
-
-            if step % train_cfg.save_every == 0:
-                milestone_path = ckpt_dir / f"step_{step}.pt"
-                _save_ckpt(milestone_path, step, best_val_loss, include_optimizer=False)
-                tqdm.write(
-                    f"{ansi.magenta('  ★ CKPT')} step {step:,} │ {ansi.dim(f'saved {milestone_path.name}')}"
-                )
     finally:
         pbar.close()
         ckpt_saver.close()
