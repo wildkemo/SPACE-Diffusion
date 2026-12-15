@@ -41,9 +41,10 @@ condiff-infer = "condiffplan.infer:main"
 condiff-eval = "condiffplan.eval:main"
 condiff-dxf = "cad_export.cli:main"
 condiff-ifc = "ifc_export.cli:main"
+condiff-view = "viewer_3d.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/condiffplan", "src/cad_export", "src/ifc_export"]
+packages = ["src/condiffplan", "src/cad_export", "src/ifc_export", "src/viewer_3d"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

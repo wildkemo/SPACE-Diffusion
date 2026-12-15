@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ResPlan 3D Floorplan Viewer</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div id="app">
+    <header id="toolbar">
+      <div class="toolbar-group brand-group">
+        <span class="brand">ResPlan 3D</span>
+        <div class="file-picker-wrap">
+          <select id="fileSelect" title="Select floorplan JSON"></select>
+          <span id="dirtyDot" class="dirty-dot hidden" title="Unsaved changes"></span>
+        </div>
+      </div>
+
+      <div class="toolbar-group">
+        <button id="btnCamera" class="tool-btn" title="Toggle 3D Perspective / 2D Top-Down (Keys 2 / 3)">
+          <span id="btnCameraLabel">3D Orbit</span>
+        </button>
+        <button id="btnResetCam" class="tool-btn" title="Reset camera framing (Key R)">Fit</button>
+        <span class="sep"></span>
+        <button id="btnSnap" class="tool-btn active" title="Toggle 0.05m grid snap (Key G)">Snap 5cm</button>
+        <button id="btnLabels" class="tool-btn active" title="Toggle room labels (Key L)">Labels</button>
+        <button id="btnFixed" class="tool-btn" title="Respect is_fixed=true locks from JSON">Lock Fixed</button>
+      </div>
+
+      <div class="toolbar-group">
+        <button id="btnUndo" class="tool-btn" disabled title="Undo (Ctrl+Z)">Undo</button>
+        <button id="btnRedo" class="tool-btn" disabled title="Redo (Ctrl+Y)">Redo</button>
+        <span class="sep"></span>
+        <button id="btnSave" class="tool-btn primary" disabled title="Save changes to source JSON (Ctrl+S)">Save</button>
+        <button id="btnSaveAs" class="tool-btn" title="Save edited JSON to a new filename">Save As</button>
+        <button id="btnReload" class="tool-btn" title="Discard unsaved changes and reload from disk">Reload</button>
+      </div>
+    </header>
+
+    <main id="viewport">
+      <canvas id="canvas3d"></canvas>
+
+      <div id="inspector" class="hud-card">
+        <div class="inspector-title" id="inspTitle">No element selected</div>
+        <div class="inspector-sub" id="inspSub">Click a wall, door, or window to select and drag its position.</div>
+        <div class="inspector-metrics" id="inspMetrics"></div>
+      </div>
+
+      <div id="shortcuts" class="hud-card">
+        <span><b>Drag</b> move wall / opening</span>
+        <span><b>Right-drag</b> pan</span>
+        <span><b>Scroll</b> zoom</span>
+        <span><b>2 / 3</b> 2D / 3D</span>
+        <span><b>Ctrl+Z</b> undo</span>
+        <span><b>Ctrl+S</b> save</span>
+      </div>
+
+      <div id="toast" class="toast hidden"></div>
+    </main>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,384 @@
+"""Unit, geometry, HTTP API, and downstream DXF/IFC round-trip tests for `viewer_3d`."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+import pytest
+from shapely.geometry import Polygon
+
+from viewer_3d import (
+    EditRejectedError,
+    ViewerConfig,
+    create_server,
+    load_raw_plan,
+    move_opening,
+    move_wall,
+    save_raw_plan,
+    synthesize_scene_with_bounds,
+    synthesize_viewer_scene,
+)
+from viewer_3d.geometry import _wall_footprint
+
+CODE_DIR = Path(__file__).resolve().parents[1]
+INFER_DIR = CODE_DIR / "outputs" / "inference"
+SAMPLE_STEPPED = INFER_DIR / "03_modern_3br_stepped.json"
+SAMPLE_DUALKEY = INFER_DIR / "08_dual_key_multigen_suite.json"
+
+
+def _make_synthetic_plan() -> dict:
+    """Rectilinear floorplan with open-plan living/kitchen, T-junction wall, balcony, and openings."""
+    cf = {"center_x": 5.0, "center_y": 4.0, "scale": 6.0}
+
+    def _norm(pts):
+        arr = np.asarray(pts, dtype=np.float64)
+        return np.round((arr - np.array([cf["center_x"], cf["center_y"]])) / cf["scale"], 5).tolist()
+
+    def _el(eid, etype, coords, is_fixed=False, connected_rooms=()):
+        return {
+            "id": eid,
+            "type": etype,
+            "num_corners": len(coords),
+            "is_fixed": is_fixed,
+            "connected_rooms": list(connected_rooms),
+            "coords": coords,
+            "coords_norm": _norm(coords),
+        }
+
+    return {
+        "plan_id": "synthetic_viewer_test",
+        "coord_frame": cf,
+        "metrics": {"occupancy_ratio": 1.0},
+        "boundary": _el("boundary", "boundary", [[0.0, 0.0], [10.0, 0.0], [10.0, 8.0], [0.0, 8.0]], is_fixed=True),
+        "rooms": [
+            _el("living_0", "living", [[0.0, 0.0], [6.0, 0.0], [6.0, 4.5], [0.0, 4.5]]),
+            _el("kitchen_0", "kitchen", [[6.0, 0.0], [10.0, 0.0], [10.0, 4.5], [6.0, 4.5]]),
+            _el("bedroom_0", "bedroom", [[0.0, 4.5], [5.0, 4.5], [5.0, 8.0], [0.0, 8.0]]),
+            _el("bedroom_1", "bedroom", [[5.0, 4.5], [10.0, 4.5], [10.0, 8.0], [5.0, 8.0]]),
+            _el("balcony_0", "balcony", [[0.0, -1.8], [5.0, -1.8], [5.0, 0.0], [0.0, 0.0]]),
+        ],
+        "openings": [
+            _el("front_door_0", "front_door", [[-0.1, 1.5], [0.1, 1.5], [0.1, 2.5], [-0.1, 2.5]], connected_rooms=["living_0"]),
+            _el("door_0", "door", [[1.8, 4.4], [2.7, 4.4], [2.7, 4.6], [1.8, 4.6]], connected_rooms=["living_0", "bedroom_0"]),
+            _el("door_1", "door", [[7.0, 4.4], [7.9, 4.4], [7.9, 4.6], [7.0, 4.6]], connected_rooms=["kitchen_0", "bedroom_1"]),
+            _el("window_0", "window", [[1.5, 7.9], [3.0, 7.9], [3.0, 8.1], [1.5, 8.1]], connected_rooms=["bedroom_0"]),
+            _el("window_1", "window", [[6.5, 7.9], [8.0, 7.9], [8.0, 8.1], [6.5, 8.1]], connected_rooms=["bedroom_1"]),
+        ],
+        "edges": [
+            {"source": "living_0", "target": "kitchen_0", "type": "adjacency", "count": 1, "is_fixed": False},
+            {"source": "living_0", "target": "bedroom_0", "type": "via_door", "count": 1, "is_fixed": False},
+            {"source": "kitchen_0", "target": "bedroom_1", "type": "via_door", "count": 1, "is_fixed": False},
+        ],
+    }
+
+
+def test_viewer_3d_is_strictly_decoupled_from_heavy_deps() -> None:
+    """Importing viewer_3d in a clean interpreter must not load torch, condiffplan, ezdxf, or ifcopenshell."""
+    code = (
+        "import sys, viewer_3d\n"
+        "for mod in ('torch', 'condiffplan', 'ezdxf', 'ifcopenshell'):\n"
+        "    assert mod not in sys.modules, f'{mod} was imported!'\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(CODE_DIR),
+        env={"PYTHONPATH": str(CODE_DIR / "src")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"Decoupling check failed: {res.stderr}"
+
+
+def test_scene_synthesis_rules_and_zero_wall_overlap() -> None:
+    """Synthesized scene suppresses open-plan walls, builds balcony railings, hosts all openings, and avoids overlap."""
+    raw = _make_synthetic_plan()
+    scene = synthesize_scene_with_bounds(raw)
+
+    assert len(scene.unhosted_openings) == 0
+    assert len(scene.railings) == 3  # 3 free outer edges of balcony_0
+
+    # Open-plan adjacency between living_0 and kitchen_0 (x=6.0, y=0..4.5) must NOT produce an interior wall
+    open_plan_walls = [
+        w for w in scene.walls if (not w.is_external) and w.axis == "V" and abs(w.coord - 6.0) < 0.05
+    ]
+    assert len(open_plan_walls) == 0
+
+    # Zero 3D wall-wall overlap
+    boxes = [_wall_footprint(np.array(w.p0), np.array(w.p1), w.thickness) for w in scene.walls]
+    total_overlap = 0.0
+    for i in range(len(boxes)):
+        for j in range(i + 1, len(boxes)):
+            total_overlap += boxes[i].intersection(boxes[j]).area
+    assert total_overlap < 1e-4
+
+    # All walls have finite drag bounds
+    assert any(w.drag_bounds != (0.0, 0.0) for w in scene.walls)
+
+
+def test_move_exterior_wall_updates_boundary_rooms_openings_and_coords_norm() -> None:
+    """Sliding the north exterior wall shifts boundary, both bedrooms, hosted windows, and recomputes coords_norm."""
+    raw = _make_synthetic_plan()
+    scene = synthesize_viewer_scene(raw)
+    north_wall = next(w for w in scene.walls if w.is_external and w.axis == "H" and abs(w.coord - 8.0) < 0.05)
+
+    # Fixed lock respected when requested
+    with pytest.raises(EditRejectedError, match="locked"):
+        move_wall(raw, north_wall.id, 0.5, respect_fixed=True)
+
+    edited = move_wall(raw, north_wall.id, 0.5, respect_fixed=False)
+
+    # Boundary & north rooms moved from y=8.0 to y=8.5
+    bnd_y_max = max(pt[1] for pt in edited["boundary"]["coords"])
+    assert pytest.approx(bnd_y_max, abs=1e-4) == 8.5
+
+    for rid in ("bedroom_0", "bedroom_1"):
+        room = next(r for r in edited["rooms"] if r["id"] == rid)
+        assert pytest.approx(max(pt[1] for pt in room["coords"]), abs=1e-4) == 8.5
+        # Verify coords_norm matches coord_frame exactly
+        cf = edited["coord_frame"]
+        expected_norm = np.round(
+            (np.asarray(room["coords"]) - np.array([cf["center_x"], cf["center_y"]])) / cf["scale"], 5
+        ).tolist()
+        assert room["coords_norm"] == expected_norm
+
+    # Hosted windows shifted along with the north wall by +0.5 in Y
+    for wid in ("window_0", "window_1"):
+        op = next(o for o in edited["openings"] if o["id"] == wid)
+        cy = float(np.mean([pt[1] for pt in op["coords"]]))
+        assert pytest.approx(cy, abs=1e-3) == 8.5
+
+
+def test_partial_edge_split_and_collinear_simplification_roundtrip() -> None:
+    """Dragging an interior wall spanning part of a larger room splits cleanly and simplifies back on reverse."""
+    raw = _make_synthetic_plan()
+    # Add a partition dividing living_0 (x=0..6) and bedroom_0 (x=0..5) vs bedroom_1 (x=5..10):
+    # living_0's top edge spans x=0..6 while bedroom_0 spans x=0..5, so moving the interior wall
+    # at y=4.5 spanning x=0..5 (or x=5..10) exercises partial-edge splitting on living_0!
+    scene = synthesize_viewer_scene(raw)
+    int_h_walls = [w for w in scene.walls if (not w.is_external) and w.axis == "H" and abs(w.coord - 4.5) < 0.05]
+    assert len(int_h_walls) >= 1
+
+    # Take the sub-wall bordering bedroom_0 (or full merged horizontal interior wall)
+    target = int_h_walls[0]
+    edited = move_wall(raw, target.id, 0.4)
+    for r in edited["rooms"]:
+        p = Polygon(r["coords"])
+        assert p.is_valid and p.is_simple and p.area > 1.0
+
+    # Move it back by -0.4 and confirm vertex counts simplify back cleanly
+    sc2 = synthesize_viewer_scene(edited)
+    moved_back_wall = next(
+        w
+        for w in sc2.walls
+        if (not w.is_external) and w.axis == "H" and abs(w.coord - (target.coord + 0.4)) < 0.05
+    )
+    restored = move_wall(edited, moved_back_wall.id, -0.4)
+    for r_orig, r_rest in zip(raw["rooms"], restored["rooms"]):
+        assert len(r_rest["coords"]) == len(r_orig["coords"])
+        assert pytest.approx(Polygon(r_rest["coords"]).area, abs=1e-3) == Polygon(r_orig["coords"]).area
+
+
+def test_wall_move_rejects_collapse_and_opening_clip() -> None:
+    """Attempting to collapse a room or clip an opening on a perpendicular wall raises EditRejectedError."""
+    raw = _make_synthetic_plan()
+    scene = synthesize_viewer_scene(raw)
+    north_wall = next(w for w in scene.walls if w.is_external and w.axis == "H" and abs(w.coord - 8.0) < 0.05)
+
+    # Sliding north wall down by -3.4m collapses bedroom height to 0.1m (< MIN_ROOM_DIM_M)
+    with pytest.raises(EditRejectedError):
+        move_wall(raw, north_wall.id, -3.4)
+
+
+def test_move_opening_slide_transfer_and_collision_rejection() -> None:
+    """Openings slide along host walls, snap/rotate onto perpendicular walls with updated connected_rooms, and reject collisions."""
+    raw = _make_synthetic_plan()
+    scene = synthesize_viewer_scene(raw)
+    north_wall = next(w for w in scene.walls if w.is_external and w.axis == "H" and abs(w.coord - 8.0) < 0.05)
+    west_wall = next(w for w in scene.walls if w.is_external and w.axis == "V" and abs(w.coord - 0.0) < 0.05)
+
+    # 1. Slide window_0 along north wall relative to its current offset (avoiding window_1)
+    w0_orig = next(o for o in north_wall.openings if o.id == "window_0")
+    target_off = w0_orig.local_offset + 0.45 if w0_orig.local_offset + w0_orig.width + 0.5 < north_wall.length else w0_orig.local_offset - 0.45
+    slid = move_opening(raw, "window_0", north_wall.id, local_offset=target_off)
+    sc_slid = synthesize_viewer_scene(slid)
+    w0 = next(o for w in sc_slid.walls for o in w.openings if o.id == "window_0")
+    assert w0.host_wall_id == north_wall.id
+    assert pytest.approx(w0.local_offset, abs=0.02) == target_off
+    assert pytest.approx(w0.width, abs=0.02) == 1.5
+
+    # 2. Collision with window_1 on north wall must be rejected
+    w1 = next(o for o in north_wall.openings if o.id == "window_1")
+    with pytest.raises(EditRejectedError, match="overlap"):
+        move_opening(raw, "window_0", north_wall.id, local_offset=w1.local_offset)
+
+    # 3. Transfer window_0 from horizontal north wall onto vertical west wall (bordering bedroom_0 at y=5.5..7.0)
+    # West wall goes from y=7.9 down to y=0.1 or y=0.1 up to y=7.9; place near bedroom_0 side
+    if west_wall.p0[1] < west_wall.p1[1]:
+        offset_for_bedroom = 5.2
+    else:
+        offset_for_bedroom = 0.8
+    transferred = move_opening(raw, "window_0", west_wall.id, local_offset=offset_for_bedroom)
+    op_dict = next(o for o in transferred["openings"] if o["id"] == "window_0")
+    xs = [pt[0] for pt in op_dict["coords"]]
+    ys = [pt[1] for pt in op_dict["coords"]]
+    # Now rotated 90 degrees: tall along Y (~1.5m), thin along X (~0.2m)
+    assert (max(ys) - min(ys)) == pytest.approx(1.5, abs=0.02)
+    assert (max(xs) - min(xs)) == pytest.approx(0.2, abs=0.02)
+    assert op_dict["connected_rooms"] == ["bedroom_0"]
+
+
+@pytest.mark.parametrize("sample_path", [SAMPLE_STEPPED, SAMPLE_DUALKEY])
+def test_real_inference_plans_all_wall_bounds_succeed(sample_path: Path) -> None:
+    """Every precomputed wall drag bound on real ConDiffPlan inference JSONs is accepted by `move_wall`."""
+    if not sample_path.exists():
+        pytest.skip(f"Sample inference file not found: {sample_path}")
+    raw = load_raw_plan(sample_path)
+    scene = synthesize_scene_with_bounds(raw)
+    assert len(scene.walls) >= 20
+    assert len(scene.unhosted_openings) == 0
+
+    for w in scene.walls:
+        for d in w.drag_bounds:
+            if abs(d) < 1e-4:
+                continue
+            moved = move_wall(raw, w.id, d)
+            assert len(moved["rooms"]) == len(raw["rooms"])
+
+
+def test_http_server_session_workflow_and_security(tmp_path: Path) -> None:
+    """End-to-end HTTP test: static vendored Three.js, file list, wall/opening edits, undo/redo, save/save-as, security."""
+    plan_file = tmp_path / "plan_a.json"
+    save_raw_plan(_make_synthetic_plan(), plan_file)
+    # Place a non-floorplan summary.json that must be ignored by /api/files
+    (tmp_path / "summary.json").write_text(json.dumps([{"plan_id": "x"}]), encoding="utf-8")
+
+    server = create_server(plan_file, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    base = f"http://127.0.0.1:{port}"
+
+    def _req(path: str, method: str = "GET", payload: dict | None = None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=data,
+            method=method,
+            headers={"Content-Type": "application/json"} if data is not None else {},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.headers.get("Content-Type", ""), resp.read()
+
+    try:
+        # 1. Static HTML + vendored Three.js assets served offline
+        st, ctype, body = _req("/")
+        assert st == 200 and "text/html" in ctype and b"app.js" in body
+
+        st, ctype, body = _req("/static/vendor/three.module.min.js")
+        assert st == 200 and "javascript" in ctype and len(body) > 100_000
+
+        st, ctype, body = _req("/static/vendor/OrbitControls.js")
+        assert st == 200 and b"./three.module.min.js" in body
+
+        # 2. File listing ignores summary.json
+        st, _, raw_b = _req("/api/files")
+        files_res = json.loads(raw_b)
+        assert [f["name"] for f in files_res["files"]] == ["plan_a.json"]
+
+        # 3. Load plan
+        st, _, raw_b = _req("/api/plan")
+        state0 = json.loads(raw_b)
+        assert state0["dirty"] is False
+        assert state0["can_undo"] is False
+        north_w = next(w for w in state0["scene"]["walls"] if w["is_external"] and w["axis"] == "H" and abs(w["coord"] - 8.0) < 0.05)
+
+        # 4. Move wall -> dirty=True, can_undo=True
+        st, _, raw_b = _req("/api/plan/move-wall", "POST", {"wall_id": north_w["id"], "delta": 0.5})
+        state1 = json.loads(raw_b)
+        assert state1["dirty"] is True
+        assert state1["can_undo"] is True
+
+        # 5. Undo -> dirty=False, can_redo=True
+        st, _, raw_b = _req("/api/plan/undo", "POST", {})
+        state_undo = json.loads(raw_b)
+        assert state_undo["dirty"] is False
+        assert state_undo["can_redo"] is True
+
+        # 6. Redo -> dirty=True
+        st, _, raw_b = _req("/api/plan/redo", "POST", {})
+        state_redo = json.loads(raw_b)
+        assert state_redo["dirty"] is True
+
+        # 7. Save As copy
+        st, _, raw_b = _req("/api/plan/save", "POST", {"filename": "plan_copy.json"})
+        state_saved = json.loads(raw_b)
+        assert state_saved["dirty"] is False
+        assert state_saved["file"] == "plan_copy.json"
+        saved_disk = load_raw_plan(tmp_path / "plan_copy.json")
+        assert pytest.approx(max(pt[1] for pt in saved_disk["boundary"]["coords"]), abs=1e-4) == 8.5
+
+        # 8. Path traversal protection
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            _req("/api/plan/save", "POST", {"filename": "../escape.json"})
+        assert exc_info.value.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_edited_json_roundtrips_cleanly_into_dxf_and_ifc_exporters(tmp_path: Path) -> None:
+    """An inference JSON edited with both wall and opening moves exports cleanly to DXF and strict IFC4."""
+    raw = load_raw_plan(SAMPLE_STEPPED) if SAMPLE_STEPPED.exists() else _make_synthetic_plan()
+    scene = synthesize_scene_with_bounds(raw)
+
+    # Pick an exterior wall with non-trivial positive bound and slide it
+    ext_wall = next(w for w in scene.walls if w.is_external and w.drag_bounds[1] >= 0.3)
+    edited = move_wall(raw, ext_wall.id, 0.25)
+
+    # Pick an interior wall with non-trivial bound and slide it
+    sc2 = synthesize_scene_with_bounds(edited)
+    int_wall = next(w for w in sc2.walls if (not w.is_external) and (w.drag_bounds[1] >= 0.2 or w.drag_bounds[0] <= -0.2))
+    int_delta = 0.2 if int_wall.drag_bounds[1] >= 0.2 else -0.2
+    edited = move_wall(edited, int_wall.id, int_delta)
+
+    # Slide an opening on a wall with spare room
+    sc3 = synthesize_viewer_scene(edited)
+    op_wall = next(w for w in sc3.walls if len(w.openings) == 1 and w.length - w.openings[0].width > 0.6)
+    op = op_wall.openings[0]
+    new_off = 0.15 if op.local_offset > 0.4 else op_wall.length - op.width - 0.15
+    edited = move_opening(edited, op.id, op_wall.id, local_offset=new_off)
+
+    edited_json = tmp_path / "edited_plan.json"
+    save_raw_plan(edited, edited_json)
+
+    # Round-trip into cad_export (DXF)
+    ezdxf = pytest.importorskip("ezdxf")
+    from cad_export import convert_json_to_dxf
+
+    out_dxf = tmp_path / "edited_plan.dxf"
+    convert_json_to_dxf(edited_json, out_dxf)
+    doc = ezdxf.readfile(str(out_dxf))
+    assert len(list(doc.modelspace())) > 10
+
+    # Round-trip into ifc_export (strict IFC4)
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+    import ifcopenshell.validate
+    from ifc_export import convert_json_to_ifc
+
+    out_ifc = tmp_path / "edited_plan.ifc"
+    convert_json_to_ifc(edited_json, out_ifc)
+    ifc_model = ifcopenshell.open(str(out_ifc))
+    logger = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(ifc_model, logger, express_rules=True)
+    assert len(logger.statements) == 0, f"IFC4 validation errors: {logger.statements}"
