@@ -88,8 +88,12 @@ def resolve_micro_batch_size(
     total_vram_gb: float,
     requested_micro_batch_size: Optional[int] = None,
     device_type: str = "cuda",
+    model_params: Optional[int] = None,
 ) -> Tuple[int, int]:
     """Choose a VRAM-safe micro-batch size while preserving logical `batch_size`.
+
+    Scales thresholds automatically when `model_params` indicates a larger backbone
+    (e.g., 12L×768d ~231M default or 10L×640d ~115M large preset).
 
     Returns:
         (micro_batch_size, grad_accum_steps)
@@ -99,8 +103,26 @@ def resolve_micro_batch_size(
         micro = min(int(requested_micro_batch_size), bsz)
     elif device_type != "cuda":
         micro = bsz
+    elif model_params is not None and model_params >= 150_000_000:
+        # ~231M default (12L×768d): ~4.6GB static + activations + 48×48 SDF loss
+        if total_vram_gb >= 20.0:
+            micro = bsz
+        elif total_vram_gb >= 11.5:
+            micro = min(bsz, 32)
+        elif total_vram_gb >= 7.5:
+            micro = min(bsz, 16)
+        else:
+            micro = min(bsz, 8)
+    elif model_params is not None and model_params >= 80_000_000:
+        # ~115M large (10L×640d): ~2.3GB static + activations
+        if total_vram_gb >= 14.0:
+            micro = bsz
+        elif total_vram_gb >= 9.0:
+            micro = min(bsz, 32)
+        else:
+            micro = min(bsz, 16)
     else:
-        # 10GB+ (RTX 3080/3090/4080/4090/A100/H100) runs full batch_size=64 directly.
+        # Legacy/medium (~52M): 10GB+ runs full batch_size=64 directly.
         # 6-10GB (RTX 2060/3060Ti/3070) splits into 32; <6GB (GTX 1650/1660) into 16.
         if total_vram_gb >= 9.5:
             micro = bsz
@@ -135,6 +157,7 @@ def configure_hardware(
     micro_batch_size: Optional[int] = None,
     num_workers: int = -1,
     amp_enabled: bool = True,
+    model_params: Optional[int] = None,
 ) -> HardwareProfile:
     """Detect GPU capabilities, apply backend flags (TF32), and build a HardwareProfile."""
     effective_precision = precision if amp_enabled else "fp32"
@@ -168,6 +191,7 @@ def configure_hardware(
         total_vram_gb=total_vram_gb,
         requested_micro_batch_size=micro_batch_size,
         device_type=device.type,
+        model_params=model_params,
     )
     workers = resolve_num_workers(num_workers, device.type)
 

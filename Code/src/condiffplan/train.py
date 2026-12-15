@@ -320,6 +320,28 @@ def exponential_lr(step: int, total_steps: int, lr_start: float, lr_end: float) 
     return lr_start * ((lr_end / lr_start) ** progress)
 
 
+def compute_scheduled_lr(
+    step: int,
+    total_steps: int,
+    lr_start: float,
+    lr_end: float,
+    warmup_steps: int = 0,
+    schedule: str = "cosine",
+) -> float:
+    """Compute LR with optional linear warmup followed by cosine or exponential decay."""
+    if total_steps <= 0 or lr_start <= 0:
+        return lr_start
+    w = min(max(int(warmup_steps), 0), max(total_steps // 4, 0))
+    if w > 0 and step <= w:
+        return lr_start * (float(step) / float(w))
+    decay_steps = max(total_steps - w, 1)
+    progress = min(max(float(step - w) / float(decay_steps), 0.0), 1.0)
+    if schedule == "cosine":
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return lr_end + (lr_start - lr_end) * cosine
+    return exponential_lr(step - w, decay_steps, lr_start, lr_end)
+
+
 @torch.no_grad()
 def evaluate_validation_loss(
     model: nn.Module,
@@ -407,9 +429,13 @@ def run_training(
     cache_dir = Path(data_cfg.cache_dir)
     train_pt = cache_dir / "train.pt"
     val_pt = cache_dir / "val.pt"
+    aug_pt = cache_dir / "augmented.pt"
     stats_path = cache_dir / "corner_stats.json"
 
-    if not train_pt.exists() or not val_pt.exists():
+    need_preprocess = (not train_pt.exists()) or (not val_pt.exists()) or (
+        data_cfg.include_augmented_split and not aug_pt.exists()
+    )
+    if need_preprocess:
         preprocess_resplan_splits(
             cfg=data_cfg,
             limit_per_split=limit_per_split,
@@ -423,12 +449,25 @@ def run_training(
         corner_stats = {t: {int(k): int(v) for k, v in d.items()} for t, d in raw_stats.items()}
 
     print(f"Loading cached splits from {cache_dir}...", flush=True)
+    if data_cfg.include_augmented_split and aug_pt.exists():
+        train_raw = torch.load(train_pt, weights_only=False)
+        aug_raw = torch.load(aug_pt, weights_only=False)
+        train_source: Any = list(train_raw) + list(aug_raw)
+        del train_raw, aug_raw
+    else:
+        train_source = train_pt
+
     train_dataset = ResPlanDiffusionDataset(
-        train_pt, cfg=data_cfg, is_train=True, include_metadata=False
+        train_source, cfg=data_cfg, is_train=True, include_metadata=False
     )
     val_dataset = ResPlanDiffusionDataset(
         val_pt, cfg=data_cfg, is_train=False, include_metadata=False
     )
+
+    if train_cfg.grad_checkpointing:
+        model_cfg.grad_checkpointing = True
+    raw_model = ConDiffPlanTransformer(model_cfg)
+    num_params = sum(p.numel() for p in raw_model.parameters())
 
     hw = configure_hardware(
         device=device,
@@ -437,9 +476,8 @@ def run_training(
         micro_batch_size=train_cfg.micro_batch_size,
         num_workers=train_cfg.num_workers,
         amp_enabled=train_cfg.amp,
+        model_params=num_params,
     )
-    if train_cfg.grad_checkpointing:
-        model_cfg.grad_checkpointing = True
 
     effective_workers = hw.num_workers
     eff_bsz = min(train_cfg.batch_size, len(train_dataset))
@@ -452,10 +490,17 @@ def run_training(
     }
     if train_cfg.bucket_batching and len(train_dataset) > 0:
         sample_weights = None
-        if data_cfg.quality_sampling_power > 0.0 and getattr(train_dataset, "quality_scores", None):
+        use_q = data_cfg.quality_sampling_power > 0.0 and bool(getattr(train_dataset, "quality_scores", None))
+        use_c = data_cfg.complexity_sampling_power > 0.0 and bool(getattr(train_dataset, "num_elements", None))
+        if use_q or use_c:
+            q_list = train_dataset.quality_scores if use_q else [0.75] * len(train_dataset)
+            k_list = train_dataset.num_elements if use_c else [23] * len(train_dataset)
             sample_weights = [
-                (0.25 + float(q)) ** float(data_cfg.quality_sampling_power)
-                for q in train_dataset.quality_scores
+                (
+                    ((0.25 + float(q)) ** float(data_cfg.quality_sampling_power) if use_q else 1.0)
+                    * ((float(np.clip(k, 12, 52)) / 23.0) ** float(data_cfg.complexity_sampling_power) if use_c else 1.0)
+                )
+                for q, k in zip(q_list, k_list)
             ]
         loader_kwargs["batch_sampler"] = BucketBatchSampler(
             lengths=train_dataset.lengths,
@@ -483,19 +528,20 @@ def run_training(
         pin_memory=(device.type == "cuda"),
     )
 
-    raw_model = ConDiffPlanTransformer(model_cfg).to(device)
+    raw_model = raw_model.to(device)
     diffusion = ConditionalGaussianDiffusion(diff_cfg).to(device)
     ema = EMA(raw_model, decay=train_cfg.ema_decay)
 
+    opt_cls = torch.optim.AdamW if float(train_cfg.weight_decay) > 0.0 else torch.optim.Adam
     try:
-        optimizer = torch.optim.Adam(
+        optimizer = opt_cls(
             raw_model.parameters(),
             lr=train_cfg.lr,
             weight_decay=train_cfg.weight_decay,
             fused=(device.type == "cuda"),
         )
     except (TypeError, RuntimeError):
-        optimizer = torch.optim.Adam(
+        optimizer = opt_cls(
             raw_model.parameters(),
             lr=train_cfg.lr,
             weight_decay=train_cfg.weight_decay,
@@ -721,7 +767,14 @@ def run_training(
     try:
         for step in pbar:
             final_step = step
-            lr_now = exponential_lr(step, total_steps, train_cfg.lr, train_cfg.lr_min)
+            lr_now = compute_scheduled_lr(
+                step=step,
+                total_steps=total_steps,
+                lr_start=train_cfg.lr,
+                lr_end=train_cfg.lr_min,
+                warmup_steps=train_cfg.warmup_steps,
+                schedule=train_cfg.lr_schedule,
+            )
             last_lr = lr_now
             for pg in optimizer.param_groups:
                 pg["lr"] = lr_now
@@ -1030,12 +1083,30 @@ def main() -> None:
     parser.add_argument("--split", type=str, default="../Dataset/split.json")
     parser.add_argument("--cache-dir", type=str, default="data_cache")
     parser.add_argument("--checkpoint-dir", type=str, default="checkpoints")
-    parser.add_argument("--preset", type=str, default="default", choices=["default", "small", "tiny"])
+    parser.add_argument(
+        "--preset",
+        type=str,
+        default="default",
+        choices=["default", "large", "medium", "small", "tiny"],
+        help="Model architecture preset: default (12L×768d ~231M), large (10L×640d ~115M), medium (6L×512d ~55M), small, tiny",
+    )
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--steps", type=int, default=500_000)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--lr-min", type=float, default=1e-6)
+    parser.add_argument("--warmup-steps", type=int, default=2_000)
+    parser.add_argument("--lr-schedule", type=str, default="cosine", choices=["cosine", "exponential"])
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--timesteps", type=int, default=1000)
+    parser.add_argument("--min-snr-gamma", type=float, default=5.0, help="Min-SNR-gamma continuous loss weighting (0 disables)")
+    parser.add_argument("--sdf-grid-res", type=int, default=48, help="Differentiable exact-polygon SDF grid resolution")
+    parser.add_argument("--include-augmented", action="store_true", help="Include ResPlan augmented split (+683 plans) in training")
+    parser.add_argument(
+        "--complexity-sampling-power",
+        type=float,
+        default=1.0,
+        help="Upsampling exponent for larger multi-room floorplans in BucketBatchSampler (0 disables)",
+    )
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--precision", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"])
     parser.add_argument(
@@ -1116,11 +1187,14 @@ def main() -> None:
             num_timesteps=20,
             discrete_train_t=min(args.discrete_train_t, 20),
             discrete_sample_t=min(args.discrete_sample_t, 20),
+            geom_loss_t=20,
+            sdf_grid_res=16,
         )
         train_cfg = TrainConfig(
             batch_size=8,
             lr=1e-3,
             lr_min=1e-4,
+            warmup_steps=0,
             total_steps=5,
             log_every=1,
             val_every=5,
@@ -1149,6 +1223,8 @@ def main() -> None:
         split_path=args.split,
         cache_dir=args.cache_dir,
         merge_wall_gaps=not args.no_merge_wall_gaps,
+        include_augmented_split=args.include_augmented,
+        complexity_sampling_power=args.complexity_sampling_power,
     )
     model_cfg = ModelConfig.preset(args.preset)
     model_cfg.enable_discrete = not args.no_discrete
@@ -1160,15 +1236,30 @@ def main() -> None:
         num_timesteps=args.timesteps,
         discrete_train_t=args.discrete_train_t,
         discrete_sample_t=args.discrete_sample_t,
+        min_snr_gamma=args.min_snr_gamma,
+        sdf_grid_res=args.sdf_grid_res,
+        sdf_overlap_loss_weight=base_diff.sdf_overlap_loss_weight * g_scale,
+        sdf_boundary_loss_weight=base_diff.sdf_boundary_loss_weight * g_scale,
+        sdf_cavity_loss_weight=base_diff.sdf_cavity_loss_weight * g_scale,
+        door_wall_loss_weight=base_diff.door_wall_loss_weight * g_scale,
+        door_span_contact_loss_weight=base_diff.door_span_contact_loss_weight * g_scale,
         overlap_loss_weight=base_diff.overlap_loss_weight * g_scale,
         ortho_loss_weight=base_diff.ortho_loss_weight * g_scale,
         shared_wall_loss_weight=base_diff.shared_wall_loss_weight * g_scale,
         boundary_loss_weight=base_diff.boundary_loss_weight * g_scale,
+        opening_ground_loss_weight=base_diff.opening_ground_loss_weight * g_scale,
+        compactness_loss_weight=base_diff.compactness_loss_weight * g_scale,
+        adjacency_contact_loss_weight=base_diff.adjacency_contact_loss_weight * g_scale,
+        zoning_cohesion_loss_weight=base_diff.zoning_cohesion_loss_weight * g_scale,
+        area_loss_weight=base_diff.area_loss_weight * g_scale,
     )
     train_cfg = TrainConfig(
         batch_size=args.batch_size,
         lr=args.lr,
         lr_min=args.lr_min,
+        warmup_steps=args.warmup_steps,
+        lr_schedule=args.lr_schedule,
+        weight_decay=args.weight_decay,
         total_steps=args.steps,
         precision=args.precision,
         micro_batch_size=args.micro_batch_size,

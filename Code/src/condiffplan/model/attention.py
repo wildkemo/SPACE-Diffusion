@@ -64,8 +64,22 @@ def prepare_tri_branch_masks(
     return gr_bias, rel_mask_bias
 
 
+class _HeadRMSNorm(nn.Module):
+    """Per-head RMSNorm for QK-Norm stability in deep Transformers on long corner sequences."""
+
+    def __init__(self, head_dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(head_dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_f = x.float()
+        rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x_f * rms).to(x.dtype) * self.weight.to(x.dtype)
+
+
 class TriBranchAttention(nn.Module):
-    """Three-way multi-head self-attention with separate QKV matrices summed before out_proj."""
+    """Three-way multi-head self-attention with optional QK-Norm, branch gates, and 2D/hop global bias."""
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
@@ -76,9 +90,32 @@ class TriBranchAttention(nn.Module):
         self.n_heads = cfg.n_heads
         self.head_dim = cfg.d_model // cfg.n_heads
         self.dropout_p = cfg.dropout
+        self.enable_qk_norm = bool(getattr(cfg, "enable_qk_norm", False))
+        self.enable_branch_gates = bool(getattr(cfg, "enable_branch_gates", False))
 
         # Fused Q, K, V projection for all 3 branches (Global + Room + Relational) in 1 GEMM
         self.qkv_all = nn.Linear(cfg.d_model, 9 * cfg.d_model)
+
+        if self.enable_qk_norm:
+            self.q_norm_g = _HeadRMSNorm(self.head_dim)
+            self.k_norm_g = _HeadRMSNorm(self.head_dim)
+            self.q_norm_r = _HeadRMSNorm(self.head_dim)
+            self.k_norm_r = _HeadRMSNorm(self.head_dim)
+            self.q_norm_rel = _HeadRMSNorm(self.head_dim)
+            self.k_norm_rel = _HeadRMSNorm(self.head_dim)
+        else:
+            self.q_norm_g = None
+            self.k_norm_g = None
+            self.q_norm_r = None
+            self.k_norm_r = None
+            self.q_norm_rel = None
+            self.k_norm_rel = None
+
+        if self.enable_branch_gates:
+            # Per-head learnable scales for (Global, Room, Relational), initialized to 1.0
+            self.branch_gates = nn.Parameter(torch.ones(3, cfg.n_heads, 1, 1))
+        else:
+            self.branch_gates = None
 
         # Learnable typed-edge relative attention bias for the relational branch
         self.edge_bias = nn.Embedding(cfg.num_rel_edge_types, cfg.n_heads)
@@ -127,18 +164,20 @@ class TriBranchAttention(nn.Module):
         precomputed_masks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         pad_mask_f: Optional[torch.Tensor] = None,
         rel_edge_oh: Optional[torch.Tensor] = None,
+        global_extra_bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Compute summed Global + Room-wise + Relational self-attention.
+        """Compute Global + Room-wise + Relational self-attention.
 
         Args:
             x: [B, M, d_model]
             padding_mask: [B, M] bool (True = valid token)
             room_mask: [B, M, M] bool (True = same element)
             rel_mask: [B, M, M] bool (True = connected in graph)
-            rel_edge_type: [B, M, M] uint8 or long (relational edge type ID in 0..7)
+            rel_edge_type: [B, M, M] uint8 or long (relational edge type ID)
             precomputed_masks: optional (gr_bias, rel_mask_bias) additive float masks
             pad_mask_f: optional pre-cast [B, M, 1] padding mask
             rel_edge_oh: optional precomputed [B, M, M, num_rel_edge_types] one-hot tensor
+            global_extra_bias: optional [B, H, M, M] 2D spatial + graph hop-distance bias
         """
         bsz, seqlen, _ = x.shape
         attn_dtype = _active_compute_dtype(x)
@@ -169,20 +208,50 @@ class TriBranchAttention(nn.Module):
             gr_bias = gr_bias.to(qkv.dtype)
             rel_bias = rel_bias.to(qkv.dtype)
 
-        # Pack Global + Room into one fused Memory-Efficient / cuDNN SDPA call over [2*B, H, M, D_h]
-        qkv_gr = qkv[:, :, :2].permute(3, 2, 0, 4, 1, 5).reshape(
-            3, 2 * bsz, self.n_heads, seqlen, self.head_dim
-        )
-        q_gr, k_gr, v_gr = qkv_gr.unbind(dim=0)
-        out_gr = F.scaled_dot_product_attention(q_gr, k_gr, v_gr, attn_mask=gr_bias, dropout_p=drop_p)
-        out_g_plus_r = out_gr.view(2, bsz, self.n_heads, seqlen, self.head_dim).sum(dim=0)
+        if global_extra_bias is None and not self.enable_qk_norm and not self.enable_branch_gates:
+            # Exact packed Global + Room fast path (bit-exact with legacy checkpoints)
+            qkv_gr = qkv[:, :, :2].permute(3, 2, 0, 4, 1, 5).reshape(
+                3, 2 * bsz, self.n_heads, seqlen, self.head_dim
+            )
+            q_gr, k_gr, v_gr = qkv_gr.unbind(dim=0)
+            out_gr = F.scaled_dot_product_attention(q_gr, k_gr, v_gr, attn_mask=gr_bias, dropout_p=drop_p)
+            out_g_plus_r = out_gr.view(2, bsz, self.n_heads, seqlen, self.head_dim).sum(dim=0)
 
-        # Relational branch with learnable typed-edge bias
-        qrel, krel, vrel = qkv[:, :, 2].permute(2, 0, 3, 1, 4).unbind(dim=0)
-        out_rel = F.scaled_dot_product_attention(qrel, krel, vrel, attn_mask=rel_bias, dropout_p=drop_p)
+            qrel, krel, vrel = qkv[:, :, 2].permute(2, 0, 3, 1, 4).unbind(dim=0)
+            out_rel = F.scaled_dot_product_attention(qrel, krel, vrel, attn_mask=rel_bias, dropout_p=drop_p)
+            summed = out_g_plus_r + out_rel
+        else:
+            qg, kg, vg = qkv[:, :, 0].permute(2, 0, 3, 1, 4).unbind(dim=0)
+            qr, kr, vr = qkv[:, :, 1].permute(2, 0, 3, 1, 4).unbind(dim=0)
+            qrel, krel, vrel = qkv[:, :, 2].permute(2, 0, 3, 1, 4).unbind(dim=0)
 
-        # Sum the results of the three attentions (Section 3.4.3)
-        merged = (out_g_plus_r + out_rel).transpose(1, 2).contiguous().view(bsz, seqlen, self.d_model)
+            if self.enable_qk_norm:
+                assert self.q_norm_g is not None and self.k_norm_g is not None
+                assert self.q_norm_r is not None and self.k_norm_r is not None
+                assert self.q_norm_rel is not None and self.k_norm_rel is not None
+                qg, kg = self.q_norm_g(qg), self.k_norm_g(kg)
+                qr, kr = self.q_norm_r(qr), self.k_norm_r(kr)
+                qrel, krel = self.q_norm_rel(qrel), self.k_norm_rel(krel)
+
+            g_mask = gr_bias[:bsz]
+            r_mask = gr_bias[bsz:]
+            if global_extra_bias is not None:
+                geb = global_extra_bias.to(qg.dtype)
+                g_bias = g_mask + geb
+            else:
+                g_bias = g_mask
+
+            out_g = F.scaled_dot_product_attention(qg, kg, vg, attn_mask=g_bias, dropout_p=drop_p)
+            out_r = F.scaled_dot_product_attention(qr, kr, vr, attn_mask=r_mask, dropout_p=drop_p)
+            out_rel = F.scaled_dot_product_attention(qrel, krel, vrel, attn_mask=rel_bias, dropout_p=drop_p)
+
+            if self.enable_branch_gates and self.branch_gates is not None:
+                gates = self.branch_gates.to(out_g.dtype)
+                summed = gates[0] * out_g + gates[1] * out_r + gates[2] * out_rel
+            else:
+                summed = out_g + out_r + out_rel
+
+        merged = summed.transpose(1, 2).contiguous().view(bsz, seqlen, self.d_model)
         out = self.resid_dropout(self.out_proj(merged))
         # Mask out padded positions
         pf = pad_mask_f if pad_mask_f is not None else padding_mask.unsqueeze(-1).to(out.dtype)

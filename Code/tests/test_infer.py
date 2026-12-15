@@ -72,10 +72,13 @@ def test_load_inference_graph_rejects_area_sqm_without_boundary() -> None:
 
 
 def test_all_unseen_inference_input_specs_validate_cleanly() -> None:
+    from shapely.geometry import Polygon
+
     json_files = sorted(INFERENCE_INPUTS_DIR.glob("*.json"))
-    assert len(json_files) >= 6
+    assert len(json_files) >= 13
 
     for fp in json_files:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
         g = load_inference_graph(fp)
         g.validate()
         assert g.coords_are_normalized is True
@@ -83,11 +86,80 @@ def test_all_unseen_inference_input_specs_validate_cleanly() -> None:
             assert np.all(np.isfinite(g.boundary.coords))
             assert np.max(np.abs(g.boundary.coords)) <= 1.0 + 1e-4
             assert _signed_area(g.boundary.coords) > 0.0
+            # Verify realistic interior room area sum (~92%-97% of fixed boundary area)
+            bnd_raw = raw.get("boundary", {}).get("coords")
+            if bnd_raw:
+                bnd_area = float(Polygon(bnd_raw).area)
+                int_sqm = sum(
+                    float(n["area_sqm"])
+                    for n in raw.get("nodes", [])
+                    if n.get("type") != "balcony" and n.get("area_sqm") is not None
+                )
+                assert 0.92 <= (int_sqm / bnd_area) <= 0.97, (
+                    f"{fp.name}: interior area sum {int_sqm:.1f} vs boundary {bnd_area:.1f} ({100*int_sqm/bnd_area:.1f}%)"
+                )
         for n in g.nodes:
             if n.coords is not None:
                 assert np.all(np.isfinite(n.coords))
                 assert np.max(np.abs(n.coords)) <= 1.0 + 1e-4
                 assert _signed_area(n.coords) > 0.0
+
+
+def test_honest_door_grounding_blocks_corner_only_doors_and_balcony_windows() -> None:
+    from condiffplan.postprocess import cleanup_vector_floorplan, select_best_candidate
+    from condiffplan.schema import ConnectionEdge, CoordFrame, VectorElement, VectorFloorplan
+
+    # 10m x 10m plan (scale=5.26m): 4 quadrants meeting at (0, 0).
+    # living_0 (bottom-left) and bedroom_0 (top-right) ONLY touch at a single corner point (0, 0)!
+    # A door between them MUST NOT be stamped onto a 3rd room's wall via fake buffering.
+    cf = CoordFrame(center_x=5.0, center_y=5.0, scale=5.26)
+    bnd = np.array([[-0.95, -0.95], [0.95, -0.95], [0.95, 0.95], [-0.95, 0.95]], dtype=np.float32)
+    liv = np.array([[-0.95, -0.95], [0.0, -0.95], [0.0, 0.0], [-0.95, 0.0]], dtype=np.float32)
+    kit = np.array([[0.0, -0.95], [0.95, -0.95], [0.95, 0.0], [0.0, 0.0]], dtype=np.float32)
+    bed = np.array([[0.0, 0.0], [0.95, 0.0], [0.95, 0.95], [0.0, 0.95]], dtype=np.float32)
+    bath = np.array([[-0.95, 0.0], [0.0, 0.0], [0.0, 0.95], [-0.95, 0.95]], dtype=np.float32)
+    # Balcony completely covers living_0's exterior walls (bottom + left)
+    balc_l = np.array([[-1.25, -0.95], [-0.95, -0.95], [-0.95, 0.0], [-1.25, 0.0]], dtype=np.float32)
+    balc_b = np.array([[-0.95, -1.25], [0.0, -1.25], [0.0, -0.95], [-0.95, -0.95]], dtype=np.float32)
+
+    corner_door = np.array([[-0.08, -0.02], [0.08, -0.02], [0.08, 0.02], [-0.08, 0.02]], dtype=np.float32)
+    valid_door = np.array([[0.35, -0.02], [0.55, -0.02], [0.55, 0.02], [0.35, 0.02]], dtype=np.float32)
+    blocked_win = np.array([[-0.97, -0.60], [-0.93, -0.60], [-0.93, -0.35], [-0.97, -0.35]], dtype=np.float32)
+
+    plan = VectorFloorplan(
+        rooms=[
+            VectorElement("living_0", "living", cf.denormalize(liv), liv, is_fixed=False),
+            VectorElement("kitchen_0", "kitchen", cf.denormalize(kit), kit, is_fixed=False),
+            VectorElement("bedroom_0", "bedroom", cf.denormalize(bed), bed, is_fixed=False),
+            VectorElement("bathroom_0", "bathroom", cf.denormalize(bath), bath, is_fixed=False),
+            VectorElement("balcony_0", "balcony", cf.denormalize(balc_l), balc_l, is_fixed=True),
+            VectorElement("balcony_1", "balcony", cf.denormalize(balc_b), balc_b, is_fixed=True),
+        ],
+        openings=[
+            VectorElement("door_corner", "door", cf.denormalize(corner_door), corner_door, connected_rooms=("living_0", "bedroom_0")),
+            VectorElement("door_valid", "door", cf.denormalize(valid_door), valid_door, connected_rooms=("kitchen_0", "bedroom_0")),
+            VectorElement("win_blocked", "window", cf.denormalize(blocked_win), blocked_win, connected_rooms=("living_0",)),
+        ],
+        boundary=VectorElement("boundary", "boundary", cf.denormalize(bnd), bnd, is_fixed=True),
+        edges=[
+            ConnectionEdge("living_0", "bedroom_0", "via_door"),
+            ConnectionEdge("kitchen_0", "bedroom_0", "via_door"),
+        ],
+        coord_frame=cf,
+    )
+
+    cleaned = cleanup_vector_floorplan(plan, rectify_balconies=False)
+    op_ids = {op.id for op in cleaned.openings}
+    assert "door_valid" in op_ids
+    assert "door_corner" not in op_ids, "Corner-only door must not be fabricated onto a 3rd room's wall"
+    assert "win_blocked" not in op_ids, "Exterior window must not be stamped across a balcony-covered wall"
+    assert cleaned.metrics["door_grounded_rate"] == pytest.approx(0.5, abs=1e-4)
+
+    # Raw-aware Multi-Candidate Selection: candidate with 0 raw overlap beats candidate with heavy raw overlap
+    clean_cand = cleanup_vector_floorplan(plan, rectify_balconies=False, raw_overlap_ratio=0.0)
+    heavy_ov_cand = cleanup_vector_floorplan(plan, rectify_balconies=False, raw_overlap_ratio=0.35)
+    best = select_best_candidate([heavy_ov_cand, clean_cand])
+    assert best is clean_cand
 
 
 def test_run_inference_end_to_end_exports_and_zero_fixed_drift(tmp_path: Path) -> None:

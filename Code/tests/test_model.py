@@ -526,7 +526,11 @@ def test_weight_sliced_embeddings_and_packed_sdpa_exact_equivalence() -> None:
     assert torch.allclose(out_dfast, out_dref, atol=1e-5)
 
     # 4. Verify TriBranchAttention packed Global+Room SDPA matches separate boolean SDPA
-    attn = TriBranchAttention(cfg)
+    cfg_packed = ModelConfig.preset("tiny")
+    cfg_packed.dropout = 0.0
+    cfg_packed.enable_qk_norm = False
+    cfg_packed.enable_branch_gates = False
+    attn = TriBranchAttention(cfg_packed)
     attn.eval()
     x = torch.randn(B, M, cfg.d_model, requires_grad=True)
     pad = torch.ones(B, M, dtype=torch.bool)
@@ -719,10 +723,22 @@ def test_architectural_decomposition_wet_walls_cfg_and_legacy_checkpoint_compat(
     legacy_cfg = ModelConfig.preset("tiny")
     legacy_cfg.num_elem_types = 11
     legacy_cfg.num_rel_edge_types = 8
+    legacy_cfg.max_elements = 64
     legacy_cfg.enable_arch_cond = False
+    legacy_cfg.enable_spatial_bias = False
+    legacy_cfg.enable_hop_bias = False
+    legacy_cfg.enable_qk_norm = False
+    legacy_cfg.enable_branch_gates = False
     legacy_model = ConDiffPlanTransformer(legacy_cfg)
     legacy_dict = legacy_cfg.to_dict()
-    legacy_dict.pop("enable_arch_cond")  # simulate pre-v2 checkpoint missing key
+    for drop_k in (
+        "enable_arch_cond",
+        "enable_spatial_bias",
+        "enable_hop_bias",
+        "enable_qk_norm",
+        "enable_branch_gates",
+    ):
+        legacy_dict.pop(drop_k, None)  # simulate pre-v2/v4 checkpoint missing keys
     ckpt_path = tmp_path / "legacy_11class.pt"
     torch.save(
         {
@@ -734,6 +750,86 @@ def test_architectural_decomposition_wet_walls_cfg_and_legacy_checkpoint_compat(
     )
     legacy_pipe = ConDiffPlanPipeline.from_checkpoint(ckpt_path, device="cpu")
     assert legacy_pipe.model.cfg.enable_arch_cond is False
+    assert legacy_pipe.model.cfg.enable_spatial_bias is False
+    assert legacy_pipe.model.cfg.enable_hop_bias is False
     g_legacy = _make_synthetic_graphs()[0]
     out_legacy = legacy_pipe.generate(g_legacy, num_candidates=1, sampler="ddim", num_steps=4, seed=3)
     assert len(out_legacy.rooms) == len(g_legacy.nodes)
+
+
+def test_v4_default_large_presets_spatial_hop_bias_and_exact_sdf_door_losses() -> None:
+    """Verify v4 12L×768d default preset, 2D spatial + graph hop bias, exact SDF concave/overlap losses, and door-wall coupling."""
+    # 1. Preset specs & VRAM scaling for ~231M default model
+    cfg_def = ModelConfig.preset("default")
+    assert cfg_def.n_layers == 12 and cfg_def.d_model == 768 and cfg_def.n_heads == 12
+    assert cfg_def.discrete_n_layers == 4 and cfg_def.max_elements == 80
+    assert cfg_def.enable_spatial_bias and cfg_def.enable_hop_bias and cfg_def.enable_qk_norm
+    cfg_lg = ModelConfig.preset("large")
+    assert cfg_lg.n_layers == 10 and cfg_lg.d_model == 640 and cfg_lg.n_heads == 10
+    assert resolve_micro_batch_size(64, total_vram_gb=24.0, device_type="cuda", model_params=230_000_000) == (64, 1)
+    assert resolve_micro_batch_size(64, total_vram_gb=16.0, device_type="cuda", model_params=230_000_000) == (32, 2)
+    assert resolve_micro_batch_size(64, total_vram_gb=8.0, device_type="cuda", model_params=230_000_000) == (16, 4)
+
+    # 2. L-shaped boundary + L-shaped living room wrapping a bedroom (tests concave SDF blind spots)
+    bnd_l = np.array(
+        [[-0.8, -0.8], [0.8, -0.8], [0.8, 0.0], [0.0, 0.0], [0.0, 0.8], [-0.8, 0.8]],
+        dtype=np.float32,
+    )
+    living_l = np.array(
+        [[-0.8, -0.8], [0.8, -0.8], [0.8, 0.0], [-0.3, 0.0], [-0.3, 0.8], [-0.8, 0.8]],
+        dtype=np.float32,
+    )
+    bed_in = np.array([[-0.3, 0.0], [0.0, 0.0], [0.0, 0.8], [-0.3, 0.8]], dtype=np.float32)
+    door_c = np.array([[-0.32, 0.25], [-0.28, 0.25], [-0.28, 0.55], [-0.32, 0.55]], dtype=np.float32)
+
+    g_l = FloorplanGraph(
+        nodes=[
+            RoomNode("living_0", "living", coords=living_l, target_area=0.7),
+            RoomNode("bedroom_0", "bedroom", coords=bed_in, target_area=0.3),
+        ],
+        edges=[ConnectionEdge("living_0", "bedroom_0", type="via_door", count=1, opening_coords=[door_c])],
+        boundary=BoundarySpec(coords=bnd_l, is_fixed=True),
+    )
+    ds_l = ResPlanDiffusionDataset([g_l], is_train=False, compact_masks=True)
+    batch_l = collate_floorplans([ds_l[0]])
+    assert "elem_hop_dist" in batch_l
+
+    diff_sdf = ConditionalGaussianDiffusion(
+        DiffusionConfig(num_timesteps=1000, geom_loss_t=400, sdf_grid_res=24)
+    )
+    x_0 = batch_l["coords"].clone()
+    t_sub = torch.tensor([10], dtype=torch.long)
+
+    # Exact GT -> strictly 0.0 loss (including exact polygon SDF + door-wall + doorway span!)
+    loss_gt = diff_sdf._geometric_auxiliary_loss(x_0.clone().requires_grad_(True), x_0, t_sub, batch_l, total_bsz=1)
+    assert loss_gt.item() == 0.0
+
+    # Push bedroom_0 into the concave cutout [0.2..0.5, 0.0..0.8] (still inside boundary's outer BBox [-0.8..0.8]!)
+    # Old bbox-only boundary loss gave 0.0; exact SDF concave boundary loss MUST catch it!
+    x_leak = x_0.clone()
+    bed_mask = batch_l["elem_type"][0] == 2
+    x_leak[0, bed_mask, 0] += 0.50
+    x_leak.requires_grad_(True)
+    loss_leak = diff_sdf._geometric_auxiliary_loss(x_leak, x_0, t_sub, batch_l, total_bsz=1)
+    assert torch.isfinite(loss_leak) and loss_leak.item() > 0.0
+    loss_leak.backward()
+    assert x_leak.grad is not None and x_leak.grad[0, bed_mask].norm().item() > 0.0
+
+    # Move door away from shared wall -> door-wall coupling must push finite gradients into door & rooms
+    x_bad_door = x_0.clone()
+    door_mask = batch_l["elem_type"][0] == 9
+    x_bad_door[0, door_mask, 0] += 0.45
+    x_bad_door.requires_grad_(True)
+    loss_dw = diff_sdf._geometric_auxiliary_loss(x_bad_door, x_0, t_sub, batch_l, total_bsz=1)
+    assert torch.isfinite(loss_dw) and loss_dw.item() > 0.0
+    loss_dw.backward()
+    assert x_bad_door.grad is not None and x_bad_door.grad[0, door_mask].norm().item() > 0.0
+
+    # 3. Forward & backward pass with spatial + hop bias + QK-Norm + branch gates + Min-SNR-5
+    cfg_t = ModelConfig.preset("tiny")
+    model_t = ConDiffPlanTransformer(cfg_t)
+    loss_tr = diff_sdf.training_loss(model_t, batch_l, t=torch.tensor([15], dtype=torch.long))
+    assert torch.isfinite(loss_tr) and loss_tr.item() > 0.0
+    loss_tr.backward()
+    assert model_t.spatial_bias is not None and model_t.hop_bias is not None
+    assert model_t.hop_bias.weight.grad is not None and torch.isfinite(model_t.hop_bias.weight.grad).all()

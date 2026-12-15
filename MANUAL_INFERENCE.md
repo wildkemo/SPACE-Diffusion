@@ -14,14 +14,14 @@ cd Code
 ```
 
 ## 3. Run Inference
-Generate a single floorplan (outputs JSON, SVG, and PNG):
+Generate a single floorplan (outputs JSON, SVG, and PNG; console table reports `OR`, post-cleanup `OV`, pre-cleanup `RawOV`, `DoorG` door grounding rate, `F1`, and `Drift`):
 ```bash
-python infer.py --checkpoint checkpoints/best-2.pt --input inference_inputs/03_modern_3br_stepped.json --output-dir outputs/inference --num-candidates 10 --steps 50
+python infer.py --checkpoint checkpoints/best-3.pt --input inference_inputs/03_modern_3br_stepped.json --output-dir outputs/inference --num-candidates 10 --steps 50
 ```
 
-Batch-generate all 12 specs in `Code/inference_inputs/` with top-4 candidate grids:
+Batch-generate all specs in `Code/inference_inputs/` with top-4 candidate grids:
 ```bash
-python infer.py --checkpoint checkpoints/best-2.pt --input inference_inputs --output-dir outputs/inference --num-candidates 10 --steps 50 --save-grid
+python infer.py --checkpoint checkpoints/best-3.pt --input inference_inputs --output-dir outputs/inference --num-candidates 10 --steps 50 --save-grid
 ```
 
 Reproducible generation (fixed seed) with GeoJSON output included:
@@ -46,8 +46,8 @@ python infer.py --checkpoint checkpoints/best-2.pt --input inference_inputs/01_c
 - `--no-cleanup` — disable orthogonal cleanup, cavity fill, and opening grounding.
 
 ## 5. Custom Input JSON Format
-See the 12 examples in `Code/inference_inputs/`:
+See the realistic examples in `Code/inference_inputs/`:
 - **`boundary`**: fixed polygon `{"is_fixed": true, "coords": [[x, y], ...]}` (meters), or unconstrained `{"is_fixed": false, "num_corners": 10}`.
-- **`nodes`**: rooms with `type` (`living`, `bedroom`, `bathroom`, `kitchen`, `balcony`, `storage`, `stair`), area hint (`area_sqm` for fixed boundary, `area_ratio` for unconstrained), `has_front_door`, `num_exterior_windows`, and optional `is_fixed: true` + `coords` for partial edits.
-- **`edges`**: room connections with `type` (`via_door`, `adjacency`, `via_window`).
+- **`nodes`**: rooms with `type` (`living`, `bedroom`, `bathroom`, `kitchen`, `balcony`, `storage`, `stair`, `corridor`, `foyer`), optional `zone` (`public`, `private`, `service`, `circulation`, `outdoor`), optional `role` (`master`, `standard`, `ensuite`, `shared`, `powder`), area hint (`area_sqm` for fixed boundary, `area_ratio` for unconstrained), `has_front_door`, `num_exterior_windows`, and optional `is_fixed: true` + `coords` for partial edits.
+- **`edges`**: room connections with `type` (`via_door`, `adjacency`, `via_window`, `wet_wall`).
 - **Area tip**: `boundary` is the interior envelope (balconies attach outside it), so interior room `area_sqm` values should sum to ~93–97% of the boundary area.

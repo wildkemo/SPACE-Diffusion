@@ -1,0 +1,102 @@
+{
+  "plan_id": "custom_fixed_boundary",
+  "quality_score": 1.0,
+  "boundary": {
+    "is_fixed": true,
+    "coords": [
+      [0.0, 0.0],
+      [12.0, 0.0],
+      [12.0, 9.0],
+      [0.0, 9.0]
+    ]
+  },
+  "nodes": [
+    {
+      "id": "foyer_0",
+      "type": "foyer",
+      "zone": "circulation",
+      "area_sqm": 4.5,
+      "has_front_door": true,
+      "num_exterior_windows": 0
+    },
+    {
+      "id": "living_0",
+      "type": "living",
+      "zone": "public",
+      "area_sqm": 32.5,
+      "num_exterior_windows": 2
+    },
+    {
+      "id": "kitchen_0",
+      "type": "kitchen",
+      "zone": "service",
+      "area_sqm": 12.0,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "corridor_0",
+      "type": "corridor",
+      "zone": "circulation",
+      "area_sqm": 7.0,
+      "num_exterior_windows": 0
+    },
+    {
+      "id": "bedroom_0",
+      "type": "bedroom",
+      "zone": "private",
+      "role": "master",
+      "area_sqm": 18.0,
+      "num_exterior_windows": 2
+    },
+    {
+      "id": "bedroom_1",
+      "type": "bedroom",
+      "zone": "private",
+      "role": "standard",
+      "area_sqm": 14.5,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bathroom_0",
+      "type": "bathroom",
+      "zone": "service",
+      "role": "shared",
+      "area_sqm": 5.5,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bathroom_1",
+      "type": "bathroom",
+      "zone": "service",
+      "role": "ensuite",
+      "area_sqm": 5.0,
+      "num_exterior_windows": 0
+    },
+    {
+      "id": "storage_0",
+      "type": "storage",
+      "zone": "service",
+      "area_sqm": 3.5,
+      "num_exterior_windows": 0
+    },
+    {
+      "id": "balcony_0",
+      "type": "balcony",
+      "zone": "outdoor",
+      "area_sqm": 7.0,
+      "num_exterior_windows": 0
+    }
+  ],
+  "edges": [
+    {"source": "foyer_0", "target": "living_0", "type": "adjacency"},
+    {"source": "foyer_0", "target": "storage_0", "type": "via_door"},
+    {"source": "living_0", "target": "kitchen_0", "type": "adjacency"},
+    {"source": "living_0", "target": "balcony_0", "type": "via_door"},
+    {"source": "living_0", "target": "corridor_0", "type": "adjacency"},
+    {"source": "corridor_0", "target": "bedroom_0", "type": "via_door"},
+    {"source": "corridor_0", "target": "bedroom_1", "type": "via_door"},
+    {"source": "corridor_0", "target": "bathroom_0", "type": "via_door"},
+    {"source": "bedroom_0", "target": "bathroom_1", "type": "via_door"},
+    {"source": "bathroom_0", "target": "bathroom_1", "type": "wet_wall"}
+  ]
+}

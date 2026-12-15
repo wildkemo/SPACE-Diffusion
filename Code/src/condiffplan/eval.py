@@ -134,13 +134,20 @@ def evaluate_dataset(
     or_list: List[float] = []
     gap_list: List[float] = []
     ov_list: List[float] = []
+    raw_ov_list: List[float] = []
+    door_g_list: List[float] = []
+    sol_list: List[float] = []
     val_list: List[float] = []
     f1_list: List[float] = []
+    rec_list: List[float] = []
     ged_list: List[float] = []
     drift_list: List[float] = []
+    large_indices: List[int] = []
 
     for idx, base_g in enumerate(graphs):
         g_norm = base_g.normalized_copy()
+        if len(g_norm.nodes) >= 11:
+            large_indices.append(idx)
         if num_fixed_rooms > 0:
             k_fix = min(num_fixed_rooms, max(len(g_norm.nodes) - 1, 0))
             chosen_idx = rng.choice(len(g_norm.nodes), size=k_fix, replace=False) if k_fix > 0 else []
@@ -166,14 +173,18 @@ def evaluate_dataset(
         or_list.append(pred_plan.metrics.get("occupancy_ratio", 0.0))
         gap_list.append(pred_plan.metrics.get("gap_ratio", 1.0))
         ov_list.append(pred_plan.metrics.get("overlap_ratio", 0.0))
+        raw_ov_list.append(pred_plan.metrics.get("raw_overlap_ratio", pred_plan.metrics.get("overlap_ratio", 0.0)))
+        door_g_list.append(pred_plan.metrics.get("door_grounded_rate", pred_plan.metrics.get("opening_grounded_rate", 1.0)))
+        sol_list.append(pred_plan.metrics.get("mean_room_solidity", 1.0))
         val_list.append(pred_plan.metrics.get("valid_polygon_rate", 0.0))
 
         gc = compute_graph_compatibility(cond_g, pred_plan)
         f1_list.append(gc["edge_match_f1"])
+        rec_list.append(gc["edge_recall"])
         ged_list.append(gc["graph_edit_distance"])
         drift_list.append(compute_fixed_drift(cond_g, pred_plan))
 
-    return {
+    out: Dict[str, Any] = {
         "num_samples": float(len(graphs)),
         "num_fixed_rooms": float(num_fixed_rooms),
         "with_boundary": float(with_boundary),
@@ -181,11 +192,23 @@ def evaluate_dataset(
         "occupancy_ratio_mean": float(np.mean(or_list)),
         "gap_ratio_mean": float(np.mean(gap_list)),
         "overlap_ratio_mean": float(np.mean(ov_list)),
+        "raw_overlap_ratio_mean": float(np.mean(raw_ov_list)),
+        "door_grounded_rate_mean": float(np.mean(door_g_list)),
+        "mean_room_solidity_mean": float(np.mean(sol_list)),
         "valid_polygon_rate_mean": float(np.mean(val_list)),
         "edge_match_f1_mean": float(np.mean(f1_list)),
+        "edge_recall_mean": float(np.mean(rec_list)),
         "graph_compatibility_ged_mean": float(np.mean(ged_list)),
         "max_fixed_corner_drift": float(np.max(drift_list)) if drift_list else 0.0,
     }
+    if large_indices:
+        out["large_plans_count"] = float(len(large_indices))
+        out["large_plans_raw_overlap_mean"] = float(np.mean([raw_ov_list[i] for i in large_indices]))
+        out["large_plans_door_grounded_mean"] = float(np.mean([door_g_list[i] for i in large_indices]))
+        out["large_plans_edge_recall_mean"] = float(np.mean([rec_list[i] for i in large_indices]))
+        out["large_plans_edge_f1_mean"] = float(np.mean([f1_list[i] for i in large_indices]))
+        out["large_plans_solidity_mean"] = float(np.mean([sol_list[i] for i in large_indices]))
+    return out
 
 
 def main() -> None:

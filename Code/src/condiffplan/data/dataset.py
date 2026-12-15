@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
@@ -173,11 +174,25 @@ def expand_graph_to_tokens(
 
     # Element-level relational edges: (elem_u, elem_v) -> rel_edge_type_id
     elem_rel_edges: Dict[Tuple[int, int], int] = {}
+    _EDGE_PRIORITY: Dict[int, int] = {
+        REL_EDGE_TYPE_TO_ID["none"]: 0,
+        REL_EDGE_TYPE_TO_ID["in_boundary"]: 1,
+        REL_EDGE_TYPE_TO_ID["wet_wall"]: 2,
+        REL_EDGE_TYPE_TO_ID["adjacency"]: 3,
+        REL_EDGE_TYPE_TO_ID["via_window"]: 4,
+        REL_EDGE_TYPE_TO_ID["via_door"]: 5,
+        REL_EDGE_TYPE_TO_ID["window_to_room"]: 6,
+        REL_EDGE_TYPE_TO_ID["door_to_room"]: 7,
+        REL_EDGE_TYPE_TO_ID["direct"]: 8,
+    }
 
     def _add_elem_edge(u_idx: Optional[int], v_idx: Optional[int], rel_type: str) -> None:
         if u_idx is None or v_idx is None or u_idx == v_idx:
             return
         rt_id = REL_EDGE_TYPE_TO_ID[rel_type]
+        existing = elem_rel_edges.get((u_idx, v_idx))
+        if existing is not None and _EDGE_PRIORITY.get(existing, 0) > _EDGE_PRIORITY.get(rt_id, 0):
+            return
         elem_rel_edges[(u_idx, v_idx)] = rt_id
         elem_rel_edges[(v_idx, u_idx)] = rt_id
 
@@ -361,6 +376,47 @@ def expand_graph_to_tokens(
         "manifest": manifest,
         "graph": g,
     }
+
+
+def compute_element_hop_distances(
+    edge_index: np.ndarray,
+    edge_type: np.ndarray,
+    num_elements: int,
+    max_hop: int = 5,
+) -> np.ndarray:
+    """Compute [K, K] uint8 shortest-path hop distances across architectural graph edges.
+
+    Excludes the global `in_boundary` hub edge so rooms on opposite wings of a large
+    floorplan retain their true multi-hop circulation distance instead of collapsing to 2 hops.
+    """
+    k = max(int(num_elements), 0)
+    hops = np.full((k, k), max_hop, dtype=np.uint8)
+    if k == 0:
+        return hops
+    np.fill_diagonal(hops, 0)
+
+    bnd_id = REL_EDGE_TYPE_TO_ID["in_boundary"]
+    wet_id = REL_EDGE_TYPE_TO_ID["wet_wall"]
+    adj_list: List[List[int]] = [[] for _ in range(k)]
+    if edge_index.shape[1] > 0:
+        for u, v, et in zip(edge_index[0].tolist(), edge_index[1].tolist(), edge_type.tolist()):
+            # Exclude `in_boundary` (hub shortcut) and `wet_wall` (dropped during CFG)
+            if et in (bnd_id, wet_id) or u == v or not (0 <= u < k and 0 <= v < k):
+                continue
+            adj_list[u].append(v)
+
+    for src in range(k):
+        q: deque[Tuple[int, int]] = deque([(src, 0)])
+        while q:
+            node, d = q.popleft()
+            if d >= max_hop:
+                continue
+            nd = d + 1
+            for nb in adj_list[node]:
+                if nd < int(hops[src, nb]):
+                    hops[src, nb] = nd
+                    q.append((nb, nd))
+    return hops
 
 
 def build_attention_masks(
@@ -564,6 +620,35 @@ def materialize_attention_masks_gpu(
     return room_mask, rel_mask, rel_edge_type
 
 
+def materialize_hop_dist_gpu(
+    batch: Dict[str, torch.Tensor],
+    max_hop_dist: int = 5,
+) -> Optional[torch.Tensor]:
+    """Return token-level [B, M, M] long hop distances from `hop_dist` or compact `elem_hop_dist`."""
+    if "hop_dist" in batch:
+        return batch["hop_dist"].long().clamp(0, max_hop_dist)
+    if "elem_hop_dist" not in batch:
+        return None
+
+    elem_idx = batch["elem_idx"]          # [B, M] long
+    padding_mask = batch["padding_mask"]  # [B, M] bool
+    elem_hop = batch["elem_hop_dist"]     # [B, K, K] uint8
+
+    bsz, seqlen = elem_idx.shape
+    device = elem_idx.device
+    max_k = elem_hop.shape[1]
+
+    e_i = elem_idx.clamp(0, max_k - 1).unsqueeze(2)  # [B, M, 1]
+    e_j = elem_idx.clamp(0, max_k - 1).unsqueeze(1)  # [B, 1, M]
+    b_idx = torch.arange(bsz, device=device).view(bsz, 1, 1)
+    valid_pair = padding_mask.unsqueeze(2) & padding_mask.unsqueeze(1)
+    fill_val = torch.full((), max_hop_dist, device=device, dtype=elem_hop.dtype)
+    tok_hop = torch.where(valid_pair, elem_hop[b_idx, e_i, e_j], fill_val)
+    diag = torch.eye(seqlen, device=device, dtype=torch.bool).unsqueeze(0)
+    tok_hop = torch.where(diag, torch.zeros_like(tok_hop), tok_hop)
+    return tok_hop.long().clamp(0, max_hop_dist)
+
+
 class ResPlanDiffusionDataset(Dataset):
     """PyTorch Dataset yielding tokenized floorplans with heuristic conditional masking.
 
@@ -595,6 +680,8 @@ class ResPlanDiffusionDataset(Dataset):
         self._records: List[Dict[str, Any]] = []
         self.lengths: List[int] = []
         self.quality_scores: List[float] = []
+        self.num_elements: List[int] = []
+        self.num_rooms: List[int] = []
         self._rng_pid: int = -1
         self._rng: Optional[np.random.Generator] = None
 
@@ -615,7 +702,13 @@ class ResPlanDiffusionDataset(Dataset):
                 u, v = edge_index[0], edge_index[1]
                 elem_adj[u, v] = True
                 elem_etype[u, v] = edge_type.astype(np.uint8)
+            elem_hop_dist = compute_element_hop_distances(
+                edge_index=edge_index,
+                edge_type=edge_type,
+                num_elements=num_elems,
+            )
 
+            room_items_list = [it for it in manifest if it.category == "room"]
             rec: Dict[str, Any] = {
                 "coords": expanded["coords"],
                 "elem_type": expanded["elem_type"],
@@ -630,8 +723,9 @@ class ResPlanDiffusionDataset(Dataset):
                 "has_quality": expanded["has_quality"],
                 "elem_adj": elem_adj,
                 "elem_etype": elem_etype,
+                "elem_hop_dist": elem_hop_dist,
                 "manifest": manifest,
-                "room_items": [it for it in manifest if it.category == "room"],
+                "room_items": room_items_list,
                 "bnd_items": [it for it in manifest if it.category == "boundary"],
                 "opening_items": [it for it in manifest if it.category == "opening" and it.connected_rooms],
             }
@@ -640,6 +734,8 @@ class ResPlanDiffusionDataset(Dataset):
             self._records.append(rec)
             self.lengths.append(int(expanded["coords"].shape[0]))
             self.quality_scores.append(float(g.quality_score) if g.quality_score is not None else 0.5)
+            self.num_elements.append(int(num_elems))
+            self.num_rooms.append(int(len(room_items_list)))
         del raw_list
 
         # Precompute all 8 canonical dihedral variants BEFORE DataLoader forks so all
@@ -686,6 +782,7 @@ class ResPlanDiffusionDataset(Dataset):
         has_quality = rec["has_quality"].copy()
         elem_adj = rec["elem_adj"]
         elem_etype = rec["elem_etype"]
+        elem_hop_dist = rec["elem_hop_dist"]
         manifest: List[ElementManifestItem] = rec["manifest"]
 
         rng = self._get_rng()
@@ -700,6 +797,7 @@ class ResPlanDiffusionDataset(Dataset):
             elem_idx = perm[elem_idx]
             elem_adj = elem_adj[inv_perm][:, inv_perm]
             elem_etype = elem_etype[inv_perm][:, inv_perm]
+            elem_hop_dist = elem_hop_dist[inv_perm][:, inv_perm]
 
         # 1. Optional random dihedral augmentation during training (O(1) lookup from pre-fork cache)
         if self.is_train and self.cfg.random_dihedral:
@@ -785,14 +883,18 @@ class ResPlanDiffusionDataset(Dataset):
         if self.compact_masks:
             sample["elem_adj"] = torch.from_numpy(elem_adj)
             sample["elem_etype"] = torch.from_numpy(elem_etype)
+            sample["elem_hop_dist"] = torch.from_numpy(elem_hop_dist)
         else:
             room_mask = elem_idx[:, None] == elem_idx[None, :]
             rel_mask = elem_adj[elem_idx[:, None], elem_idx[None, :]]
             np.fill_diagonal(rel_mask, True)
             rel_edge_type = elem_etype[elem_idx[:, None], elem_idx[None, :]].astype(np.int64)
+            hop_dist = elem_hop_dist[elem_idx[:, None], elem_idx[None, :]].astype(np.int64)
+            np.fill_diagonal(hop_dist, 0)
             sample["room_mask"] = torch.from_numpy(room_mask)
             sample["rel_mask"] = torch.from_numpy(rel_mask)
             sample["rel_edge_type"] = torch.from_numpy(rel_edge_type)
+            sample["hop_dist"] = torch.from_numpy(hop_dist)
 
         if self.include_metadata:
             sample["manifest"] = manifest
@@ -824,10 +926,16 @@ def collate_floorplans(batch: Sequence[Dict[str, Any]], pad_to_multiple: int = 8
     padding_mask = torch.zeros((bsz, max_m), dtype=torch.bool)
 
     use_compact = ("elem_adj" in batch[0]) and ("room_mask" not in batch[0])
+    has_elem_hop = all("elem_hop_dist" in item for item in batch)
+    has_tok_hop = all("hop_dist" in item for item in batch)
     if use_compact:
         max_k = max(int(item["elem_adj"].shape[0]) for item in batch)
         elem_adj = torch.zeros((bsz, max_k, max_k), dtype=torch.bool)
         elem_etype = torch.zeros((bsz, max_k, max_k), dtype=torch.uint8)
+        if has_elem_hop:
+            elem_hop_dist = torch.full((bsz, max_k, max_k), 5, dtype=torch.uint8)
+            k_diag = torch.arange(max_k)
+            elem_hop_dist[:, k_diag, k_diag] = 0
     else:
         room_mask = torch.zeros((bsz, max_m, max_m), dtype=torch.bool)
         rel_mask = torch.zeros((bsz, max_m, max_m), dtype=torch.bool)
@@ -836,6 +944,9 @@ def collate_floorplans(batch: Sequence[Dict[str, Any]], pad_to_multiple: int = 8
         diag_idx = torch.arange(max_m)
         room_mask[:, diag_idx, diag_idx] = True
         rel_mask[:, diag_idx, diag_idx] = True
+        if has_tok_hop:
+            hop_dist = torch.full((bsz, max_m, max_m), 5, dtype=torch.long)
+            hop_dist[:, diag_idx, diag_idx] = 0
 
     has_meta = "manifest" in batch[0] and "graph" in batch[0]
     manifests: List[List[ElementManifestItem]] = []
@@ -868,10 +979,14 @@ def collate_floorplans(batch: Sequence[Dict[str, Any]], pad_to_multiple: int = 8
             k = int(item["elem_adj"].shape[0])
             elem_adj[i, :k, :k] = item["elem_adj"]
             elem_etype[i, :k, :k] = item["elem_etype"]
+            if has_elem_hop:
+                elem_hop_dist[i, :k, :k] = item["elem_hop_dist"]
         else:
             room_mask[i, :m, :m] = item["room_mask"]
             rel_mask[i, :m, :m] = item["rel_mask"]
             rel_edge_type[i, :m, :m] = item["rel_edge_type"]
+            if has_tok_hop:
+                hop_dist[i, :m, :m] = item["hop_dist"]
 
         if has_meta:
             manifests.append(item["manifest"])
@@ -895,10 +1010,14 @@ def collate_floorplans(batch: Sequence[Dict[str, Any]], pad_to_multiple: int = 8
     if use_compact:
         out["elem_adj"] = elem_adj
         out["elem_etype"] = elem_etype
+        if has_elem_hop:
+            out["elem_hop_dist"] = elem_hop_dist
     else:
         out["room_mask"] = room_mask
         out["rel_mask"] = rel_mask
         out["rel_edge_type"] = rel_edge_type
+        if has_tok_hop:
+            out["hop_dist"] = hop_dist
 
     if has_meta:
         out["manifests"] = manifests

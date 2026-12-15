@@ -321,7 +321,7 @@ def run_inference(
 
     header = (
         f"{'Plan':<40} │ {'Rooms':>5} │ {'Open':>4} │ {'OR':>6} │ "
-        f"{'OV':>6} │ {'Valid':>6} │ {'F1':>6} │ {'Drift':>7} │ {'Time':>6}"
+        f"{'OV':>6} │ {'RawOV':>6} │ {'DoorG':>5} │ {'F1':>5} │ {'Drift':>7} │ {'Time':>6}"
     )
     print("\n" + header)
     print("─" * len(header))
@@ -372,8 +372,8 @@ def run_inference(
             m = best_plan.metrics
             plot_title = (
                 f"{plan_name}  |  OR={m.get('occupancy_ratio', 0):.3f}  "
-                f"OV={m.get('overlap_ratio', 0):.3f}  "
-                f"Val={m.get('valid_polygon_rate', 0):.2f}  "
+                f"RawOV={m.get('raw_overlap_ratio', 0):.3f}  "
+                f"DoorG={m.get('door_grounded_rate', 1.0):.2f}  "
                 f"F1={gc['edge_match_f1']:.2f}"
             )
             plot_vector_floorplan(
@@ -398,8 +398,8 @@ def run_inference(
         print(
             f"{plan_name:<40} │ {len(best_plan.rooms):>5} │ {len(best_plan.openings):>4} │ "
             f"{m.get('occupancy_ratio', 0.0):>6.3f} │ {m.get('overlap_ratio', 0.0):>6.3f} │ "
-            f"{m.get('valid_polygon_rate', 0.0):>6.3f} │ {gc['edge_match_f1']:>6.3f} │ "
-            f"{drift:>7.4f} │ {dt:>5.1f}s",
+            f"{m.get('raw_overlap_ratio', 0.0):>6.3f} │ {m.get('door_grounded_rate', 1.0):>5.2f} │ "
+            f"{gc['edge_match_f1']:>5.2f} │ {drift:>7.4f} │ {dt:>5.1f}s",
             flush=True,
         )
         results.append(

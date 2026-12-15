@@ -14,6 +14,7 @@ from condiffplan.config import DiffusionConfig, ModelConfig
 from condiffplan.data.dataset import (
     build_attention_masks,
     collate_floorplans,
+    compute_element_hop_distances,
     expand_graph_to_tokens,
 )
 from condiffplan.model.diffusion import ConditionalGaussianDiffusion
@@ -64,11 +65,18 @@ class ConDiffPlanPipeline:
         ckpt = torch.load(checkpoint_path, map_location=dev, weights_only=False)
 
         raw_model_cfg = dict(ckpt["model_config"])
-        # Backward compatibility: checkpoints saved before discrete denoising or arch conditioning
-        if "enable_discrete" not in raw_model_cfg:
-            raw_model_cfg["enable_discrete"] = False
-        if "enable_arch_cond" not in raw_model_cfg:
-            raw_model_cfg["enable_arch_cond"] = False
+        # Backward compatibility: checkpoints saved before discrete denoising, arch conditioning,
+        # or v4 spatial/hop/QK-Norm/branch-gate attention upgrades
+        for legacy_false_key in (
+            "enable_discrete",
+            "enable_arch_cond",
+            "enable_spatial_bias",
+            "enable_hop_bias",
+            "enable_qk_norm",
+            "enable_branch_gates",
+        ):
+            if legacy_false_key not in raw_model_cfg:
+                raw_model_cfg[legacy_false_key] = False
         valid_model_keys = {f.name for f in dataclass_fields(ModelConfig)}
         model_cfg = ModelConfig(**{k: v for k, v in raw_model_cfg.items() if k in valid_model_keys})
 
@@ -115,6 +123,15 @@ class ConDiffPlanPipeline:
             edge_type=expanded["edge_type"],
             num_elements=len(expanded["manifest"]),
         )
+        elem_hop = compute_element_hop_distances(
+            edge_index=expanded["edge_index"],
+            edge_type=expanded["edge_type"],
+            num_elements=len(expanded["manifest"]),
+            max_hop=int(getattr(self.model.cfg, "max_hop_dist", 5)),
+        )
+        e_idx_arr = expanded["elem_idx"]
+        hop_dist = elem_hop[e_idx_arr[:, None], e_idx_arr[None, :]].astype(np.int64)
+        np.fill_diagonal(hop_dist, 0)
         return {
             "coords": torch.from_numpy(expanded["coords"]),
             "elem_type": torch.from_numpy(expanded["elem_type"]),
@@ -131,6 +148,7 @@ class ConDiffPlanPipeline:
             "room_mask": torch.from_numpy(room_mask),
             "rel_mask": torch.from_numpy(rel_mask),
             "rel_edge_type": torch.from_numpy(rel_edge_type),
+            "hop_dist": torch.from_numpy(hop_dist),
             "manifest": expanded["manifest"],
             "graph": expanded["graph"],
         }
@@ -207,8 +225,9 @@ class ConDiffPlanPipeline:
             "room_mask",
             "rel_mask",
             "rel_edge_type",
+            "hop_dist",
         ]
-        device_batch = {k: batch[k].to(self.device) for k in tensor_keys}
+        device_batch = {k: batch[k].to(self.device) for k in tensor_keys if k in batch}
 
         gen: Optional[torch.Generator] = None
         if seed is not None:

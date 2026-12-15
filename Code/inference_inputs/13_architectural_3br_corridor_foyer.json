@@ -5,13 +5,13 @@
     "is_fixed": true,
     "coords": [
       [0.0, 0.0],
-      [15.0, 0.0],
-      [15.0, 7.0],
-      [12.0, 7.0],
-      [12.0, 12.0],
-      [3.0, 12.0],
-      [3.0, 8.5],
-      [0.0, 8.5]
+      [14.5, 0.0],
+      [14.5, 6.5],
+      [11.5, 6.5],
+      [11.5, 11.5],
+      [2.5, 11.5],
+      [2.5, 8.0],
+      [0.0, 8.0]
     ]
   },
   "nodes": [
@@ -19,7 +19,7 @@
       "id": "foyer_0",
       "type": "foyer",
       "zone": "circulation",
-      "area_sqm": 6.5,
+      "area_sqm": 6.0,
       "has_front_door": true,
       "num_exterior_windows": 0
     },
@@ -27,21 +27,21 @@
       "id": "living_0",
       "type": "living",
       "zone": "public",
-      "area_sqm": 34.0,
+      "area_sqm": 34.5,
       "num_exterior_windows": 2
     },
     {
       "id": "kitchen_0",
       "type": "kitchen",
       "zone": "service",
-      "area_sqm": 14.5,
+      "area_sqm": 13.5,
       "num_exterior_windows": 1
     },
     {
       "id": "corridor_0",
       "type": "corridor",
       "zone": "circulation",
-      "area_sqm": 11.0,
+      "area_sqm": 10.5,
       "num_exterior_windows": 0
     },
     {
@@ -49,7 +49,7 @@
       "type": "bedroom",
       "zone": "private",
       "role": "master",
-      "area_sqm": 21.0,
+      "area_sqm": 19.5,
       "num_exterior_windows": 1
     },
     {
@@ -57,7 +57,7 @@
       "type": "bedroom",
       "zone": "private",
       "role": "standard",
-      "area_sqm": 16.0,
+      "area_sqm": 15.0,
       "num_exterior_windows": 1
     },
     {
@@ -65,7 +65,7 @@
       "type": "bedroom",
       "zone": "private",
       "role": "standard",
-      "area_sqm": 15.0,
+      "area_sqm": 14.0,
       "num_exterior_windows": 1
     },
     {
@@ -73,7 +73,7 @@
       "type": "bathroom",
       "zone": "service",
       "role": "ensuite",
-      "area_sqm": 7.0,
+      "area_sqm": 5.8,
       "num_exterior_windows": 1
     },
     {
@@ -81,7 +81,7 @@
       "type": "bathroom",
       "zone": "service",
       "role": "shared",
-      "area_sqm": 6.5,
+      "area_sqm": 5.5,
       "num_exterior_windows": 1
     },
     {
@@ -89,35 +89,35 @@
       "type": "bathroom",
       "zone": "service",
       "role": "powder",
-      "area_sqm": 4.0,
+      "area_sqm": 3.2,
       "num_exterior_windows": 0
     },
     {
       "id": "storage_0",
       "type": "storage",
       "zone": "service",
-      "area_sqm": 4.0,
+      "area_sqm": 3.5,
       "num_exterior_windows": 0
     },
     {
       "id": "storage_1",
       "type": "storage",
       "zone": "private",
-      "area_sqm": 6.0,
+      "area_sqm": 4.5,
       "num_exterior_windows": 0
     },
     {
       "id": "balcony_0",
       "type": "balcony",
       "zone": "outdoor",
-      "area_sqm": 9.5,
+      "area_sqm": 9.0,
       "num_exterior_windows": 0
     },
     {
       "id": "balcony_1",
       "type": "balcony",
       "zone": "outdoor",
-      "area_sqm": 5.5,
+      "area_sqm": 5.0,
       "num_exterior_windows": 0
     }
   ],

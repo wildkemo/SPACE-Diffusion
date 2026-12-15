@@ -485,8 +485,10 @@ def compute_architectural_quality_score(
             for i in range(len(centroids))
             for j in range(i + 1, len(centroids))
         ]
-        # Tight cluster ~0.25 span -> 1.0; opposite corners ~0.75 span -> 0.0
-        s_cluster = float(np.clip(1.0 - (float(np.mean(dists)) - 0.25) / 0.50, 0.0, 1.0))
+        # Expected inter-bedroom distance grows naturally with bedroom count so 4BR+ plans
+        # are not systematically penalized relative to compact 2BR plans.
+        ideal_dist = min(0.25 + 0.05 * max(len(bedrooms) - 2, 0), 0.40)
+        s_cluster = float(np.clip(1.0 - (float(np.mean(dists)) - ideal_dist) / 0.50, 0.0, 1.0))
     else:
         s_cluster = 0.80
 

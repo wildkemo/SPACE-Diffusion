@@ -109,7 +109,7 @@ class DataConfig:
     split_path: str = "../Dataset/split.json"
     cache_dir: str = "data_cache"
     simplify_tolerance: float = 1.0
-    max_elements: int = 64
+    max_elements: int = 80
     max_corners_per_elem: int = 64
     wall_aug_points: int = 8
     norm_margin: float = 0.95
@@ -122,7 +122,8 @@ class DataConfig:
     decompose_circulation: bool = True
     extract_wet_walls: bool = True
     p_drop_arch_cond: float = 0.15
-    quality_sampling_power: float = 2.0
+    quality_sampling_power: float = 1.5
+    complexity_sampling_power: float = 1.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -132,22 +133,27 @@ class DataConfig:
 class ModelConfig:
     """ConDiffPlan Transformer backbone hyperparameters (with HouseDiffusion discrete branch)."""
 
-    d_model: int = 512
-    n_heads: int = 8
-    n_layers: int = 6
-    d_ff: int = 2048
+    d_model: int = 768
+    n_heads: int = 12
+    n_layers: int = 12
+    d_ff: int = 3072
     dropout: float = 0.1
     num_elem_types: int = len(ELEM_TYPES)
-    max_elements: int = 64
+    max_elements: int = 80
     max_corners: int = 64
     num_rel_edge_types: int = len(REL_EDGE_TYPES)
     wall_aug_points: int = 8
     enable_discrete: bool = True
     discrete_num_bits: int = 8
-    discrete_n_layers: int = 2
+    discrete_n_layers: int = 4
     enable_arch_cond: bool = True
     num_zone_types: int = len(ZONE_TYPES)
     num_role_types: int = len(ROOM_ROLE_TYPES)
+    enable_spatial_bias: bool = True
+    enable_hop_bias: bool = True
+    enable_qk_norm: bool = True
+    enable_branch_gates: bool = True
+    max_hop_dist: int = 5
     grad_checkpointing: bool = False
 
     @property
@@ -176,11 +182,55 @@ class ModelConfig:
     @classmethod
     def preset(cls, name: str = "default") -> "ModelConfig":
         if name == "default":
-            return cls(d_model=512, n_heads=8, n_layers=6, d_ff=2048, dropout=0.1, discrete_n_layers=2)
+            return cls(
+                d_model=768,
+                n_heads=12,
+                n_layers=12,
+                d_ff=3072,
+                dropout=0.1,
+                max_elements=80,
+                discrete_n_layers=4,
+            )
+        if name == "large":
+            return cls(
+                d_model=640,
+                n_heads=10,
+                n_layers=10,
+                d_ff=2560,
+                dropout=0.1,
+                max_elements=80,
+                discrete_n_layers=3,
+            )
+        if name == "medium":
+            return cls(
+                d_model=512,
+                n_heads=8,
+                n_layers=6,
+                d_ff=2048,
+                dropout=0.1,
+                max_elements=80,
+                discrete_n_layers=2,
+            )
         if name == "small":
-            return cls(d_model=256, n_heads=8, n_layers=4, d_ff=1024, dropout=0.1, discrete_n_layers=2)
+            return cls(
+                d_model=256,
+                n_heads=8,
+                n_layers=4,
+                d_ff=1024,
+                dropout=0.1,
+                max_elements=80,
+                discrete_n_layers=2,
+            )
         if name == "tiny":
-            return cls(d_model=128, n_heads=4, n_layers=2, d_ff=256, dropout=0.0, discrete_n_layers=1)
+            return cls(
+                d_model=128,
+                n_heads=4,
+                n_layers=2,
+                d_ff=256,
+                dropout=0.0,
+                max_elements=80,
+                discrete_n_layers=1,
+            )
         raise ValueError(f"Unknown ModelConfig preset: {name!r}")
 
     def to_dict(self) -> Dict[str, Any]:
@@ -199,8 +249,16 @@ class DiffusionConfig:
     discrete_train_t: int = 32
     discrete_sample_t: int = 32
     discrete_loss_weight: float = 1.0
-    geom_loss_t: int = 200
-    overlap_loss_weight: float = 0.5
+    min_snr_gamma: float = 5.0
+    geom_loss_t: int = 400
+    sdf_grid_res: int = 48
+    sdf_tau: float = 0.015
+    sdf_overlap_loss_weight: float = 1.5
+    sdf_boundary_loss_weight: float = 1.0
+    sdf_cavity_loss_weight: float = 0.25
+    door_wall_loss_weight: float = 1.5
+    door_span_contact_loss_weight: float = 1.0
+    overlap_loss_weight: float = 0.10
     ortho_loss_weight: float = 0.1
     shared_wall_loss_weight: float = 0.25
     boundary_loss_weight: float = 0.25
@@ -221,7 +279,9 @@ class TrainConfig:
     batch_size: int = 64
     lr: float = 1e-4
     lr_min: float = 1e-6
-    weight_decay: float = 0.0
+    warmup_steps: int = 2_000
+    lr_schedule: str = "cosine"
+    weight_decay: float = 1e-4
     total_steps: int = 500_000
     ema_decay: float = 0.9999
     grad_clip: float = 1.0

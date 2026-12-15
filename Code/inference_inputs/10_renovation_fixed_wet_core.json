@@ -1,240 +1,148 @@
 {
   "plan_id": "10_renovation_fixed_wet_core",
+  "quality_score": 1.0,
   "boundary": {
     "is_fixed": true,
     "coords": [
-      [
-        0.0,
-        0.0
-      ],
-      [
-        11.0,
-        0.0
-      ],
-      [
-        11.0,
-        10.0
-      ],
-      [
-        0.0,
-        10.0
-      ]
+      [0.0, 0.0],
+      [11.0, 0.0],
+      [11.0, 9.0],
+      [0.0, 9.0]
     ]
   },
   "nodes": [
     {
       "id": "kitchen_0",
       "type": "kitchen",
+      "zone": "service",
       "is_fixed": true,
       "coords": [
-        [
-          7.0,
-          0.0
-        ],
-        [
-          11.0,
-          0.0
-        ],
-        [
-          11.0,
-          3.5
-        ],
-        [
-          7.0,
-          3.5
-        ]
+        [7.5, 0.0],
+        [11.0, 0.0],
+        [11.0, 3.2],
+        [7.5, 3.2]
       ],
-      "area_sqm": 14.0,
+      "area_sqm": 11.2,
       "num_exterior_windows": 1,
       "exterior_window_coords": [
         [
-          [
-            10.8,
-            0.9
-          ],
-          [
-            11.0,
-            0.9
-          ],
-          [
-            11.0,
-            2.5
-          ],
-          [
-            10.8,
-            2.5
-          ]
+          [10.8, 0.8],
+          [11.0, 0.8],
+          [11.0, 2.4],
+          [10.8, 2.4]
         ]
       ]
     },
     {
       "id": "bathroom_0",
       "type": "bathroom",
+      "zone": "service",
+      "role": "shared",
       "is_fixed": true,
       "coords": [
-        [
-          8.5,
-          3.5
-        ],
-        [
-          11.0,
-          3.5
-        ],
-        [
-          11.0,
-          5.5
-        ],
-        [
-          8.5,
-          5.5
-        ]
+        [8.5, 3.2],
+        [11.0, 3.2],
+        [11.0, 5.2],
+        [8.5, 5.2]
       ],
       "area_sqm": 5.0,
       "num_exterior_windows": 1,
       "exterior_window_coords": [
         [
-          [
-            10.8,
-            4.1
-          ],
-          [
-            11.0,
-            4.1
-          ],
-          [
-            11.0,
-            4.9
-          ],
-          [
-            10.8,
-            4.9
-          ]
+          [10.8, 3.8],
+          [11.0, 3.8],
+          [11.0, 4.6],
+          [10.8, 4.6]
         ]
       ]
     },
     {
       "id": "bathroom_1",
       "type": "bathroom",
+      "zone": "service",
+      "role": "ensuite",
       "is_fixed": true,
       "coords": [
-        [
-          8.5,
-          5.5
-        ],
-        [
-          11.0,
-          5.5
-        ],
-        [
-          11.0,
-          7.5
-        ],
-        [
-          8.5,
-          7.5
-        ]
+        [8.5, 5.2],
+        [11.0, 5.2],
+        [11.0, 7.2],
+        [8.5, 7.2]
       ],
       "area_sqm": 5.0,
       "num_exterior_windows": 1,
       "exterior_window_coords": [
         [
-          [
-            10.8,
-            6.1
-          ],
-          [
-            11.0,
-            6.1
-          ],
-          [
-            11.0,
-            6.9
-          ],
-          [
-            10.8,
-            6.9
-          ]
+          [10.8, 5.8],
+          [11.0, 5.8],
+          [11.0, 6.6],
+          [10.8, 6.6]
         ]
       ]
     },
     {
+      "id": "foyer_0",
+      "type": "foyer",
+      "zone": "circulation",
+      "area_sqm": 4.0,
+      "has_front_door": true,
+      "num_exterior_windows": 0
+    },
+    {
       "id": "living_0",
       "type": "living",
-      "area_sqm": 36.0,
-      "has_front_door": true,
+      "zone": "public",
+      "area_sqm": 29.0,
       "num_exterior_windows": 2
+    },
+    {
+      "id": "corridor_0",
+      "type": "corridor",
+      "zone": "circulation",
+      "area_sqm": 6.5,
+      "num_exterior_windows": 0
     },
     {
       "id": "bedroom_0",
       "type": "bedroom",
-      "area_sqm": 20.5,
+      "zone": "private",
+      "role": "master",
+      "area_sqm": 16.5,
       "num_exterior_windows": 1
     },
     {
       "id": "bedroom_1",
       "type": "bedroom",
-      "area_sqm": 16.5,
+      "zone": "private",
+      "role": "standard",
+      "area_sqm": 13.3,
       "num_exterior_windows": 1
     },
     {
       "id": "storage_0",
       "type": "storage",
-      "area_sqm": 4.0,
-      "num_exterior_windows": 0
-    },
-    {
-      "id": "storage_1",
-      "type": "storage",
-      "area_sqm": 4.5,
+      "zone": "service",
+      "area_sqm": 3.5,
       "num_exterior_windows": 0
     },
     {
       "id": "balcony_0",
       "type": "balcony",
-      "area_sqm": 7.0,
+      "zone": "outdoor",
+      "area_sqm": 6.0,
       "num_exterior_windows": 0
     }
   ],
   "edges": [
-    {
-      "source": "living_0",
-      "target": "kitchen_0",
-      "type": "adjacency"
-    },
-    {
-      "source": "kitchen_0",
-      "target": "storage_0",
-      "type": "via_door"
-    },
-    {
-      "source": "living_0",
-      "target": "bathroom_0",
-      "type": "via_door"
-    },
-    {
-      "source": "living_0",
-      "target": "bedroom_0",
-      "type": "via_door"
-    },
-    {
-      "source": "living_0",
-      "target": "bedroom_1",
-      "type": "via_door"
-    },
-    {
-      "source": "living_0",
-      "target": "balcony_0",
-      "type": "via_door"
-    },
-    {
-      "source": "bedroom_0",
-      "target": "bathroom_1",
-      "type": "via_door"
-    },
-    {
-      "source": "bedroom_0",
-      "target": "storage_1",
-      "type": "via_door"
-    }
+    {"source": "foyer_0", "target": "living_0", "type": "adjacency"},
+    {"source": "foyer_0", "target": "storage_0", "type": "via_door"},
+    {"source": "living_0", "target": "kitchen_0", "type": "adjacency"},
+    {"source": "kitchen_0", "target": "bathroom_0", "type": "wet_wall"},
+    {"source": "bathroom_0", "target": "bathroom_1", "type": "wet_wall"},
+    {"source": "living_0", "target": "balcony_0", "type": "via_door"},
+    {"source": "living_0", "target": "corridor_0", "type": "adjacency"},
+    {"source": "corridor_0", "target": "bathroom_0", "type": "via_door"},
+    {"source": "corridor_0", "target": "bedroom_0", "type": "via_door"},
+    {"source": "corridor_0", "target": "bedroom_1", "type": "via_door"},
+    {"source": "bedroom_0", "target": "bathroom_1", "type": "via_door"}
   ]
 }
