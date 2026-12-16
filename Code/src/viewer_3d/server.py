@@ -12,7 +12,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from viewer_3d.editor import move_opening, move_wall, synthesize_scene_with_bounds
+from viewer_3d.editor import (
+    add_opening,
+    delete_opening,
+    flip_opening,
+    move_corner,
+    move_opening,
+    move_wall,
+    resize_balcony,
+    resize_opening,
+    synthesize_scene_with_bounds,
+    toggle_wall_open_plan,
+    update_room_type,
+)
 from viewer_3d.model import (
     EditRejectedError,
     ViewerConfig,
@@ -136,6 +148,16 @@ class EditorSession:
             self._undo_stack.pop(0)
         self._redo_stack.clear()
 
+    def _commit_update(self, updated: Dict[str, Any], extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if updated != self._current_plan:
+            self._push_undo()
+            self._current_plan = updated
+            self._dirty = self._current_plan != self._disk_plan
+        payload = self._build_state_payload()
+        if extra:
+            payload.update(extra)
+        return payload
+
     def apply_move_wall(
         self,
         wall_id: str,
@@ -152,11 +174,45 @@ class EditorSession:
                 config=self.config,
                 respect_fixed=rf,
             )
-            if updated != self._current_plan:
-                self._push_undo()
-                self._current_plan = updated
-                self._dirty = self._current_plan != self._disk_plan
-            return self._build_state_payload()
+            return self._commit_update(updated)
+
+    def apply_move_corner(
+        self,
+        corner_id: str,
+        dx: float,
+        dy: float,
+        respect_fixed: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            rf = self.respect_fixed if respect_fixed is None else bool(respect_fixed)
+            self.respect_fixed = rf
+            updated = move_corner(
+                self._current_plan,
+                corner_id=str(corner_id),
+                dx=float(dx),
+                dy=float(dy),
+                config=self.config,
+                respect_fixed=rf,
+            )
+            return self._commit_update(updated)
+
+    def apply_resize_balcony(
+        self,
+        railing_id: str,
+        delta: float,
+        respect_fixed: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            rf = self.respect_fixed if respect_fixed is None else bool(respect_fixed)
+            self.respect_fixed = rf
+            updated = resize_balcony(
+                self._current_plan,
+                railing_id=str(railing_id),
+                delta=float(delta),
+                config=self.config,
+                respect_fixed=rf,
+            )
+            return self._commit_update(updated)
 
     def apply_move_opening(
         self,
@@ -176,11 +232,124 @@ class EditorSession:
                 config=self.config,
                 respect_fixed=rf,
             )
-            if updated != self._current_plan:
-                self._push_undo()
-                self._current_plan = updated
-                self._dirty = self._current_plan != self._disk_plan
-            return self._build_state_payload()
+            return self._commit_update(updated)
+
+    def apply_add_opening(
+        self,
+        wall_id: str,
+        opening_type: str,
+        local_offset: Optional[float] = None,
+        width: Optional[float] = None,
+        respect_fixed: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            rf = self.respect_fixed if respect_fixed is None else bool(respect_fixed)
+            self.respect_fixed = rf
+            prev_ids = {str(o["id"]) for o in self._current_plan.get("openings", [])}
+            updated = add_opening(
+                self._current_plan,
+                wall_id=str(wall_id),
+                opening_type=str(opening_type),
+                local_offset=None if local_offset is None else float(local_offset),
+                width=None if width is None else float(width),
+                config=self.config,
+                respect_fixed=rf,
+            )
+            created_id = next(
+                (str(o["id"]) for o in updated.get("openings", []) if str(o["id"]) not in prev_ids),
+                None,
+            )
+            return self._commit_update(updated, extra={"created_opening_id": created_id} if created_id else None)
+
+    def apply_resize_opening(
+        self,
+        opening_id: str,
+        width: float,
+        anchor: str = "center",
+        respect_fixed: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            rf = self.respect_fixed if respect_fixed is None else bool(respect_fixed)
+            self.respect_fixed = rf
+            updated = resize_opening(
+                self._current_plan,
+                opening_id=str(opening_id),
+                new_width=float(width),
+                anchor=str(anchor),
+                config=self.config,
+                respect_fixed=rf,
+            )
+            return self._commit_update(updated)
+
+    def apply_delete_opening(
+        self,
+        opening_id: str,
+        respect_fixed: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            rf = self.respect_fixed if respect_fixed is None else bool(respect_fixed)
+            self.respect_fixed = rf
+            updated = delete_opening(
+                self._current_plan,
+                opening_id=str(opening_id),
+                config=self.config,
+                respect_fixed=rf,
+            )
+            return self._commit_update(updated)
+
+    def apply_flip_opening(
+        self,
+        opening_id: str,
+        respect_fixed: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            rf = self.respect_fixed if respect_fixed is None else bool(respect_fixed)
+            self.respect_fixed = rf
+            updated = flip_opening(
+                self._current_plan,
+                opening_id=str(opening_id),
+                config=self.config,
+                respect_fixed=rf,
+            )
+            return self._commit_update(updated)
+
+    def apply_toggle_wall(
+        self,
+        wall_id: Optional[str] = None,
+        seam_id: Optional[str] = None,
+        add_door: bool = False,
+        respect_fixed: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            rf = self.respect_fixed if respect_fixed is None else bool(respect_fixed)
+            self.respect_fixed = rf
+            updated = toggle_wall_open_plan(
+                self._current_plan,
+                wall_id=None if not wall_id else str(wall_id),
+                seam_id=None if not seam_id else str(seam_id),
+                add_door=bool(add_door),
+                config=self.config,
+                respect_fixed=rf,
+            )
+            return self._commit_update(updated)
+
+    def apply_update_room(
+        self,
+        room_id: str,
+        room_type: str,
+        respect_fixed: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            rf = self.respect_fixed if respect_fixed is None else bool(respect_fixed)
+            self.respect_fixed = rf
+            updated = update_room_type(
+                self._current_plan,
+                room_id=str(room_id),
+                new_type=str(room_type),
+                config=self.config,
+                respect_fixed=rf,
+            )
+            return self._commit_update(updated)
 
     def undo(self) -> Dict[str, Any]:
         with self._lock:
@@ -338,6 +507,33 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, res)
                 return
 
+            if path == "/api/plan/move-corner":
+                for k in ("corner_id", "dx", "dy"):
+                    if k not in body:
+                        raise ValueError(f"Missing required field: {k}")
+                rf = body.get("respect_fixed")
+                res = sess.apply_move_corner(
+                    corner_id=str(body["corner_id"]),
+                    dx=float(body["dx"]),
+                    dy=float(body["dy"]),
+                    respect_fixed=None if rf is None else bool(rf),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/plan/resize-balcony":
+                for k in ("railing_id", "delta"):
+                    if k not in body:
+                        raise ValueError(f"Missing required field: {k}")
+                rf = body.get("respect_fixed")
+                res = sess.apply_resize_balcony(
+                    railing_id=str(body["railing_id"]),
+                    delta=float(body["delta"]),
+                    respect_fixed=None if rf is None else bool(rf),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
             if path == "/api/plan/move-opening":
                 for k in ("opening_id", "target_wall_id", "local_offset"):
                     if k not in body:
@@ -347,6 +543,81 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
                     opening_id=str(body["opening_id"]),
                     target_wall_id=str(body["target_wall_id"]),
                     local_offset=float(body["local_offset"]),
+                    respect_fixed=None if rf is None else bool(rf),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/plan/add-opening":
+                for k in ("wall_id", "type"):
+                    if k not in body:
+                        raise ValueError(f"Missing required field: {k}")
+                rf = body.get("respect_fixed")
+                res = sess.apply_add_opening(
+                    wall_id=str(body["wall_id"]),
+                    opening_type=str(body["type"]),
+                    local_offset=body.get("local_offset"),
+                    width=body.get("width"),
+                    respect_fixed=None if rf is None else bool(rf),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/plan/resize-opening":
+                for k in ("opening_id", "width"):
+                    if k not in body:
+                        raise ValueError(f"Missing required field: {k}")
+                rf = body.get("respect_fixed")
+                res = sess.apply_resize_opening(
+                    opening_id=str(body["opening_id"]),
+                    width=float(body["width"]),
+                    anchor=str(body.get("anchor", "center")),
+                    respect_fixed=None if rf is None else bool(rf),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/plan/delete-opening":
+                if "opening_id" not in body:
+                    raise ValueError("Missing required field: opening_id")
+                rf = body.get("respect_fixed")
+                res = sess.apply_delete_opening(
+                    opening_id=str(body["opening_id"]),
+                    respect_fixed=None if rf is None else bool(rf),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/plan/flip-opening":
+                if "opening_id" not in body:
+                    raise ValueError("Missing required field: opening_id")
+                rf = body.get("respect_fixed")
+                res = sess.apply_flip_opening(
+                    opening_id=str(body["opening_id"]),
+                    respect_fixed=None if rf is None else bool(rf),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/plan/toggle-wall":
+                rf = body.get("respect_fixed")
+                res = sess.apply_toggle_wall(
+                    wall_id=body.get("wall_id"),
+                    seam_id=body.get("seam_id"),
+                    add_door=bool(body.get("add_door", False)),
+                    respect_fixed=None if rf is None else bool(rf),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/plan/update-room":
+                for k in ("room_id", "type"):
+                    if k not in body:
+                        raise ValueError(f"Missing required field: {k}")
+                rf = body.get("respect_fixed")
+                res = sess.apply_update_room(
+                    room_id=str(body["room_id"]),
+                    room_type=str(body["type"]),
                     respect_fixed=None if rf is None else bool(rf),
                 )
                 self._send_json(HTTPStatus.OK, res)

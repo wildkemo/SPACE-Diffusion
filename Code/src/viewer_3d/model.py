@@ -124,6 +124,8 @@ class WallSpec:
     adjacent_rooms: Tuple[str, ...] = ()
     openings: List[OpeningSpec] = field(default_factory=list)
     drag_bounds: Tuple[float, float] = (0.0, 0.0)  # (min_delta, max_delta) along perpendicular axis
+    snap_targets: List[Dict[str, Any]] = field(default_factory=list)
+    can_open_plan: bool = False
 
     @property
     def length(self) -> float:
@@ -167,6 +169,8 @@ class WallSpec:
             "is_fixed": bool(self.is_fixed),
             "adjacent_rooms": list(self.adjacent_rooms),
             "drag_bounds": [round(float(self.drag_bounds[0]), 4), round(float(self.drag_bounds[1]), 4)],
+            "snap_targets": self.snap_targets,
+            "can_open_plan": bool(self.can_open_plan),
             "openings": [op.to_dict() for op in self.openings],
         }
 
@@ -184,6 +188,8 @@ class RoomFloorSpec:
     area_sqm: float
     is_external: bool
     is_fixed: bool = False
+    width_m: float = 0.0
+    height_m: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -194,6 +200,8 @@ class RoomFloorSpec:
             "coords": [[round(float(p[0]), 5), round(float(p[1]), 5)] for p in self.coords],
             "label_pos": [round(float(self.label_pos[0]), 5), round(float(self.label_pos[1]), 5)],
             "area_sqm": round(float(self.area_sqm), 2),
+            "width_m": round(float(self.width_m), 2),
+            "height_m": round(float(self.height_m), 2),
             "is_external": bool(self.is_external),
             "is_fixed": bool(self.is_fixed),
         }
@@ -208,6 +216,17 @@ class RailingSpec:
     p0: Tuple[float, float]
     p1: Tuple[float, float]
     height: float
+    axis: str = "H"  # "H" (slides along Y) | "V" (slides along X)
+    coord: float = 0.0
+    raw_span: Tuple[float, float] = (0.0, 0.0)
+    slide_axis: Tuple[float, float] = (0.0, 1.0)
+    outward_sign: float = 1.0
+    drag_bounds: Tuple[float, float] = (0.0, 0.0)
+    is_fixed: bool = False
+
+    @property
+    def length(self) -> float:
+        return float(np.hypot(self.p1[0] - self.p0[0], self.p1[1] - self.p0[1]))
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -215,7 +234,72 @@ class RailingSpec:
             "balcony_id": self.balcony_id,
             "p0": [round(float(self.p0[0]), 5), round(float(self.p0[1]), 5)],
             "p1": [round(float(self.p1[0]), 5), round(float(self.p1[1]), 5)],
+            "length": round(float(self.length), 5),
             "height": round(float(self.height), 4),
+            "axis": self.axis,
+            "coord": round(float(self.coord), 5),
+            "raw_span": [round(float(self.raw_span[0]), 5), round(float(self.raw_span[1]), 5)],
+            "slide_axis": [float(self.slide_axis[0]), float(self.slide_axis[1])],
+            "outward_sign": float(self.outward_sign),
+            "drag_bounds": [round(float(self.drag_bounds[0]), 4), round(float(self.drag_bounds[1]), 4)],
+            "is_fixed": bool(self.is_fixed),
+        }
+
+
+@dataclass
+class CornerSpec:
+    """An orthogonal junction of one horizontal and one vertical wall that can be dragged in 2D."""
+
+    id: str
+    pos: Tuple[float, float]
+    wall_h_id: str
+    wall_v_id: str
+    wall_ids: Tuple[str, ...]
+    is_external: bool
+    is_fixed: bool = False
+    drag_bounds_x: Tuple[float, float] = (0.0, 0.0)
+    drag_bounds_y: Tuple[float, float] = (0.0, 0.0)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "pos": [round(float(self.pos[0]), 5), round(float(self.pos[1]), 5)],
+            "wall_h_id": self.wall_h_id,
+            "wall_v_id": self.wall_v_id,
+            "wall_ids": list(self.wall_ids),
+            "is_external": bool(self.is_external),
+            "is_fixed": bool(self.is_fixed),
+            "drag_bounds_x": [round(float(self.drag_bounds_x[0]), 4), round(float(self.drag_bounds_x[1]), 4)],
+            "drag_bounds_y": [round(float(self.drag_bounds_y[0]), 4), round(float(self.drag_bounds_y[1]), 4)],
+        }
+
+
+@dataclass
+class OpenSeamSpec:
+    """An open-plan (`adjacency`) seam between two interior rooms that can be closed into a wall."""
+
+    id: str
+    room_a: str
+    room_b: str
+    p0: Tuple[float, float]
+    p1: Tuple[float, float]
+    axis: str  # "H" | "V"
+    coord: float
+
+    @property
+    def length(self) -> float:
+        return float(np.hypot(self.p1[0] - self.p0[0], self.p1[1] - self.p0[1]))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "room_a": self.room_a,
+            "room_b": self.room_b,
+            "p0": [round(float(self.p0[0]), 5), round(float(self.p0[1]), 5)],
+            "p1": [round(float(self.p1[0]), 5), round(float(self.p1[1]), 5)],
+            "axis": self.axis,
+            "coord": round(float(self.coord), 5),
+            "length": round(float(self.length), 5),
         }
 
 
@@ -231,6 +315,8 @@ class ViewerScene:
     rooms: List[RoomFloorSpec]
     railings: List[RailingSpec]
     bounds: Dict[str, float]
+    corners: List[CornerSpec] = field(default_factory=list)
+    open_seams: List[OpenSeamSpec] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -241,6 +327,9 @@ class ViewerScene:
             "unhosted_openings": [o.to_dict() for o in self.unhosted_openings],
             "rooms": [r.to_dict() for r in self.rooms],
             "railings": [r.to_dict() for r in self.railings],
+            "corners": [c.to_dict() for c in self.corners],
+            "open_seams": [s.to_dict() for s in self.open_seams],
+            "room_palette": dict(ROOM_FLOOR_COLORS),
             "bounds": {k: round(float(v), 5) for k, v in self.bounds.items()},
         }
 

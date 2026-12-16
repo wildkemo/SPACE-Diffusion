@@ -17,6 +17,8 @@ from shapely.validation import make_valid
 
 from viewer_3d.model import (
     ROOM_FLOOR_COLORS,
+    CornerSpec,
+    OpenSeamSpec,
     OpeningSpec,
     RailingSpec,
     RoomFloorSpec,
@@ -109,7 +111,15 @@ def _is_horizontal(p0: np.ndarray, p1: np.ndarray) -> bool:
     return float(d[0]) >= float(d[1])
 
 
-def _format_room_name(room_id: str) -> str:
+def _format_room_name(room_id: str, room_type: Optional[str] = None, type_index: Optional[int] = None, type_total: int = 1) -> str:
+    if room_type:
+        base_type = room_type.replace("_", " ").title()
+        parts = room_id.rsplit("_", 1)
+        if len(parts) == 2 and parts[1].isdigit() and parts[0] == room_type:
+            return f"{base_type} {int(parts[1]) + 1}"
+        if type_total > 1 and type_index is not None:
+            return f"{base_type} {type_index}"
+        return base_type
     parts = room_id.rsplit("_", 1)
     if len(parts) == 2 and parts[1].isdigit():
         base = parts[0].replace("_", " ").title()
@@ -248,12 +258,14 @@ def _find_adjacent_rooms(
     room_polys: Dict[str, Polygon],
     thickness: float,
 ) -> Tuple[str, ...]:
-    """Identify rooms whose boundary borders this wall segment."""
+    """Identify rooms whose boundary runs parallel alongside this wall segment (ignoring tip touches)."""
+    s0, s1 = raw_span
+    trim = 0.04 if (s1 - s0) > 0.24 else 0.0
     if axis == "H":
-        wline = LineString([(raw_span[0], coord), (raw_span[1], coord)])
+        wline = LineString([(s0 + trim, coord), (s1 - trim, coord)])
     else:
-        wline = LineString([(coord, raw_span[0]), (coord, raw_span[1])])
-    buf = wline.buffer(0.5 * thickness + 0.04)
+        wline = LineString([(coord, s0 + trim), (coord, s1 - trim)])
+    buf = wline.buffer(0.5 * thickness + 0.04, cap_style="flat")
     adj: List[str] = []
     for rid, poly in room_polys.items():
         inter = poly.boundary.intersection(buf)
@@ -462,7 +474,14 @@ def synthesize_viewer_scene(
     balcony_polys: List[Tuple[str, Polygon]] = []
     room_specs: List[RoomFloorSpec] = []
 
-    for r in raw_plan.get("rooms", []):
+    raw_rooms = raw_plan.get("rooms", [])
+    type_counts: Dict[str, int] = {}
+    for r in raw_rooms:
+        rt = str(r["type"])
+        type_counts[rt] = type_counts.get(rt, 0) + 1
+    type_seen: Dict[str, int] = {}
+
+    for r in raw_rooms:
         rid = str(r["id"])
         rtype = str(r["type"])
         rfix = bool(r.get("is_fixed", False))
@@ -470,21 +489,30 @@ def synthesize_viewer_scene(
         poly = _to_valid_polygon(coords_m)
         if poly.is_empty:
             continue
+        type_seen[rtype] = type_seen.get(rtype, 0) + 1
         room_polys[rid] = poly
         room_types[rid] = rtype
         room_fixed[rid] = rfix
         is_balc = rtype == "balcony"
         rep_pt = poly.representative_point()
+        minx, miny, maxx, maxy = poly.bounds
         ext_coords = [list(pt) for pt in poly.exterior.coords[:-1]]
         room_specs.append(
             RoomFloorSpec(
                 id=rid,
-                display_name=_format_room_name(rid),
+                display_name=_format_room_name(
+                    rid,
+                    room_type=rtype,
+                    type_index=type_seen[rtype],
+                    type_total=type_counts.get(rtype, 1),
+                ),
                 type=rtype,
                 color=ROOM_FLOOR_COLORS.get(rtype, "#dcdcdc"),
                 coords=ext_coords,
                 label_pos=(float(rep_pt.x), float(rep_pt.y)),
                 area_sqm=float(poly.area),
+                width_m=float(maxx - minx),
+                height_m=float(maxy - miny),
                 is_external=is_balc,
                 is_fixed=rfix,
             )
@@ -511,6 +539,8 @@ def synthesize_viewer_scene(
             pair_edge_types.setdefault(key, set()).add(etype)
 
     raw_int_lines: List[LineString] = []
+    open_seams: List[OpenSeamSpec] = []
+    seam_idx = 0
     for i in range(len(interior_rooms)):
         id_i, _, poly_i = interior_rooms[i]
         for j in range(i + 1, len(interior_rooms)):
@@ -524,6 +554,24 @@ def synthesize_viewer_scene(
             etypes = pair_edge_types.get(key, set())
             is_open_plan = ("adjacency" in etypes) and not ({"via_door", "via_window"} & etypes)
             if is_open_plan:
+                for p0, p1 in segs:
+                    if float(np.linalg.norm(p1 - p0)) < 0.20:
+                        continue
+                    seam_idx += 1
+                    horiz = _is_horizontal(p0, p1)
+                    axis = "H" if horiz else "V"
+                    coord = float(0.5 * (p0[1] + p1[1])) if horiz else float(0.5 * (p0[0] + p1[0]))
+                    open_seams.append(
+                        OpenSeamSpec(
+                            id=f"seam_{seam_idx}",
+                            room_a=id_i,
+                            room_b=id_j,
+                            p0=(float(p0[0]), float(p0[1])),
+                            p1=(float(p1[0]), float(p1[1])),
+                            axis=axis,
+                            coord=coord,
+                        )
+                    )
                 continue
 
             for p0, p1 in segs:
@@ -540,6 +588,42 @@ def synthesize_viewer_scene(
         int_t=int_t,
         wall_h=wall_h,
     )
+
+    # 4b. Annotate open-plan eligibility & smart collinear/flush snap targets on every wall
+    for w in walls:
+        int_adj = [r for r in w.adjacent_rooms if room_types.get(r) != "balcony"]
+        w.can_open_plan = (not w.is_external) and len(int_adj) == 2
+
+        seen_coords: Set[int] = set()
+        targets: List[Dict[str, Any]] = []
+        w_lo, w_hi = w.raw_span
+        for ow in walls:
+            if ow.id == w.id or ow.axis != w.axis:
+                continue
+            delta = float(ow.coord - w.coord)
+            if abs(delta) < 0.02 or abs(delta) > 4.0:
+                continue
+            key_c = int(round(ow.coord * 1000))
+            if key_c in seen_coords:
+                continue
+            # Prefer non-overlapping parallel walls (collinear / flush alignment)
+            o_lo, o_hi = ow.raw_span
+            if min(w_hi, o_hi) - max(w_lo, o_lo) >= 0.04:
+                continue
+            seen_coords.add(key_c)
+            targets.append(
+                {
+                    "coord": round(float(ow.coord), 4),
+                    "delta": round(delta, 4),
+                    "kind": "flush",
+                    "label": "Flush",
+                    "ref_wall_id": ow.id,
+                    "ref_p0": [round(float(ow.p0[0]), 4), round(float(ow.p0[1]), 4)],
+                    "ref_p1": [round(float(ow.p1[0]), 4), round(float(ow.p1[1]), 4)],
+                }
+            )
+        targets.sort(key=lambda t: abs(t["delta"]))
+        w.snap_targets = targets
 
     # 5. Match every opening to its host wall
     unhosted_openings: List[OpeningSpec] = []
@@ -593,7 +677,11 @@ def synthesize_viewer_scene(
             wn = best_wall.normal
             wu = best_wall.tangent
             wp0 = np.array(best_wall.p0, dtype=np.float64)
-            swing_sign = 1.0 if float(np.dot(swing_n, wn)) >= 0.0 else -1.0
+            saved_swing = op.get("swing_sign")
+            if isinstance(saved_swing, (int, float)) and abs(float(saved_swing)) > 0.5:
+                swing_sign = 1.0 if float(saved_swing) >= 0.0 else -1.0
+            else:
+                swing_sign = 1.0 if float(np.dot(swing_n, wn)) >= 0.0 else -1.0
             wc = wp0 + (t_start + 0.5 * eff_w) * wu
             spec = OpeningSpec(
                 id=oid,
@@ -640,14 +728,27 @@ def synthesize_viewer_scene(
     for w in walls:
         w.openings.sort(key=lambda o: o.local_offset)
 
-    # 6. Balcony guardrails along free outer edges
+    # 6. Balcony guardrails along free outer edges (with slide metadata)
     railings: List[RailingSpec] = []
     bnd_buf = bnd_poly.buffer(0.06) if bnd_poly is not None else Polygon()
     rail_idx = 0
     for balc_id, bpoly in balcony_polys:
+        bfix = room_fixed.get(balc_id, False)
         free_edges = bpoly.boundary.difference(bnd_buf) if not bnd_buf.is_empty else bpoly.boundary
         for p0, p1 in _extract_segments(free_edges, min_len=0.20):
             rail_idx += 1
+            horiz = _is_horizontal(p0, p1)
+            axis = "H" if horiz else "V"
+            coord = float(0.5 * (p0[1] + p1[1])) if horiz else float(0.5 * (p0[0] + p1[0]))
+            raw_span = (
+                (float(min(p0[0], p1[0])), float(max(p0[0], p1[0])))
+                if horiz
+                else (float(min(p0[1], p1[1])), float(max(p0[1], p1[1])))
+            )
+            slide_axis = (0.0, 1.0) if horiz else (1.0, 0.0)
+            mid = 0.5 * (p0 + p1)
+            probe_plus = Point(mid[0] + 0.12 * slide_axis[0], mid[1] + 0.12 * slide_axis[1])
+            outward_sign = -1.0 if bpoly.contains(probe_plus) else 1.0
             railings.append(
                 RailingSpec(
                     id=f"railing_{rail_idx}",
@@ -655,6 +756,61 @@ def synthesize_viewer_scene(
                     p0=(float(p0[0]), float(p0[1])),
                     p1=(float(p1[0]), float(p1[1])),
                     height=max(float(cfg.railing_height_m), 0.80),
+                    axis=axis,
+                    coord=coord,
+                    raw_span=raw_span,
+                    slide_axis=slide_axis,
+                    outward_sign=outward_sign,
+                    is_fixed=bfix,
+                )
+            )
+
+    # 6b. Clean 2-axis wall corners (junctions where exactly 1 H wall and 1 V wall meet)
+    corners: List[CornerSpec] = []
+    h_walls = [w for w in walls if w.axis == "H"]
+    v_walls = [w for w in walls if w.axis == "V"]
+    seen_corner_pts: List[Tuple[float, float]] = []
+    corner_idx = 0
+    for wh in h_walls:
+        hx0, hx1 = wh.raw_span
+        hy = wh.coord
+        for wv in v_walls:
+            vy0, vy1 = wv.raw_span
+            vx = wv.coord
+            if not (hx0 - 0.08 <= vx <= hx1 + 0.08 and vy0 - 0.08 <= hy <= vy1 + 0.08):
+                continue
+            # Require at least one wall to terminate at this junction (L-corner or T-corner)
+            h_end = min(abs(vx - hx0), abs(vx - hx1)) <= 0.08
+            v_end = min(abs(hy - vy0), abs(hy - vy1)) <= 0.08
+            if not (h_end or v_end):
+                continue
+            # Ensure no duplicate corner nearby
+            if any(abs(vx - px) <= 0.10 and abs(hy - py) <= 0.10 for px, py in seen_corner_pts):
+                continue
+            # Ensure unambiguous 1-H + 1-V junction (so dragging won't split collinear siblings)
+            touching_h = [
+                w
+                for w in h_walls
+                if abs(w.coord - hy) <= 0.08 and (w.raw_span[0] - 0.08 <= vx <= w.raw_span[1] + 0.08)
+            ]
+            touching_v = [
+                w
+                for w in v_walls
+                if abs(w.coord - vx) <= 0.08 and (w.raw_span[0] - 0.08 <= hy <= w.raw_span[1] + 0.08)
+            ]
+            if len(touching_h) != 1 or len(touching_v) != 1:
+                continue
+            seen_corner_pts.append((vx, hy))
+            corner_idx += 1
+            corners.append(
+                CornerSpec(
+                    id=f"corner_{corner_idx}",
+                    pos=(float(vx), float(hy)),
+                    wall_h_id=wh.id,
+                    wall_v_id=wv.id,
+                    wall_ids=(wh.id, wv.id),
+                    is_external=bool(wh.is_external or wv.is_external),
+                    is_fixed=bool(wh.is_fixed or wv.is_fixed),
                 )
             )
 
@@ -692,5 +848,7 @@ def synthesize_viewer_scene(
         unhosted_openings=unhosted_openings,
         rooms=room_specs,
         railings=railings,
+        corners=corners,
+        open_seams=open_seams,
         bounds=bounds,
     )

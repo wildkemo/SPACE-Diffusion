@@ -18,13 +18,21 @@ from shapely.geometry import Polygon
 from viewer_3d import (
     EditRejectedError,
     ViewerConfig,
+    add_opening,
     create_server,
+    delete_opening,
+    flip_opening,
     load_raw_plan,
+    move_corner,
     move_opening,
     move_wall,
+    resize_balcony,
+    resize_opening,
     save_raw_plan,
     synthesize_scene_with_bounds,
     synthesize_viewer_scene,
+    toggle_wall_open_plan,
+    update_room_type,
 )
 from viewer_3d.geometry import _wall_footprint
 
@@ -378,6 +386,215 @@ def test_edited_json_roundtrips_cleanly_into_dxf_and_ifc_exporters(tmp_path: Pat
 
     out_ifc = tmp_path / "edited_plan.ifc"
     convert_json_to_ifc(edited_json, out_ifc)
+    ifc_model = ifcopenshell.open(str(out_ifc))
+    logger = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(ifc_model, logger, express_rules=True)
+    assert len(logger.statements) == 0, f"IFC4 validation errors: {logger.statements}"
+
+
+def test_wall_move_auto_yields_perpendicular_opening_instead_of_blocking() -> None:
+    """Sliding a wall toward a perpendicular wall's door nudges the door clear when space exists."""
+    raw = _make_synthetic_plan()
+    # In _make_synthetic_plan: west exterior wall spans y=0..8 with front_door_0 at y=1.5..2.5 (inside living_0 y=0..4.5).
+    # Without auto-yielding, moving the south wall (y=0) upward by +1.6m would clip front_door_0 (which starts at y=1.5).
+    # With auto-yielding, front_door_0 slides cleanly upward within living_0 (staying below interior wall y=4.5)!
+    scene = synthesize_scene_with_bounds(raw)
+    # Remove balcony_0 so south exterior wall can slide freely upward
+    raw_no_balc = json.loads(json.dumps(raw))
+    raw_no_balc["rooms"] = [r for r in raw_no_balc["rooms"] if r["id"] != "balcony_0"]
+    sc = synthesize_scene_with_bounds(raw_no_balc)
+    south_wall = next(w for w in sc.walls if w.is_external and w.axis == "H" and abs(w.coord - 0.0) < 0.05)
+
+    # Bound allows moving past front_door_0's original start (1.5m) because front_door_0 yields!
+    assert south_wall.drag_bounds[1] >= 1.8
+
+    moved = move_wall(raw_no_balc, south_wall.id, 1.8)
+    fd = next(o for o in moved["openings"] if o["id"] == "front_door_0")
+    fd_y_min = min(pt[1] for pt in fd["coords"])
+    fd_y_max = max(pt[1] for pt in fd["coords"])
+    assert fd_y_min > 1.85  # yielded cleanly past the new south wall at y=1.8
+    assert fd_y_max < 4.45  # stayed strictly inside living_0 below interior wall at y=4.5
+
+
+def test_move_corner_reshapes_two_walls_atomically() -> None:
+    """Dragging a 2-axis corner moves both meeting walls cleanly and preserves watertightness."""
+    raw = _make_synthetic_plan()
+    scene = synthesize_scene_with_bounds(raw)
+    assert len(scene.corners) >= 4
+
+    # Northeast perimeter corner at (10.0, 8.0)
+    ne_corner = next(c for c in scene.corners if abs(c.pos[0] - 10.0) < 0.08 and abs(c.pos[1] - 8.0) < 0.08)
+    edited = move_corner(raw, ne_corner.id, dx=0.6, dy=0.5)
+
+    bnd_xs = [pt[0] for pt in edited["boundary"]["coords"]]
+    bnd_ys = [pt[1] for pt in edited["boundary"]["coords"]]
+    assert pytest.approx(max(bnd_xs), abs=1e-4) == 10.6
+    assert pytest.approx(max(bnd_ys), abs=1e-4) == 8.5
+
+    b1 = next(r for r in edited["rooms"] if r["id"] == "bedroom_1")
+    assert pytest.approx(max(pt[0] for pt in b1["coords"]), abs=1e-4) == 10.6
+    assert pytest.approx(max(pt[1] for pt in b1["coords"]), abs=1e-4) == 8.5
+
+
+def test_resize_balcony_expands_shrinks_and_rejects_collapse() -> None:
+    """Resizing a balcony outer edge keeps it flush with boundary and enforces minimum 0.75m depth."""
+    raw = _make_synthetic_plan()
+    scene = synthesize_scene_with_bounds(raw)
+    # South outer railing of balcony_0 sits at y = -1.8
+    south_rail = next(r for r in scene.railings if r.axis == "H" and abs(r.coord - (-1.8)) < 0.05)
+    assert south_rail.drag_bounds[0] <= -1.0  # can expand deeper outward (-Y)
+    assert south_rail.drag_bounds[1] >= 0.9   # can shrink inward (+Y) up to min depth 0.75m
+
+    deeper = resize_balcony(raw, south_rail.id, -0.7)
+    balc = next(r for r in deeper["rooms"] if r["id"] == "balcony_0")
+    assert pytest.approx(min(pt[1] for pt in balc["coords"]), abs=1e-4) == -2.5
+
+    # Shrinking to depth 0.4m (< 0.75m) must be rejected
+    with pytest.raises(EditRejectedError):
+        resize_balcony(raw, south_rail.id, 1.4)
+
+
+def test_opening_lifecycle_add_resize_flip_delete_and_swing_persistence(tmp_path: Path) -> None:
+    """Add, resize, flip (persisted across save/reload), and delete openings cleanly."""
+    raw = _make_synthetic_plan()
+    scene = synthesize_viewer_scene(raw)
+    east_wall = next(w for w in scene.walls if w.is_external and w.axis == "V" and abs(w.coord - 10.0) < 0.05)
+
+    # 1. Add a window onto east wall using architectural defaults
+    with_win = add_opening(raw, east_wall.id, "window")
+    assert len(with_win["openings"]) == len(raw["openings"]) + 1
+    new_op = with_win["openings"][-1]
+    assert new_op["type"] == "window"
+    assert new_op["id"].startswith("window_")
+
+    # 2. Resize the new window to 1.80m centered
+    resized = resize_opening(with_win, new_op["id"], 1.80, anchor="center")
+    sc_r = synthesize_viewer_scene(resized)
+    op_spec = next(o for w in sc_r.walls for o in w.openings if o.id == new_op["id"])
+    assert pytest.approx(op_spec.width, abs=0.02) == 1.80
+
+    # 3. Flip door_0 swing and verify persistence across JSON save + reload
+    sc_before = synthesize_viewer_scene(resized)
+    d0_before = next(o for w in sc_before.walls for o in w.openings if o.id == "door_0")
+    flipped = flip_opening(resized, "door_0")
+    p = tmp_path / "flipped.json"
+    save_raw_plan(flipped, p)
+    reloaded = load_raw_plan(p)
+    sc_after = synthesize_viewer_scene(reloaded)
+    d0_after = next(o for w in sc_after.walls for o in w.openings if o.id == "door_0")
+    assert d0_after.swing_sign == -d0_before.swing_sign
+
+    # 4. Delete the added window cleanly
+    deleted = delete_opening(reloaded, new_op["id"])
+    assert all(o["id"] != new_op["id"] for o in deleted["openings"])
+
+
+def test_toggle_wall_open_plan_and_update_room_type() -> None:
+    """Toggle interior walls open-plan <-> closed wall+door and update interior room types."""
+    raw = _make_synthetic_plan()
+    scene = synthesize_viewer_scene(raw)
+
+    # 1. Open-plan seam exists between living_0 and kitchen_0
+    assert len(scene.open_seams) == 1
+    seam = scene.open_seams[0]
+    assert {seam.room_a, seam.room_b} == {"living_0", "kitchen_0"}
+
+    # 2. Close the open-plan seam with a solid wall + auto door
+    closed = toggle_wall_open_plan(raw, seam_id=seam.id, add_door=True)
+    sc_closed = synthesize_viewer_scene(closed)
+    assert len(sc_closed.open_seams) == 0
+    new_part_wall = next(
+        w for w in sc_closed.walls if (not w.is_external) and w.axis == "V" and abs(w.coord - 6.0) < 0.05
+    )
+    assert new_part_wall.can_open_plan is True
+    assert len(new_part_wall.openings) == 1  # auto-added standard door
+
+    # 3. Open that partition wall back up -> restores open_seam and removes hosted door
+    reopened = toggle_wall_open_plan(closed, wall_id=new_part_wall.id)
+    sc_reopened = synthesize_viewer_scene(reopened)
+    assert len(sc_reopened.open_seams) == 1
+    assert len(reopened["openings"]) == len(raw["openings"])
+
+    # 4. Update bedroom_1 -> storage (valid interior type); balcony conversion rejected
+    relabeled = update_room_type(reopened, "bedroom_1", "storage")
+    sc_rel = synthesize_viewer_scene(relabeled)
+    r_spec = next(r for r in sc_rel.rooms if r.id == "bedroom_1")
+    assert r_spec.type == "storage"
+    assert r_spec.display_name == "Storage"
+
+    with pytest.raises(EditRejectedError):
+        update_room_type(reopened, "bedroom_1", "balcony")
+    with pytest.raises(EditRejectedError):
+        update_room_type(reopened, "balcony_0", "living")
+
+
+def test_upgraded_http_api_and_dxf_ifc_roundtrip(tmp_path: Path) -> None:
+    """Exercise all new HTTP POST endpoints, undo/redo, save, and full DXF + strict IFC4 export."""
+    plan_file = tmp_path / "upgraded_plan.json"
+    save_raw_plan(_make_synthetic_plan(), plan_file)
+
+    server = create_server(plan_file, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def _post(path: str, payload: dict):
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read())
+
+    try:
+        with urllib.request.urlopen(f"{base}/api/plan", timeout=5) as resp:
+            st = json.loads(resp.read())
+
+        # Move NE corner via API
+        ne = next(c for c in st["scene"]["corners"] if abs(c["pos"][0] - 10.0) < 0.08 and abs(c["pos"][1] - 8.0) < 0.08)
+        st = _post("/api/plan/move-corner", {"corner_id": ne["id"], "dx": 0.4, "dy": 0.3})
+
+        # Resize balcony via API
+        rail = next(r for r in st["scene"]["railings"] if r["axis"] == "H" and abs(r["coord"] - (-1.8)) < 0.05)
+        st = _post("/api/plan/resize-balcony", {"railing_id": rail["id"], "delta": -0.4})
+
+        # Add + resize + flip a door/window via API
+        east_w = next(w for w in st["scene"]["walls"] if w["is_external"] and w["axis"] == "V" and abs(w["coord"] - 10.4) < 0.05)
+        st = _post("/api/plan/add-opening", {"wall_id": east_w["id"], "type": "window"})
+        created_id = st["created_opening_id"]
+        st = _post("/api/plan/resize-opening", {"opening_id": created_id, "width": 1.6, "anchor": "center"})
+        st = _post("/api/plan/flip-opening", {"opening_id": "door_0"})
+
+        # Close open-plan seam with door, then relabel a room
+        seam_id = st["scene"]["open_seams"][0]["id"]
+        st = _post("/api/plan/toggle-wall", {"seam_id": seam_id, "add_door": True})
+        st = _post("/api/plan/update-room", {"room_id": "bedroom_1", "type": "storage"})
+
+        # Save to disk
+        st = _post("/api/plan/save", {})
+        assert st["dirty"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    # Verify saved JSON exports cleanly to DXF and strict IFC4!
+    ezdxf = pytest.importorskip("ezdxf")
+    from cad_export import convert_json_to_dxf
+
+    out_dxf = tmp_path / "upgraded.dxf"
+    convert_json_to_dxf(plan_file, out_dxf)
+    assert len(list(ezdxf.readfile(str(out_dxf)).modelspace())) > 10
+
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+    import ifcopenshell.validate
+    from ifc_export import convert_json_to_ifc
+
+    out_ifc = tmp_path / "upgraded.ifc"
+    convert_json_to_ifc(plan_file, out_ifc)
     ifc_model = ifcopenshell.open(str(out_ifc))
     logger = ifcopenshell.validate.json_logger()
     ifcopenshell.validate.validate(ifc_model, logger, express_rules=True)

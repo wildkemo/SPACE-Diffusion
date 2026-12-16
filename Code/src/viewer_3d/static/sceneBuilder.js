@@ -15,26 +15,24 @@ export function threeToFp(vec3) {
   return { x: vec3.x, y: -vec3.z };
 }
 
-function makeRoomLabelSprite(text, areaSqm) {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 84;
+function drawRoomLabelCanvas(canvas, text, areaSqm) {
   const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-  ctx.fillStyle = 'rgba(20, 24, 32, 0.78)';
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+  ctx.fillStyle = 'rgba(20, 24, 32, 0.80)';
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
   ctx.lineWidth = 2;
   const r = 14;
   ctx.beginPath();
-  ctx.moveTo(r, 8);
-  ctx.lineTo(256 - r, 8);
+  ctx.moveTo(8 + r, 8);
+  ctx.lineTo(248 - r, 8);
   ctx.quadraticCurveTo(248, 8, 248, 8 + r);
   ctx.lineTo(248, 76 - r);
   ctx.quadraticCurveTo(248, 76, 248 - r, 76);
-  ctx.lineTo(r, 76);
+  ctx.lineTo(8 + r, 76);
   ctx.quadraticCurveTo(8, 76, 8, 76 - r);
   ctx.lineTo(8, 8 + r);
-  ctx.quadraticCurveTo(8, 8, r, 8);
+  ctx.quadraticCurveTo(8, 8, 8 + r, 8);
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
@@ -48,6 +46,13 @@ function makeRoomLabelSprite(text, areaSqm) {
   ctx.fillStyle = '#a8b3c4';
   ctx.font = '500 18px ui-monospace, Menlo, monospace';
   ctx.fillText(`${areaSqm.toFixed(1)} m²`, 128, 58);
+}
+
+function makeRoomLabelSprite(text, areaSqm) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 84;
+  drawRoomLabelCanvas(canvas, text, areaSqm);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -56,6 +61,60 @@ function makeRoomLabelSprite(text, areaSqm) {
   const sprite = new THREE.Sprite(mat);
   sprite.scale.set(1.55, 0.52, 1);
   sprite.renderOrder = 20;
+  sprite.userData = { canvas, texture: tex, displayName: text, origArea: areaSqm };
+  return sprite;
+}
+
+export function updateRoomLabelSprite(sprite, text, areaSqm) {
+  if (!sprite || !sprite.userData?.canvas || !sprite.userData?.texture) return;
+  drawRoomLabelCanvas(sprite.userData.canvas, text, areaSqm);
+  sprite.userData.texture.needsUpdate = true;
+}
+
+export function makeFloatingBadgeSprite(
+  text,
+  {
+    bgColor = 'rgba(16, 22, 34, 0.92)',
+    borderColor = '#4f8cff',
+    textColor = '#ffffff',
+  } = {}
+) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+
+  ctx.fillStyle = bgColor;
+  ctx.strokeStyle = borderColor;
+  ctx.lineWidth = 3;
+  const r = 16;
+  ctx.beginPath();
+  ctx.moveTo(10 + r, 10);
+  ctx.lineTo(246 - r, 10);
+  ctx.quadraticCurveTo(246, 10, 246, 10 + r);
+  ctx.lineTo(246, 54 - r);
+  ctx.quadraticCurveTo(246, 54, 246 - r, 54);
+  ctx.lineTo(10 + r, 54);
+  ctx.quadraticCurveTo(10, 54, 10, 54 - r);
+  ctx.lineTo(10, 10 + r);
+  ctx.quadraticCurveTo(10, 10, 10 + r, 10);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = textColor;
+  ctx.font = '600 23px ui-monospace, SFMono-Regular, Menlo, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, 128, 33);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearFilter;
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(1.42, 0.36, 1);
+  sprite.renderOrder = 40;
   return sprite;
 }
 
@@ -190,7 +249,6 @@ function buildOpeningGroup(op) {
     const swingZSign = -Math.sign(op.swing_sign || 1);
     const pivot = new THREE.Group();
     pivot.position.set(-0.5 * W + frameThick, 0, 0);
-    // Open by 32 degrees toward swing direction
     pivot.rotation.y = swingZSign < 0 ? 0.56 : -0.56;
 
     const leaf = new THREE.Mesh(new THREE.BoxGeometry(leafW, leafH, 0.042), leafMat);
@@ -218,8 +276,7 @@ function buildOpeningGroup(op) {
       transparent: true,
       opacity: 0.55,
     });
-    const arcLine = new THREE.Line(arcGeo, arcMat);
-    group.add(arcLine);
+    group.add(new THREE.Line(arcGeo, arcMat));
 
     // Invisible easy-pick hit volume filling the doorway opening
     const hitMat = new THREE.MeshBasicMaterial({ visible: false });
@@ -229,17 +286,55 @@ function buildOpeningGroup(op) {
     group.add(hitBox);
   }
 
+  // Left & Right Jamb Resize Handles (shown only when this opening is selected)
+  const resizeHandles = [];
+  const handleContainer = new THREE.Group();
+  handleContainer.visible = false;
+  const handleY = sill + 0.5 * H;
+  const handleH = Math.min(H * 0.52, 0.72);
+  for (const [side, sx] of [['left', -0.5 * W], ['right', +0.5 * W]]) {
+    const hGroup = new THREE.Group();
+    hGroup.position.set(sx, handleY, 0);
+
+    const pillMat = new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      emissive: new THREE.Color(0x0284c7),
+      emissiveIntensity: 0.55,
+      roughness: 0.25,
+      metalness: 0.1,
+    });
+    const pill = new THREE.Mesh(new THREE.BoxGeometry(0.065, handleH, frameDepth + 0.10), pillMat);
+    pill.userData = { kind: 'opening-handle', openingId: op.id, side };
+    hGroup.add(pill);
+
+    // Slightly wider invisible hit box for effortless grabbing
+    const hitH = new THREE.Mesh(
+      new THREE.BoxGeometry(0.18, Math.max(handleH + 0.3, 0.9), frameDepth + 0.24),
+      new THREE.MeshBasicMaterial({ visible: false })
+    );
+    hitH.userData = { kind: 'opening-handle', openingId: op.id, side };
+    hGroup.add(hitH);
+
+    hGroup.userData = { kind: 'opening-handle', openingId: op.id, side, pill };
+    handleContainer.add(hGroup);
+    resizeHandles.push(hGroup);
+  }
+  group.add(handleContainer);
+
   group.userData = {
     kind: 'opening',
     openingId: op.id,
     hostWallId: op.host_wall_id,
     spec: op,
     highlightParts: parts,
+    handleContainer,
+    resizeHandles,
   };
   return group;
 }
 
-function buildFloorPolygonMesh(coords, yPos, colorHex, roughness = 0.85) {
+function buildFloorPolygonMesh(room, yPos, roughness = 0.85) {
+  const coords = room.coords;
   if (!coords || coords.length < 3) return null;
   const shape = new THREE.Shape();
   shape.moveTo(coords[0][0], coords[0][1]);
@@ -250,7 +345,7 @@ function buildFloorPolygonMesh(coords, yPos, colorHex, roughness = 0.85) {
 
   const geo = new THREE.ShapeGeometry(shape);
   const mat = new THREE.MeshStandardMaterial({
-    color: colorHex,
+    color: room.color,
     roughness,
     metalness: 0.02,
   });
@@ -258,6 +353,12 @@ function buildFloorPolygonMesh(coords, yPos, colorHex, roughness = 0.85) {
   mesh.rotation.x = -Math.PI / 2;
   mesh.position.y = yPos;
   mesh.receiveShadow = true;
+  mesh.userData = {
+    kind: 'room',
+    roomId: room.id,
+    spec: room,
+    baseColor: room.color,
+  };
   return mesh;
 }
 
@@ -287,22 +388,28 @@ function buildRailingGroup(railing) {
     opacity: 0.28,
   });
 
-  // Top handrail & bottom curb
-  const topBar = new THREE.Mesh(new THREE.BoxGeometry(L, 0.045, 0.05), railMat);
-  topBar.position.set(0.5 * L, H - 0.022, 0);
+  const parts = [];
+  const topBar = new THREE.Mesh(new THREE.BoxGeometry(L, 0.05, 0.06), railMat);
+  topBar.position.set(0.5 * L, H - 0.025, 0);
   topBar.castShadow = true;
+  topBar.userData = { kind: 'railing', railingId: railing.id };
   group.add(topBar);
+  parts.push(topBar);
 
-  const curb = new THREE.Mesh(new THREE.BoxGeometry(L, 0.07, 0.07), railMat);
+  const curb = new THREE.Mesh(new THREE.BoxGeometry(L, 0.07, 0.075), railMat);
   curb.position.set(0.5 * L, 0.035, 0);
+  curb.userData = { kind: 'railing', railingId: railing.id };
   group.add(curb);
+  parts.push(curb);
 
-  // Glass infill panel
-  const panel = new THREE.Mesh(new THREE.BoxGeometry(Math.max(L - 0.04, 0.02), Math.max(H - 0.14, 0.1), 0.018), panelMat);
+  const panel = new THREE.Mesh(
+    new THREE.BoxGeometry(Math.max(L - 0.04, 0.02), Math.max(H - 0.14, 0.1), 0.018),
+    panelMat
+  );
   panel.position.set(0.5 * L, 0.07 + 0.5 * Math.max(H - 0.14, 0.1), 0);
+  panel.userData = { kind: 'railing', railingId: railing.id };
   group.add(panel);
 
-  // Vertical posts
   const postCount = Math.max(2, Math.round(L / 1.1) + 1);
   const postGeo = new THREE.BoxGeometry(0.035, H, 0.035);
   for (let i = 0; i < postCount; i++) {
@@ -310,9 +417,135 @@ function buildRailingGroup(railing) {
     const post = new THREE.Mesh(postGeo, railMat);
     post.position.set(t, 0.5 * H, 0);
     post.castShadow = true;
+    post.userData = { kind: 'railing', railingId: railing.id };
     group.add(post);
   }
 
+  // Easy-pick invisible volume along the railing
+  const hitBox = new THREE.Mesh(
+    new THREE.BoxGeometry(L, H + 0.12, 0.22),
+    new THREE.MeshBasicMaterial({ visible: false })
+  );
+  hitBox.position.set(0.5 * L, 0.5 * H, 0);
+  hitBox.userData = { kind: 'railing', railingId: railing.id };
+  group.add(hitBox);
+
+  group.userData = {
+    kind: 'railing',
+    railingId: railing.id,
+    spec: railing,
+    highlightParts: parts,
+  };
+  return group;
+}
+
+function buildCornerGroup(corner, wallHeight) {
+  const group = new THREE.Group();
+  const [cx, cy] = corner.pos;
+  group.position.set(cx, 0, -cy);
+
+  const capMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    emissive: new THREE.Color(0x0ea5e9),
+    emissiveIntensity: 0.45,
+    transparent: true,
+    opacity: 0.0,
+    roughness: 0.25,
+  });
+
+  // Top disc + vertical beacon rod (visible subtly when nearby wall is active, bright on hover/select)
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.08, 18), capMat);
+  cap.position.set(0, wallHeight + 0.05, 0);
+  cap.userData = { kind: 'corner', cornerId: corner.id };
+  group.add(cap);
+
+  const rodMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    emissive: new THREE.Color(0x0ea5e9),
+    emissiveIntensity: 0.35,
+    transparent: true,
+    opacity: 0.0,
+  });
+  const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, wallHeight + 0.02, 12), rodMat);
+  rod.position.set(0, 0.5 * wallHeight, 0);
+  rod.userData = { kind: 'corner', cornerId: corner.id };
+  group.add(rod);
+
+  // Compact invisible hit cylinder right on the corner axis
+  const hitCyl = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.22, 0.22, wallHeight + 0.24, 12),
+    new THREE.MeshBasicMaterial({ visible: false })
+  );
+  hitCyl.position.set(0, 0.5 * wallHeight + 0.05, 0);
+  hitCyl.userData = { kind: 'corner', cornerId: corner.id };
+  group.add(hitCyl);
+
+  group.userData = {
+    kind: 'corner',
+    cornerId: corner.id,
+    spec: corner,
+    cap,
+    rod,
+  };
+  return group;
+}
+
+function buildOpenSeamGroup(seam) {
+  const group = new THREE.Group();
+  const [x0, y0] = seam.p0;
+  const [x1, y1] = seam.p1;
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const L = Math.hypot(dx, dy);
+  if (L < 0.15) return group;
+
+  group.position.set(x0, 0, -y0);
+  group.rotation.y = Math.atan2(dy, dx);
+
+  // Subtle dashed floor threshold strip (non-intrusive until hovered or selected)
+  const pts = [new THREE.Vector3(0.05, 0.014, 0), new THREE.Vector3(L - 0.05, 0.014, 0)];
+  const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
+  const lineMat = new THREE.LineDashedMaterial({
+    color: 0x64748b,
+    dashSize: 0.16,
+    gapSize: 0.12,
+    transparent: true,
+    opacity: 0.65,
+  });
+  const line = new THREE.Line(lineGeo, lineMat);
+  line.computeLineDistances();
+  line.userData = { kind: 'seam', seamId: seam.id };
+  group.add(line);
+
+  // Subtle glowing floor highlight ribbon (shown on hover/select)
+  const ribbonMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+  });
+  const ribbon = new THREE.Mesh(new THREE.PlaneGeometry(Math.max(L - 0.06, 0.08), 0.14), ribbonMat);
+  ribbon.rotation.x = -Math.PI / 2;
+  ribbon.position.set(0.5 * L, 0.011, 0);
+  ribbon.userData = { kind: 'seam', seamId: seam.id };
+  group.add(ribbon);
+
+  // Easy-pick invisible floor strip
+  const hitStrip = new THREE.Mesh(
+    new THREE.BoxGeometry(L, 0.08, 0.28),
+    new THREE.MeshBasicMaterial({ visible: false })
+  );
+  hitStrip.position.set(0.5 * L, 0.04, 0);
+  hitStrip.userData = { kind: 'seam', seamId: seam.id };
+  group.add(hitStrip);
+
+  group.userData = {
+    kind: 'seam',
+    seamId: seam.id,
+    spec: seam,
+    line,
+    ribbon,
+  };
   return group;
 }
 
@@ -323,8 +556,15 @@ export function buildSceneObjects(sceneData, { showLabels = true } = {}) {
   const root = new THREE.Group();
   const wallGroups = new Map();
   const openingGroups = new Map();
+  const cornerGroups = new Map();
+  const railingGroups = new Map();
+  const roomMeshes = new Map();
+  const roomLabels = new Map();
+  const seamGroups = new Map();
   const labelGroup = new THREE.Group();
   labelGroup.visible = showLabels;
+
+  const wallH = sceneData.config?.wall_height_m ?? 2.8;
 
   // 1. Base structural floor slab under boundary
   if (sceneData.boundary_coords && sceneData.boundary_coords.length >= 3) {
@@ -351,13 +591,13 @@ export function buildSceneObjects(sceneData, { showLabels = true } = {}) {
   // 2. Room floor pads & labels
   for (const room of sceneData.rooms || []) {
     const yPos = room.is_external ? -0.001 : 0.003;
-    const floorMesh = buildFloorPolygonMesh(room.coords, yPos, room.color, room.is_external ? 0.92 : 0.8);
+    const floorMesh = buildFloorPolygonMesh(room, yPos, room.is_external ? 0.92 : 0.8);
     if (floorMesh) {
       root.add(floorMesh);
+      roomMeshes.set(room.id, floorMesh);
     }
 
     if (room.is_external && room.coords.length >= 3) {
-      // Thin balcony deck slab
       const bShape = new THREE.Shape();
       bShape.moveTo(room.coords[0][0], room.coords[0][1]);
       for (let i = 1; i < room.coords.length; i++) bShape.lineTo(room.coords[i][0], room.coords[i][1]);
@@ -377,11 +617,19 @@ export function buildSceneObjects(sceneData, { showLabels = true } = {}) {
       const sprite = makeRoomLabelSprite(room.display_name, room.area_sqm);
       sprite.position.set(room.label_pos[0], 0.18, -room.label_pos[1]);
       labelGroup.add(sprite);
+      roomLabels.set(room.id, sprite);
     }
   }
   root.add(labelGroup);
 
-  // 3. Extruded architectural walls with true rectangular openings
+  // 3. Open-plan seams
+  for (const seam of sceneData.open_seams || []) {
+    const sg = buildOpenSeamGroup(seam);
+    root.add(sg);
+    seamGroups.set(seam.id, sg);
+  }
+
+  // 4. Extruded architectural walls with true rectangular openings
   const edgeLineMat = new THREE.LineBasicMaterial({
     color: 0x3a4352,
     transparent: true,
@@ -433,12 +681,31 @@ export function buildSceneObjects(sceneData, { showLabels = true } = {}) {
     openingGroups.set(op.id, opGroup);
   }
 
-  // 4. Balcony guardrails
-  for (const r of sceneData.railings || []) {
-    root.add(buildRailingGroup(r));
+  // 5. Interactive 2-axis corner handles
+  for (const corner of sceneData.corners || []) {
+    const cg = buildCornerGroup(corner, wallH);
+    root.add(cg);
+    cornerGroups.set(corner.id, cg);
   }
 
-  return { root, wallGroups, openingGroups, labelGroup };
+  // 6. Interactive balcony guardrails
+  for (const r of sceneData.railings || []) {
+    const rg = buildRailingGroup(r);
+    root.add(rg);
+    railingGroups.set(r.id, rg);
+  }
+
+  return {
+    root,
+    wallGroups,
+    openingGroups,
+    cornerGroups,
+    railingGroups,
+    roomMeshes,
+    roomLabels,
+    seamGroups,
+    labelGroup,
+  };
 }
 
 /**

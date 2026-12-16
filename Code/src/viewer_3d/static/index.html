@@ -23,7 +23,7 @@
         </button>
         <button id="btnResetCam" class="tool-btn" title="Reset camera framing (Key R)">Fit</button>
         <span class="sep"></span>
-        <button id="btnSnap" class="tool-btn active" title="Toggle 0.05m grid snap (Key G)">Snap 5cm</button>
+        <button id="btnSnap" class="tool-btn active" title="Toggle smart magnetic & grid snapping (Key G · hold Alt to bypass)">Smart Snap</button>
         <button id="btnLabels" class="tool-btn active" title="Toggle room labels (Key L)">Labels</button>
         <button id="btnFixed" class="tool-btn" title="Respect is_fixed=true locks from JSON">Lock Fixed</button>
       </div>
@@ -41,17 +41,22 @@
     <main id="viewport">
       <canvas id="canvas3d"></canvas>
 
-      <div id="inspector" class="hud-card">
-        <div class="inspector-title" id="inspTitle">No element selected</div>
-        <div class="inspector-sub" id="inspSub">Click a wall, door, or window to select and drag its position.</div>
-        <div class="inspector-metrics" id="inspMetrics"></div>
+      <div id="hudLeft">
+        <div id="contextBar" class="hud-card context-bar hidden"></div>
+        <div id="inspector" class="hud-card">
+          <div class="inspector-title" id="inspTitle">No element selected</div>
+          <div class="inspector-sub" id="inspSub">Click or drag any wall, corner, door, window, balcony edge, or room.</div>
+          <div class="inspector-metrics" id="inspMetrics"></div>
+        </div>
       </div>
 
       <div id="shortcuts" class="hud-card">
-        <span><b>Drag</b> move wall / opening</span>
-        <span><b>Right-drag</b> pan</span>
-        <span><b>Scroll</b> zoom</span>
-        <span><b>2 / 3</b> 2D / 3D</span>
+        <span><b>Drag</b> move / reshape</span>
+        <span><b>Alt</b> free drag</span>
+        <span><b>C</b> center</span>
+        <span><b>F</b> flip</span>
+        <span><b>Del</b> delete</span>
+        <span><b>2/3</b> 2D/3D</span>
         <span><b>Ctrl+Z</b> undo</span>
         <span><b>Ctrl+S</b> save</span>
       </div>

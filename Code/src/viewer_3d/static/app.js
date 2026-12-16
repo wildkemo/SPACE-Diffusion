@@ -18,10 +18,25 @@ const btnRedo = document.getElementById('btnRedo');
 const btnSave = document.getElementById('btnSave');
 const btnSaveAs = document.getElementById('btnSaveAs');
 const btnReload = document.getElementById('btnReload');
+const contextBar = document.getElementById('contextBar');
 const inspTitle = document.getElementById('inspTitle');
 const inspSub = document.getElementById('inspSub');
 const inspMetrics = document.getElementById('inspMetrics');
 const toastEl = document.getElementById('toast');
+
+const INTERIOR_ROOM_CLASSES = [
+  ['living', 'Living'],
+  ['bedroom', 'Bedroom'],
+  ['bathroom', 'Bathroom'],
+  ['kitchen', 'Kitchen'],
+  ['storage', 'Storage'],
+  ['corridor', 'Corridor'],
+  ['foyer', 'Foyer'],
+  ['stair', 'Stair'],
+];
+
+const DOOR_WIDTH_PRESETS = [0.8, 0.9, 1.0, 1.4];
+const WINDOW_WIDTH_PRESETS = [0.8, 1.2, 1.6, 2.0];
 
 let toastTimer = null;
 function showToast(msg, kind = 'info') {
@@ -119,11 +134,9 @@ function fitCameraToBounds(bounds) {
   const cz = -bounds.center_y;
   const span = Math.max(bounds.span, 6);
 
-  // Perspective framing
   perspCamera.position.set(cx + span * 0.62, span * 0.92, cz + span * 0.85);
   perspCamera.lookAt(cx, 0, cz);
 
-  // Orthographic top-down framing
   const aspect = Math.max(1, viewport.clientWidth) / Math.max(1, viewport.clientHeight);
   const halfH = span * 0.68;
   orthoCamera.left = -halfH * aspect;
@@ -165,7 +178,7 @@ function setCameraMode(mode) {
   controls.update();
 }
 
-// --- Application State & Inspector HUD ---
+// --- Application State & Contextual HUD ---
 let state = {
   file: '',
   dirty: false,
@@ -174,70 +187,13 @@ let state = {
   respect_fixed: false,
   scene: null,
 };
+let currentSelection = null;
 let showLabels = true;
 let snapEnabled = true;
 let planGroup = null;
 let labelGroupRef = null;
 let firstLoad = true;
 
-function renderInspector(info, dragInfo = null) {
-  if (!info) {
-    inspTitle.textContent = state.scene ? `${state.scene.plan_id}` : 'No plan loaded';
-    const wCount = state.scene?.walls?.length ?? 0;
-    const oCount =
-      (state.scene?.walls?.reduce((acc, w) => acc + (w.openings?.length || 0), 0) ?? 0) +
-      (state.scene?.unhosted_openings?.length ?? 0);
-    inspSub.textContent = 'Click a wall, door, or window to select and drag its position.';
-    inspMetrics.innerHTML = `<span class="metric-chip">${wCount} walls</span><span class="metric-chip">${oCount} openings</span>`;
-    return;
-  }
-
-  const s = info.spec;
-  if (info.kind === 'wall') {
-    const kindLabel = s.is_external ? 'Exterior Wall' : 'Interior Wall';
-    const axisLabel = s.axis === 'H' ? 'Slide Y' : 'Slide X';
-    inspTitle.textContent = `${s.id} · ${kindLabel}`;
-    inspSub.textContent = s.adjacent_rooms?.length
-      ? `Rooms: ${s.adjacent_rooms.join(', ')}`
-      : 'Building perimeter wall';
-
-    const chips = [
-      `<span class="metric-chip">${axisLabel}</span>`,
-      `<span class="metric-chip">len ${s.length.toFixed(2)}m</span>`,
-      `<span class="metric-chip">${s.axis === 'H' ? 'Y' : 'X'} = ${(s.coord + (dragInfo?.delta || 0)).toFixed(2)}m</span>`,
-    ];
-    if (s.is_fixed && state.respect_fixed) {
-      chips.push(`<span class="metric-chip locked">LOCKED</span>`);
-    }
-    if (dragInfo) {
-      const sign = dragInfo.delta >= 0 ? '+' : '';
-      chips.push(`<span class="metric-chip delta">Δ ${sign}${dragInfo.delta.toFixed(2)}m</span>`);
-    }
-    inspMetrics.innerHTML = chips.join('');
-  } else {
-    const labelMap = { door: 'Door', front_door: 'Front Door', window: 'Window' };
-    inspTitle.textContent = `${s.id} · ${labelMap[s.type] || s.type}`;
-    const hostId = dragInfo?.targetWallId || s.host_wall_id || 'unhosted';
-    inspSub.textContent = dragInfo?.transferred
-      ? `Snap to new host wall: ${hostId}`
-      : `Host: ${hostId}${s.connected_rooms?.length ? ` · ${s.connected_rooms.join(' ↔ ')}` : ''}`;
-
-    const off = dragInfo ? dragInfo.offset : s.local_offset;
-    const chips = [
-      `<span class="metric-chip">w ${s.width.toFixed(2)}m</span>`,
-      `<span class="metric-chip">pos ${off.toFixed(2)}m</span>`,
-    ];
-    if (dragInfo) {
-      const sign = dragInfo.delta >= 0 ? '+' : '';
-      chips.push(
-        `<span class="metric-chip delta">${dragInfo.transferred ? 'Transfer wall' : `Δ ${sign}${dragInfo.delta.toFixed(2)}m`}</span>`
-      );
-    }
-    inspMetrics.innerHTML = chips.join('');
-  }
-}
-
-// --- API Helpers ---
 async function apiJson(url, options = {}) {
   const resp = await fetch(url, {
     headers: { 'Content-Type': 'application/json' },
@@ -250,48 +206,383 @@ async function apiJson(url, options = {}) {
   return data;
 }
 
+async function runMutation(url, payload, { selectAfter = null, toastOk = null } = {}) {
+  if (interaction.busy) return;
+  interaction.setBusy(true);
+  try {
+    const next = await apiJson(url, {
+      method: 'POST',
+      body: JSON.stringify({ ...payload, respect_fixed: state.respect_fixed }),
+    });
+    applyPlanState(next, { refitCamera: false });
+    if (selectAfter) {
+      const ref = typeof selectAfter === 'function' ? selectAfter(next) : selectAfter;
+      if (ref) interaction.selectByRef(ref.kind, ref.id);
+    }
+    if (toastOk) showToast(toastOk, 'ok');
+  } catch (err) {
+    showToast(err.message, 'error');
+    rebuildPlanVisuals();
+  } finally {
+    interaction.setBusy(false);
+  }
+}
+
+function makeCtxBtn(label, { cls = '', title = '', onClick } = {}) {
+  const btn = document.createElement('button');
+  btn.className = `ctx-btn ${cls}`.trim();
+  btn.textContent = label;
+  if (title) btn.title = title;
+  btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    onClick();
+  });
+  return btn;
+}
+
+function makeCtxSep() {
+  const sep = document.createElement('span');
+  sep.className = 'ctx-sep';
+  return sep;
+}
+
+function renderContextBar(info) {
+  contextBar.innerHTML = '';
+  if (!info || !info.spec) {
+    contextBar.classList.add('hidden');
+    return;
+  }
+
+  const s = info.spec;
+  const locked = state.respect_fixed && s.is_fixed;
+  if (locked) {
+    contextBar.classList.add('hidden');
+    return;
+  }
+
+  if (info.kind === 'wall') {
+    contextBar.appendChild(
+      makeCtxBtn('+ Door', {
+        cls: 'accent',
+        title: 'Add a standard architectural door onto this wall',
+        onClick: () =>
+          runMutation(
+            '/api/plan/add-opening',
+            { wall_id: s.id, type: 'door' },
+            {
+              selectAfter: (res) =>
+                res.created_opening_id ? { kind: 'opening', id: res.created_opening_id } : null,
+              toastOk: 'Added door',
+            }
+          ),
+      })
+    );
+    contextBar.appendChild(
+      makeCtxBtn('+ Window', {
+        cls: 'accent',
+        title: 'Add a room-sized window onto this wall',
+        onClick: () =>
+          runMutation(
+            '/api/plan/add-opening',
+            { wall_id: s.id, type: 'window' },
+            {
+              selectAfter: (res) =>
+                res.created_opening_id ? { kind: 'opening', id: res.created_opening_id } : null,
+              toastOk: 'Added window',
+            }
+          ),
+      })
+    );
+    if (s.can_open_plan) {
+      contextBar.appendChild(makeCtxSep());
+      contextBar.appendChild(
+        makeCtxBtn('Open Up', {
+          cls: 'warn',
+          title: 'Remove this interior partition wall to make an open-plan passage',
+          onClick: () =>
+            runMutation('/api/plan/toggle-wall', { wall_id: s.id }, { toastOk: 'Opened into open-plan' }),
+        })
+      );
+    }
+    contextBar.classList.remove('hidden');
+    return;
+  }
+
+  if (info.kind === 'seam') {
+    contextBar.appendChild(
+      makeCtxBtn('Close Wall', {
+        cls: 'accent',
+        title: 'Close this open-plan opening into a solid partition wall',
+        onClick: () =>
+          runMutation('/api/plan/toggle-wall', { seam_id: s.id, add_door: false }, { toastOk: 'Closed partition wall' }),
+      })
+    );
+    contextBar.appendChild(
+      makeCtxBtn('Close + Door', {
+        cls: 'accent',
+        title: 'Close this open-plan opening with a solid wall and a standard door',
+        onClick: () =>
+          runMutation('/api/plan/toggle-wall', { seam_id: s.id, add_door: true }, { toastOk: 'Added partition wall with door' }),
+      })
+    );
+    contextBar.classList.remove('hidden');
+    return;
+  }
+
+  if (info.kind === 'opening') {
+    const isWindow = s.type === 'window';
+    const presets = isWindow ? WINDOW_WIDTH_PRESETS : DOOR_WIDTH_PRESETS;
+
+    const lbl = document.createElement('span');
+    lbl.className = 'ctx-label';
+    lbl.textContent = 'Width';
+    contextBar.appendChild(lbl);
+
+    for (const wVal of presets) {
+      const isCurrent = Math.abs(s.width - wVal) < 0.03;
+      contextBar.appendChild(
+        makeCtxBtn(`${wVal.toFixed(1)}m`, {
+          cls: isCurrent ? 'active' : '',
+          title: `Set width to ${wVal.toFixed(2)} m`,
+          onClick: () =>
+            runMutation('/api/plan/resize-opening', { opening_id: s.id, width: wVal, anchor: 'center' }),
+        })
+      );
+    }
+
+    contextBar.appendChild(makeCtxSep());
+
+    if (s.host_wall_id) {
+      contextBar.appendChild(
+        makeCtxBtn('Center', {
+          title: 'Center on host wall (Key C)',
+          onClick: () => centerSelectedOpening(),
+        })
+      );
+    }
+
+    if (!isWindow) {
+      contextBar.appendChild(
+        makeCtxBtn('Flip', {
+          title: 'Flip door swing direction (Key F)',
+          onClick: () => flipSelectedOpening(),
+        })
+      );
+    }
+
+    contextBar.appendChild(
+      makeCtxBtn('Delete', {
+        cls: 'danger',
+        title: 'Remove this opening (Key Del)',
+        onClick: () => deleteSelectedOpening(),
+      })
+    );
+
+    contextBar.classList.remove('hidden');
+    return;
+  }
+
+  if (info.kind === 'room' && !s.is_external) {
+    const palette = state.scene?.room_palette || {};
+    const lbl = document.createElement('span');
+    lbl.className = 'ctx-label';
+    lbl.textContent = 'Room';
+    contextBar.appendChild(lbl);
+
+    for (const [rtype, rlabel] of INTERIOR_ROOM_CLASSES) {
+      const btn = document.createElement('button');
+      btn.className = `ctx-btn ${s.type === rtype ? 'active' : ''}`.trim();
+      btn.title = `Change room type to ${rlabel}`;
+      const dot = document.createElement('span');
+      dot.className = 'room-dot';
+      dot.style.background = palette[rtype] || '#cccccc';
+      btn.appendChild(dot);
+      btn.appendChild(document.createTextNode(rlabel));
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (s.type === rtype) return;
+        runMutation(
+          '/api/plan/update-room',
+          { room_id: s.id, type: rtype },
+          { selectAfter: { kind: 'room', id: s.id }, toastOk: `Changed to ${rlabel}` }
+        );
+      });
+      contextBar.appendChild(btn);
+    }
+    contextBar.classList.remove('hidden');
+    return;
+  }
+
+  contextBar.classList.add('hidden');
+}
+
+function renderInspector(info, dragInfo = null) {
+  if (!dragInfo) {
+    currentSelection = info;
+    renderContextBar(info);
+  }
+
+  if (!info || !info.spec) {
+    inspTitle.textContent = state.scene ? `${state.scene.plan_id}` : 'No plan loaded';
+    const wCount = state.scene?.walls?.length ?? 0;
+    const oCount =
+      (state.scene?.walls?.reduce((acc, w) => acc + (w.openings?.length || 0), 0) ?? 0) +
+      (state.scene?.unhosted_openings?.length ?? 0);
+    const rCount = state.scene?.rooms?.length ?? 0;
+    inspSub.textContent = 'Drag walls, corners, railings, or openings · Click rooms or open passages to tweak.';
+    inspMetrics.innerHTML =
+      `<span class="metric-chip">${rCount} rooms</span>` +
+      `<span class="metric-chip">${wCount} walls</span>` +
+      `<span class="metric-chip">${oCount} openings</span>`;
+    return;
+  }
+
+  const s = info.spec;
+  const chips = [];
+
+  if (info.kind === 'wall') {
+    const kindLabel = s.is_external ? 'Exterior Wall' : 'Interior Wall';
+    const axisLabel = s.axis === 'H' ? 'Slide Y' : 'Slide X';
+    inspTitle.textContent = `${s.id} · ${kindLabel}`;
+    inspSub.textContent = s.adjacent_rooms?.length
+      ? `Rooms: ${s.adjacent_rooms.join(', ')}`
+      : 'Building perimeter wall';
+
+    chips.push(`<span class="metric-chip">${axisLabel}</span>`);
+    chips.push(`<span class="metric-chip">len ${s.length.toFixed(2)}m</span>`);
+    chips.push(`<span class="metric-chip">${s.axis === 'H' ? 'Y' : 'X'} = ${(s.coord + (dragInfo?.delta || 0)).toFixed(2)}m</span>`);
+    if (s.is_fixed && state.respect_fixed) chips.push(`<span class="metric-chip locked">LOCKED</span>`);
+    if (dragInfo) {
+      const sign = dragInfo.delta >= 0 ? '+' : '';
+      chips.push(`<span class="metric-chip delta">Δ ${sign}${dragInfo.delta.toFixed(2)}m</span>`);
+      if (dragInfo.snapLabel) chips.push(`<span class="metric-chip snap">${dragInfo.snapLabel}</span>`);
+    }
+  } else if (info.kind === 'corner') {
+    inspTitle.textContent = `Corner · 2-Axis Reshape`;
+    inspSub.textContent = `Moves ${s.wall_v_id} & ${s.wall_h_id} together · Hold Alt for free drag`;
+    const cx = s.pos[0] + (dragInfo?.dx || 0);
+    const cy = s.pos[1] + (dragInfo?.dy || 0);
+    chips.push(`<span class="metric-chip">X ${cx.toFixed(2)}m</span>`);
+    chips.push(`<span class="metric-chip">Y ${cy.toFixed(2)}m</span>`);
+    if (dragInfo) {
+      const sx = dragInfo.dx >= 0 ? '+' : '';
+      const sy = dragInfo.dy >= 0 ? '+' : '';
+      chips.push(`<span class="metric-chip delta">Δ ${sx}${dragInfo.dx.toFixed(2)}, ${sy}${dragInfo.dy.toFixed(2)}m</span>`);
+      if (dragInfo.snapLabel) chips.push(`<span class="metric-chip snap">${dragInfo.snapLabel}</span>`);
+    }
+  } else if (info.kind === 'railing') {
+    const balc = state.scene?.rooms?.find((r) => r.id === s.balcony_id);
+    inspTitle.textContent = `Balcony Edge · ${balc?.display_name || s.balcony_id}`;
+    inspSub.textContent = 'Drag outward or inward to resize balcony depth or width';
+    chips.push(`<span class="metric-chip">len ${s.length.toFixed(2)}m</span>`);
+    if (balc) chips.push(`<span class="metric-chip">${balc.area_sqm.toFixed(1)} m²</span>`);
+    if (dragInfo) {
+      const outward = dragInfo.delta * (s.outward_sign || 1);
+      const sign = outward >= 0 ? '+' : '';
+      chips.push(`<span class="metric-chip delta">${sign}${outward.toFixed(2)}m</span>`);
+      if (dragInfo.snapLabel) chips.push(`<span class="metric-chip snap">${dragInfo.snapLabel}</span>`);
+    }
+  } else if (info.kind === 'seam') {
+    inspTitle.textContent = `Open-Plan Passage`;
+    inspSub.textContent = `Between ${s.room_a} & ${s.room_b} · Close into a partition wall anytime`;
+    chips.push(`<span class="metric-chip">span ${s.length.toFixed(2)}m</span>`);
+  } else if (info.kind === 'room') {
+    inspTitle.textContent = `${s.display_name} · ${s.type}`;
+    inspSub.textContent = s.is_external
+      ? 'Exterior balcony · Drag outer railings to resize'
+      : 'Pick a room type above to relabel this space';
+    chips.push(`<span class="metric-chip">${s.area_sqm.toFixed(1)} m²</span>`);
+    if (s.width_m && s.height_m) {
+      chips.push(`<span class="metric-chip">${s.width_m.toFixed(2)} × ${s.height_m.toFixed(2)} m</span>`);
+    }
+  } else if (info.kind === 'opening') {
+    const labelMap = { door: 'Door', front_door: 'Front Door', window: 'Window' };
+    inspTitle.textContent = `${s.id} · ${labelMap[s.type] || s.type}`;
+    const hostId = dragInfo?.targetWallId || s.host_wall_id || 'unhosted';
+    inspSub.textContent = dragInfo?.resizing
+      ? 'Dragging jamb handle · Hold Alt for free width'
+      : dragInfo?.transferred
+        ? `Snap to new host wall: ${hostId}`
+        : `Host: ${hostId}${s.connected_rooms?.length ? ` · ${s.connected_rooms.join(' ↔ ')}` : ''} · Drag side handles to resize`;
+
+    const curW = dragInfo?.resizing ? dragInfo.width : s.width;
+    const off = dragInfo && typeof dragInfo.offset === 'number' ? dragInfo.offset : s.local_offset;
+    chips.push(`<span class="metric-chip">w ${curW.toFixed(2)}m</span>`);
+    chips.push(`<span class="metric-chip">pos ${off.toFixed(2)}m</span>`);
+    if (dragInfo) {
+      const sign = dragInfo.delta >= 0 ? '+' : '';
+      chips.push(
+        `<span class="metric-chip delta">${
+          dragInfo.resizing
+            ? `w ${curW.toFixed(2)}m`
+            : dragInfo.transferred
+              ? 'Transfer wall'
+              : `Δ ${sign}${dragInfo.delta.toFixed(2)}m`
+        }</span>`
+      );
+      if (dragInfo.snapLabel) chips.push(`<span class="metric-chip snap">${dragInfo.snapLabel}</span>`);
+    }
+  }
+
+  inspMetrics.innerHTML = chips.join('');
+}
+
+// --- Opening Quick Actions (used by both contextual bar and keyboard shortcuts) ---
+function centerSelectedOpening() {
+  if (currentSelection?.kind !== 'opening') return;
+  const op = currentSelection.spec;
+  const wall = state.scene?.walls?.find((w) => w.id === op.host_wall_id);
+  if (!wall) return;
+  const midOff = Math.max(0.03, 0.5 * (wall.length - op.width));
+  runMutation(
+    '/api/plan/move-opening',
+    { opening_id: op.id, target_wall_id: wall.id, local_offset: midOff },
+    { selectAfter: { kind: 'opening', id: op.id }, toastOk: 'Centered on wall' }
+  );
+}
+
+function flipSelectedOpening() {
+  if (currentSelection?.kind !== 'opening') return;
+  const op = currentSelection.spec;
+  if (op.type === 'window') return;
+  runMutation(
+    '/api/plan/flip-opening',
+    { opening_id: op.id },
+    { selectAfter: { kind: 'opening', id: op.id }, toastOk: 'Flipped door swing' }
+  );
+}
+
+function deleteSelectedOpening() {
+  if (currentSelection?.kind !== 'opening') return;
+  const op = currentSelection.spec;
+  runMutation('/api/plan/delete-opening', { opening_id: op.id }, { toastOk: `Deleted ${op.id}` });
+}
+
+// --- Interaction Controller ---
 const interaction = new InteractionController({
   domElement: canvas,
   getCamera: () => activeCamera,
   getControls: () => controls,
   onSelectionChange: (sel) => renderInspector(sel, null),
   onDragPreview: (preview) => renderInspector(preview, preview),
-  onCommitWallMove: async (wallId, delta) => {
-    interaction.setBusy(true);
-    try {
-      const next = await apiJson('/api/plan/move-wall', {
-        method: 'POST',
-        body: JSON.stringify({ wall_id: wallId, delta, respect_fixed: state.respect_fixed }),
-      });
-      applyPlanState(next, { refitCamera: false });
-    } catch (err) {
-      showToast(err.message, 'error');
-      // Restore exact geometry on rejection
-      rebuildPlanVisuals();
-    } finally {
-      interaction.setBusy(false);
-    }
-  },
-  onCommitOpeningMove: async (openingId, targetWallId, localOffset) => {
-    interaction.setBusy(true);
-    try {
-      const next = await apiJson('/api/plan/move-opening', {
-        method: 'POST',
-        body: JSON.stringify({
-          opening_id: openingId,
-          target_wall_id: targetWallId,
-          local_offset: localOffset,
-          respect_fixed: state.respect_fixed,
-        }),
-      });
-      applyPlanState(next, { refitCamera: false });
-    } catch (err) {
-      showToast(err.message, 'error');
-      rebuildPlanVisuals();
-    } finally {
-      interaction.setBusy(false);
-    }
-  },
+  onCommitWallMove: (wallId, delta) =>
+    runMutation('/api/plan/move-wall', { wall_id: wallId, delta }),
+  onCommitCornerMove: (cornerId, dx, dy) =>
+    runMutation('/api/plan/move-corner', { corner_id: cornerId, dx, dy }),
+  onCommitBalconyResize: (railingId, delta) =>
+    runMutation('/api/plan/resize-balcony', { railing_id: railingId, delta }),
+  onCommitOpeningMove: (openingId, targetWallId, localOffset) =>
+    runMutation(
+      '/api/plan/move-opening',
+      { opening_id: openingId, target_wall_id: targetWallId, local_offset: localOffset },
+      { selectAfter: { kind: 'opening', id: openingId } }
+    ),
+  onCommitOpeningResize: (openingId, width, anchor) =>
+    runMutation(
+      '/api/plan/resize-opening',
+      { opening_id: openingId, width, anchor },
+      { selectAfter: { kind: 'opening', id: openingId } }
+    ),
   onNotice: (msg, kind) => showToast(msg, kind),
 });
 
@@ -306,7 +597,7 @@ function rebuildPlanVisuals() {
   labelGroupRef = built.labelGroup;
   scene.add(planGroup);
   rebuildGrid(state.scene.bounds);
-  interaction.attachScene(state.scene, built.wallGroups, built.openingGroups, scene);
+  interaction.attachScene(state.scene, built, scene);
 }
 
 function syncToolbar() {
@@ -382,7 +673,7 @@ btnResetCam.addEventListener('click', () => {
 btnSnap.addEventListener('click', () => {
   snapEnabled = !snapEnabled;
   syncToolbar();
-  showToast(snapEnabled ? 'Grid snap enabled (0.05 m)' : 'Grid snap disabled');
+  showToast(snapEnabled ? 'Smart magnetic snap enabled' : 'Snapping disabled (free drag)');
 });
 
 btnLabels.addEventListener('click', () => {
@@ -395,7 +686,7 @@ btnFixed.addEventListener('click', async () => {
   state.respect_fixed = !state.respect_fixed;
   syncToolbar();
   await loadPlan(null, { refitCamera: false });
-  showToast(state.respect_fixed ? 'Respecting is_fixed locks' : 'All walls & openings editable');
+  showToast(state.respect_fixed ? 'Respecting is_fixed locks' : 'All elements editable');
 });
 
 async function doUndo() {
@@ -468,33 +759,49 @@ window.addEventListener('keydown', (ev) => {
   if (ev.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ev.target.tagName)) return;
 
   const mod = ev.ctrlKey || ev.metaKey;
-  if (mod && ev.key.toLowerCase() === 'z') {
+  const keyLower = ev.key.toLowerCase();
+  if (mod && keyLower === 'z') {
     ev.preventDefault();
     if (ev.shiftKey) doRedo();
     else doUndo();
     return;
   }
-  if (mod && ev.key.toLowerCase() === 'y') {
+  if (mod && keyLower === 'y') {
     ev.preventDefault();
     doRedo();
     return;
   }
-  if (mod && ev.key.toLowerCase() === 's') {
+  if (mod && keyLower === 's') {
     ev.preventDefault();
     if (state.dirty) doSave(null);
     return;
   }
   if (ev.key === 'Escape') {
     interaction.deselect();
+  } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
+    if (currentSelection?.kind === 'opening') {
+      ev.preventDefault();
+      deleteSelectedOpening();
+    }
+  } else if (keyLower === 'f') {
+    if (currentSelection?.kind === 'opening' && currentSelection.spec?.type !== 'window') {
+      ev.preventDefault();
+      flipSelectedOpening();
+    }
+  } else if (keyLower === 'c') {
+    if (currentSelection?.kind === 'opening') {
+      ev.preventDefault();
+      centerSelectedOpening();
+    }
   } else if (ev.key === '2') {
     setCameraMode('2d');
   } else if (ev.key === '3') {
     setCameraMode('3d');
-  } else if (ev.key.toLowerCase() === 'r') {
+  } else if (keyLower === 'r') {
     if (state.scene) fitCameraToBounds(state.scene.bounds);
-  } else if (ev.key.toLowerCase() === 'g') {
+  } else if (keyLower === 'g') {
     btnSnap.click();
-  } else if (ev.key.toLowerCase() === 'l') {
+  } else if (keyLower === 'l') {
     btnLabels.click();
   }
 });
