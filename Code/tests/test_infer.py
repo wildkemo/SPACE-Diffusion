@@ -703,3 +703,81 @@ def test_site_wall_depth_propagates_to_dxf_ifc_and_viewer_3d(tmp_path: Path) -> 
     assert extract_site_wall_thickness(raw) == (pytest.approx(0.24), pytest.approx(0.12))
 
 
+def test_consistent_architectural_door_and_window_widths_across_plan_scales() -> None:
+    from condiffplan.postprocess import cleanup_vector_floorplan
+    from condiffplan.schema import (
+        ConnectionEdge,
+        CoordFrame,
+        SiteSpec,
+        VectorElement,
+        VectorFloorplan,
+    )
+
+    # Large luxury-scale plan (20m x 12m, scale=11.0m) where old normalized clipping produced
+    # ~2.0m interior doors and ~3.2m bathroom windows.
+    cf = CoordFrame(center_x=10.0, center_y=6.0, scale=11.0)
+    bnd = np.array([[0.0, 0.0], [20.0, 0.0], [20.0, 12.0], [0.0, 12.0]], dtype=np.float32)
+    liv = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 12.0], [0.0, 12.0]], dtype=np.float32)
+    bed1 = np.array([[10.0, 0.0], [16.0, 0.0], [16.0, 6.0], [10.0, 6.0]], dtype=np.float32)
+    bed2 = np.array([[10.0, 6.0], [16.0, 6.0], [16.0, 12.0], [10.0, 12.0]], dtype=np.float32)
+    bath = np.array([[16.0, 0.0], [20.0, 0.0], [20.0, 6.0], [16.0, 6.0]], dtype=np.float32)
+    stor = np.array([[16.0, 6.0], [20.0, 6.0], [20.0, 12.0], [16.0, 12.0]], dtype=np.float32)
+
+    def _rect(cx: float, cy: float, w: float, h: float) -> np.ndarray:
+        return np.array(
+            [[cx - w / 2, cy - h / 2], [cx + w / 2, cy - h / 2], [cx + w / 2, cy + h / 2], [cx - w / 2, cy + h / 2]],
+            dtype=np.float32,
+        )
+
+    def _op_span_m(el: VectorElement) -> float:
+        pts = el.coords
+        return float(max(pts[:, 0].max() - pts[:, 0].min(), pts[:, 1].max() - pts[:, 1].min()))
+
+    # Deliberately noisy predicted widths: tiny 0.25m door, giant 2.8m door, giant 3.8m bath window, tiny 0.2m living window
+    openings = [
+        VectorElement("fd_0", "front_door", _rect(5.0, 0.0, 2.5, 0.2), cf.normalize(_rect(5.0, 0.0, 2.5, 0.2)), False, ("living_0",)),
+        VectorElement("d_bed1", "door", _rect(10.0, 3.0, 0.2, 0.25), cf.normalize(_rect(10.0, 3.0, 0.2, 0.25)), False, ("living_0", "bedroom_0")),
+        VectorElement("d_bed2", "door", _rect(10.0, 9.0, 0.2, 2.80), cf.normalize(_rect(10.0, 9.0, 0.2, 2.80)), False, ("living_0", "bedroom_1")),
+        VectorElement("d_bath", "door", _rect(16.0, 3.0, 0.2, 2.40), cf.normalize(_rect(16.0, 3.0, 0.2, 2.40)), False, ("bedroom_0", "bathroom_0")),
+        VectorElement("d_stor", "door", _rect(16.0, 9.0, 0.2, 0.30), cf.normalize(_rect(16.0, 9.0, 0.2, 0.30)), False, ("bedroom_1", "storage_0")),
+        VectorElement("w_liv", "window", _rect(5.0, 12.0, 0.20, 0.2), cf.normalize(_rect(5.0, 12.0, 0.20, 0.2)), False, ("living_0",)),
+        VectorElement("w_bed", "window", _rect(13.0, 0.0, 4.50, 0.2), cf.normalize(_rect(13.0, 0.0, 4.50, 0.2)), False, ("bedroom_0",)),
+        VectorElement("w_bath", "window", _rect(18.0, 0.0, 3.80, 0.2), cf.normalize(_rect(18.0, 0.0, 3.80, 0.2)), False, ("bathroom_0",)),
+    ]
+
+    plan = VectorFloorplan(
+        rooms=[
+            VectorElement("living_0", "living", liv, cf.normalize(liv), is_fixed=True),
+            VectorElement("bedroom_0", "bedroom", bed1, cf.normalize(bed1), is_fixed=True),
+            VectorElement("bedroom_1", "bedroom", bed2, cf.normalize(bed2), is_fixed=True),
+            VectorElement("bathroom_0", "bathroom", bath, cf.normalize(bath), is_fixed=True),
+            VectorElement("storage_0", "storage", stor, cf.normalize(stor), is_fixed=True),
+        ],
+        openings=openings,
+        boundary=VectorElement("boundary", "boundary", bnd, cf.normalize(bnd), is_fixed=True),
+        edges=[
+            ConnectionEdge("living_0", "bedroom_0", "via_door"),
+            ConnectionEdge("living_0", "bedroom_1", "via_door"),
+            ConnectionEdge("bedroom_0", "bathroom_0", "via_door"),
+            ConnectionEdge("bedroom_1", "storage_0", "via_door"),
+        ],
+        coord_frame=cf,
+        site=SiteSpec(ext_wall_m=0.22, int_wall_m=0.10),
+    )
+
+    cleaned = cleanup_vector_floorplan(plan)
+    ops = {o.id: o for o in cleaned.openings}
+
+    # Exact consistent door standards
+    assert _op_span_m(ops["fd_0"]) == pytest.approx(1.00, abs=0.02)
+    assert _op_span_m(ops["d_bed1"]) == pytest.approx(0.90, abs=0.02)
+    assert _op_span_m(ops["d_bed2"]) == pytest.approx(0.90, abs=0.02)
+    assert _op_span_m(ops["d_bath"]) == pytest.approx(0.80, abs=0.02)
+    assert _op_span_m(ops["d_stor"]) == pytest.approx(0.80, abs=0.02)
+
+    # Sensible room-type-aware window widths (no 0.2m living slits or 3.8m bathroom windows)
+    assert 1.40 <= _op_span_m(ops["w_liv"]) <= 2.40
+    assert 1.10 <= _op_span_m(ops["w_bed"]) <= 1.80
+    assert 0.60 <= _op_span_m(ops["w_bath"]) <= 0.90
+
+

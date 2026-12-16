@@ -1570,6 +1570,95 @@ def _build_oriented_opening_rect(
     return _canonicalize_ccw(np.clip(rect, -1.0, 1.0))
 
 
+# Architectural window sizing defaults (min_m, default_m, max_m, max_wall_fraction) by host room type
+_EXTERIOR_WINDOW_SPECS_M: Dict[str, Tuple[float, float, float, float]] = {
+    "living": (1.40, 1.80, 2.40, 0.62),
+    "bedroom": (1.10, 1.40, 1.80, 0.60),
+    "kitchen": (0.90, 1.20, 1.50, 0.60),
+    "bathroom": (0.60, 0.70, 0.90, 0.55),
+    "storage": (0.60, 0.75, 1.00, 0.55),
+    "corridor": (0.60, 0.75, 1.00, 0.55),
+    "foyer": (0.60, 0.75, 1.00, 0.55),
+    "stair": (0.60, 0.80, 1.10, 0.55),
+}
+
+
+def _resolve_opening_sizing_norm(
+    op_type: str,
+    pred_hl: float,
+    norm_per_m: float,
+    room_types: Sequence[str],
+    is_interior_two_room: bool = False,
+) -> Tuple[float, float, float, float, float]:
+    """Return consistent real-world architectural sizing in normalized coordinates.
+
+    Returns:
+        `(desired_half_l, min_half_l, max_wall_fraction, corner_margin, min_gap)`
+    """
+    pred_w_m = 2.0 * float(pred_hl) / max(norm_per_m, 1e-6)
+    rt_set = set(room_types)
+
+    if op_type == "front_door":
+        target_w_m = 1.00
+        min_w_m = 0.85
+        return (
+            0.5 * target_w_m * norm_per_m,
+            0.5 * min_w_m * norm_per_m,
+            0.80,
+            0.12 * norm_per_m,
+            0.15 * norm_per_m,
+        )
+
+    if op_type == "door":
+        if "balcony" in rt_set:
+            blended = 0.45 * float(np.clip(pred_w_m, 1.20, 1.80)) + 0.55 * 1.40
+            target_w_m = round(blended * 10.0) / 10.0
+            min_w_m = 0.90
+            return (
+                0.5 * target_w_m * norm_per_m,
+                0.5 * min_w_m * norm_per_m,
+                0.72,
+                0.15 * norm_per_m,
+                0.20 * norm_per_m,
+            )
+        if "bathroom" in rt_set or "storage" in rt_set:
+            target_w_m = 0.80
+            min_w_m = 0.72
+        else:
+            target_w_m = 0.90
+            min_w_m = 0.78
+        return (
+            0.5 * target_w_m * norm_per_m,
+            0.5 * min_w_m * norm_per_m,
+            0.85,
+            0.10 * norm_per_m,
+            0.12 * norm_per_m,
+        )
+
+    # Window sizing (room-type aware & wall-proportional)
+    if is_interior_two_room:
+        min_m, def_m, max_m, max_frac = (1.00, 1.30, 1.80, 0.62)
+        min_fit_m = 0.60
+        margin_m = 0.20
+    else:
+        host_type = room_types[0] if room_types else "bedroom"
+        min_m, def_m, max_m, max_frac = _EXTERIOR_WINDOW_SPECS_M.get(
+            host_type, (1.00, 1.30, 1.70, 0.60)
+        )
+        min_fit_m = 0.55
+        margin_m = 0.25
+
+    blended_w = 0.40 * float(np.clip(pred_w_m, min_m, max_m)) + 0.60 * def_m
+    target_w_m = round(blended_w * 20.0) / 20.0  # Clean 5 cm architectural increments
+    return (
+        0.5 * target_w_m * norm_per_m,
+        0.5 * min_fit_m * norm_per_m,
+        max_frac,
+        margin_m * norm_per_m,
+        0.30 * norm_per_m,
+    )
+
+
 def _place_opening_on_segments(
     pred_center: np.ndarray,
     desired_half_l: float,
@@ -1580,21 +1669,29 @@ def _place_opening_on_segments(
     corner_margin: float = 0.015,
     min_gap: float = 0.012,
     forbidden_polys: Optional[Sequence[Polygon]] = None,
+    min_half_l: Optional[float] = None,
+    max_wall_fraction: float = 0.90,
 ) -> Tuple[Optional[np.ndarray], bool]:
-    """Project and clamp an opening onto the nearest wall segment with non-overlapping free space."""
+    """Project and clamp an opening onto the nearest wall segment with consistent architectural bounds."""
     candidates: List[Tuple[float, np.ndarray, np.ndarray, float, float, float]] = []
+    req_min_len = max(2.0 * float(min_half_l), 0.03) if min_half_l is not None else 0.03
 
     for p0, p1 in segments:
         vec = p1 - p0
         seg_len = float(np.linalg.norm(vec))
-        if seg_len < min_seg_len:
+        if seg_len < max(min_seg_len, req_min_len):
             continue
         u = (vec / seg_len).astype(np.float32)
-        eff_margin = min(corner_margin, 0.12 * seg_len)
+        eff_margin = min(corner_margin, 0.15 * seg_len)
         avail_len = seg_len - 2.0 * eff_margin
-        if avail_len < 0.03:
+        if avail_len < req_min_len:
+            # Relax corner margin slightly on tight walls before giving up
+            eff_margin = min(eff_margin, 0.5 * max(seg_len - req_min_len, 0.0))
+            avail_len = seg_len - 2.0 * eff_margin
+        if avail_len < req_min_len:
             continue
-        eff_hl = min(desired_half_l, 0.5 * avail_len)
+        cap_len = max(req_min_len, min(avail_len, float(max_wall_fraction) * seg_len))
+        eff_hl = min(desired_half_l, 0.5 * cap_len)
 
         # Projection of pred_center onto segment
         t_raw = float(np.dot(pred_center - p0, u))
@@ -1629,17 +1726,19 @@ def _place_opening_on_segments(
         free_intervals: List[Tuple[float, float]] = []
         cursor = eff_margin
         for a, b in merged_occ:
-            if a - cursor >= 0.03:
+            if a - cursor >= req_min_len:
                 free_intervals.append((cursor, a))
             cursor = max(cursor, b)
-        if (seg_len - eff_margin) - cursor >= 0.03:
+        if (seg_len - eff_margin) - cursor >= req_min_len:
             free_intervals.append((cursor, seg_len - eff_margin))
 
         for fa, fb in free_intervals:
             flen = fb - fa
-            if flen < min(0.04, 2.0 * eff_hl * 0.65):
+            if flen < req_min_len:
                 continue
             hl = min(eff_hl, 0.5 * flen)
+            if min_half_l is not None and hl < float(min_half_l) - 1e-5:
+                continue
             t_best = float(np.clip(t_raw, fa + hl, fb - hl))
             pt_best = p0 + t_best * u
             if forbidden_polys:
@@ -1676,25 +1775,28 @@ def _ground_openings_to_walls(
     global_wys: np.ndarray,
     neighbor_buf: Optional[Polygon] = None,
     block_front_door: bool = False,
+    ext_wall_m: Optional[float] = None,
+    int_wall_m: Optional[float] = None,
 ) -> Tuple[List[VectorElement], float, float, int]:
-    """Ground every unfixed opening onto its geometrically valid wall segment.
+    """Ground every unfixed opening onto its geometrically valid wall segment with consistent architectural widths.
 
     - Fixed openings are preserved verbatim (0.0 drift).
-    - `front_door`: placed on the entry room's exterior boundary wall, excluding segments touching balconies
-      (and excluding `neighbor_buf` when `block_front_door=True`).
-    - 2-room `door`/`window`: placed strictly on the real shared wall between the two connected rooms
-      (no fake buffered corner walls across 3-4 room intersections), enforcing architectural minimum door width.
-    - Exterior `window` (1-room): placed on the room's free exterior wall (strictly excluding balconies and
-      blocked `neighbor_buf` party walls); unplaceable redundant windows are omitted rather than dumped across
-      balcony walls, neighbor party walls, or solid voids.
+    - `front_door`: consistent 1.00m entry door placed on the entry room's free exterior boundary wall.
+    - 2-room `door`: consistent architectural width (0.90m standard, 0.80m bathroom/storage, 1.20-1.80m balcony)
+      placed strictly on the real shared wall between the two connected rooms.
+    - Exterior `window` (1-room) & interior `via_window`: room-type-aware, wall-proportional width snapped to
+      5 cm increments, excluding balconies and blocked `neighbor_buf` party walls.
     - Returns `(final_openings, opening_grounded_rate, door_grounded_rate, neighbor_blocked_count)`.
     """
     if not openings:
         return [], 1.0, 1.0, 0
 
     is_meter_scale = float(cf.scale) < 40.0
-    min_door_seg_len = max(0.72 / max(float(cf.scale), 1e-4), 0.045) if is_meter_scale else 0.045
-    door_corner_margin = max(0.10 / max(float(cf.scale), 1e-4), 0.015) if is_meter_scale else 0.015
+    norm_per_m = (1.0 / max(float(cf.scale), 1e-4)) if is_meter_scale else (1.0 / 6.5)
+    eff_ext_m = float(ext_wall_m) if (ext_wall_m is not None and ext_wall_m > 0) else 0.20
+    eff_int_m = float(int_wall_m) if (int_wall_m is not None and int_wall_m > 0) else 0.10
+    ext_half_t = float(np.clip(0.5 * eff_ext_m * norm_per_m, 0.008, 0.024)) if is_meter_scale else 0.015
+    int_half_t = float(np.clip(0.5 * eff_int_m * norm_per_m, 0.006, 0.018)) if is_meter_scale else 0.014
 
     room_by_id: Dict[str, VectorElement] = {r.id: r for r in rooms}
     room_polys: Dict[str, Polygon] = {}
@@ -1812,15 +1914,25 @@ def _ground_openings_to_walls(
                 if not segs:
                     segs = _extract_line_segments(ext_free)
 
-            desired_hl = float(np.clip(pred_hl, 0.045, 0.095))
+            r_obj = room_by_id.get(rid)
+            r_types = [r_obj.type] if r_obj is not None else []
+            desired_hl, min_hl, max_frac, c_margin, m_gap = _resolve_opening_sizing_norm(
+                op_type="front_door",
+                pred_hl=pred_hl,
+                norm_per_m=norm_per_m,
+                room_types=r_types,
+            )
             rect, ok = _place_opening_on_segments(
                 pred_center,
                 desired_hl,
-                half_t=0.015,
+                half_t=ext_half_t,
                 segments=segs,
                 placed_polys=placed_polys,
-                min_seg_len=min_door_seg_len,
-                corner_margin=door_corner_margin,
+                min_seg_len=2.0 * min_hl,
+                corner_margin=c_margin,
+                min_gap=m_gap,
+                min_half_l=min_hl,
+                max_wall_fraction=max_frac,
             )
             if ok and rect is not None:
                 el = VectorElement(
@@ -1875,10 +1987,16 @@ def _ground_openings_to_walls(
                         if p1.distance(mid_pt) <= tol * 1.5 and p2.distance(mid_pt) <= tol * 1.5:
                             segs.append((s0, s1))
 
-            if op.type == "door":
-                desired_hl = float(np.clip(pred_hl, 0.042, 0.090))
-            else:
-                desired_hl = float(np.clip(pred_hl, 0.048, 0.145))
+            conn_types = [
+                obj.type for obj in (r1_obj, r2_obj) if obj is not None
+            ]
+            desired_hl, min_hl, max_frac, c_margin, m_gap = _resolve_opening_sizing_norm(
+                op_type=op.type,
+                pred_hl=pred_hl,
+                norm_per_m=norm_per_m,
+                room_types=conn_types,
+                is_interior_two_room=True,
+            )
 
             third_rooms = [
                 rp
@@ -1889,12 +2007,15 @@ def _ground_openings_to_walls(
             rect, ok = _place_opening_on_segments(
                 pred_center,
                 desired_hl,
-                half_t=0.014,
+                half_t=ext_half_t if involves_balcony else int_half_t,
                 segments=segs,
                 placed_polys=placed_polys,
-                min_seg_len=min_door_seg_len if op.type == "door" else 0.045,
-                corner_margin=door_corner_margin if op.type == "door" else 0.015,
+                min_seg_len=2.0 * min_hl,
+                corner_margin=c_margin,
+                min_gap=m_gap,
                 forbidden_polys=third_rooms if not involves_balcony else None,
+                min_half_l=min_hl,
+                max_wall_fraction=max_frac,
             )
             if ok and rect is not None:
                 el = VectorElement(
@@ -1945,9 +2066,26 @@ def _ground_openings_to_walls(
             else:
                 segs = pre_nbr_segs
 
-        desired_hl = float(np.clip(pred_hl, 0.048, 0.145))
+        r_obj = room_by_id.get(rid)
+        r_types = [r_obj.type] if r_obj is not None else []
+        desired_hl, min_hl, max_frac, c_margin, m_gap = _resolve_opening_sizing_norm(
+            op_type="window",
+            pred_hl=pred_hl,
+            norm_per_m=norm_per_m,
+            room_types=r_types,
+            is_interior_two_room=False,
+        )
         rect, ok = _place_opening_on_segments(
-            pred_center, desired_hl, half_t=0.014, segments=segs, placed_polys=placed_polys
+            pred_center,
+            desired_hl,
+            half_t=ext_half_t,
+            segments=segs,
+            placed_polys=placed_polys,
+            min_seg_len=2.0 * min_hl,
+            corner_margin=c_margin,
+            min_gap=m_gap,
+            min_half_l=min_hl,
+            max_wall_fraction=max_frac,
         )
         if ok and rect is not None:
             el = VectorElement(
@@ -2191,6 +2329,8 @@ def cleanup_vector_floorplan(
             global_wys=global_wys,
             neighbor_buf=nbr_buf if not nbr_buf.is_empty else None,
             block_front_door=bool(eff_nbr.block_front_door) if eff_nbr is not None else False,
+            ext_wall_m=plan.site.ext_wall_m if plan.site is not None else None,
+            int_wall_m=plan.site.int_wall_m if plan.site is not None else None,
         )
     else:
         new_openings = []

@@ -1,0 +1,1216 @@
+{
+  "id": 4,
+  "timestamp": "2026-12-16T12:59:18.295821+00:00",
+  "status": "completed",
+  "training": {
+    "start_step": 80000,
+    "final_step": 500000,
+    "total_steps": 500000,
+    "steps_completed": 420000,
+    "best_step": 350000,
+    "best_val_loss": 0.07723974712193012,
+    "final_val_loss": 0.0781294833123684,
+    "final_train_loss": 0.0884405517578125,
+    "final_grad_norm": 0.13587804794311523,
+    "final_lr": 1e-06,
+    "elapsed_seconds": 65481.769,
+    "avg_steps_per_sec": 6.414,
+    "num_params": 231825298,
+    "train_size": 13736,
+    "val_size": 1632,
+    "peak_vram_gb": 28.8194
+  },
+  "evaluation": {
+    "split": "test",
+    "num_samples": 50.0,
+    "num_fixed_rooms": 0.0,
+    "with_boundary": 1.0,
+    "num_candidates": 10.0,
+    "occupancy_ratio_mean": 0.9999757088909679,
+    "gap_ratio_mean": 2.4291109032141824e-05,
+    "overlap_ratio_mean": 0.000484674546349081,
+    "raw_overlap_ratio_mean": 0.002850579817004292,
+    "door_grounded_rate_mean": 0.9954999999999999,
+    "mean_room_solidity_mean": 0.964470782056715,
+    "valid_polygon_rate_mean": 0.9986666666666666,
+    "edge_match_f1_mean": 0.948315002673794,
+    "edge_recall_mean": 1.0,
+    "graph_compatibility_ged_mean": 1.46,
+    "max_fixed_corner_drift": 0.0,
+    "large_plans_count": 9.0,
+    "large_plans_raw_overlap_mean": 0.008848162566956566,
+    "large_plans_door_grounded_mean": 0.9750000000000001,
+    "large_plans_edge_recall_mean": 1.0,
+    "large_plans_edge_f1_mean": 0.9240014511730388,
+    "large_plans_solidity_mean": 0.9638628079014513
+  },
+  "val_history": [
+    {
+      "step": 82000,
+      "val_loss": 0.08905171379446983,
+      "is_best": true
+    },
+    {
+      "step": 84000,
+      "val_loss": 0.08882602855563164,
+      "is_best": true
+    },
+    {
+      "step": 86000,
+      "val_loss": 0.08853330664336681,
+      "is_best": true
+    },
+    {
+      "step": 88000,
+      "val_loss": 0.08834129691123963,
+      "is_best": true
+    },
+    {
+      "step": 90000,
+      "val_loss": 0.08809206858277321,
+      "is_best": true
+    },
+    {
+      "step": 92000,
+      "val_loss": 0.08785821609199047,
+      "is_best": true
+    },
+    {
+      "step": 94000,
+      "val_loss": 0.08772628650069236,
+      "is_best": true
+    },
+    {
+      "step": 96000,
+      "val_loss": 0.08735695779323578,
+      "is_best": true
+    },
+    {
+      "step": 98000,
+      "val_loss": 0.08720589742064476,
+      "is_best": true
+    },
+    {
+      "step": 100000,
+      "val_loss": 0.08707921251654625,
+      "is_best": true
+    },
+    {
+      "step": 102000,
+      "val_loss": 0.08677979588508605,
+      "is_best": true
+    },
+    {
+      "step": 104000,
+      "val_loss": 0.0868285933881998,
+      "is_best": false
+    },
+    {
+      "step": 106000,
+      "val_loss": 0.08658559016883373,
+      "is_best": true
+    },
+    {
+      "step": 108000,
+      "val_loss": 0.08629975698888302,
+      "is_best": true
+    },
+    {
+      "step": 110000,
+      "val_loss": 0.08598467208445072,
+      "is_best": true
+    },
+    {
+      "step": 112000,
+      "val_loss": 0.08573508530855178,
+      "is_best": true
+    },
+    {
+      "step": 114000,
+      "val_loss": 0.08564331248402596,
+      "is_best": false
+    },
+    {
+      "step": 116000,
+      "val_loss": 0.08534386672079564,
+      "is_best": true
+    },
+    {
+      "step": 118000,
+      "val_loss": 0.08514955736696721,
+      "is_best": true
+    },
+    {
+      "step": 120000,
+      "val_loss": 0.08506186299026013,
+      "is_best": false
+    },
+    {
+      "step": 122000,
+      "val_loss": 0.08483932934701442,
+      "is_best": true
+    },
+    {
+      "step": 124000,
+      "val_loss": 0.08464227944612503,
+      "is_best": true
+    },
+    {
+      "step": 126000,
+      "val_loss": 0.08451159760355949,
+      "is_best": true
+    },
+    {
+      "step": 128000,
+      "val_loss": 0.08438610255718232,
+      "is_best": true
+    },
+    {
+      "step": 130000,
+      "val_loss": 0.08411706909537316,
+      "is_best": true
+    },
+    {
+      "step": 132000,
+      "val_loss": 0.08421140849590301,
+      "is_best": false
+    },
+    {
+      "step": 134000,
+      "val_loss": 0.08390642814338208,
+      "is_best": true
+    },
+    {
+      "step": 136000,
+      "val_loss": 0.08391247510910034,
+      "is_best": false
+    },
+    {
+      "step": 138000,
+      "val_loss": 0.08384990364313126,
+      "is_best": false
+    },
+    {
+      "step": 140000,
+      "val_loss": 0.08383159555494785,
+      "is_best": false
+    },
+    {
+      "step": 142000,
+      "val_loss": 0.08359802015125752,
+      "is_best": true
+    },
+    {
+      "step": 144000,
+      "val_loss": 0.08345568895339966,
+      "is_best": true
+    },
+    {
+      "step": 146000,
+      "val_loss": 0.08358431272208691,
+      "is_best": false
+    },
+    {
+      "step": 148000,
+      "val_loss": 0.08334027171134949,
+      "is_best": true
+    },
+    {
+      "step": 150000,
+      "val_loss": 0.08334393084049224,
+      "is_best": false
+    },
+    {
+      "step": 152000,
+      "val_loss": 0.0831191935390234,
+      "is_best": true
+    },
+    {
+      "step": 154000,
+      "val_loss": 0.08302460044622421,
+      "is_best": false
+    },
+    {
+      "step": 156000,
+      "val_loss": 0.08297429710626603,
+      "is_best": true
+    },
+    {
+      "step": 158000,
+      "val_loss": 0.08317015737295151,
+      "is_best": false
+    },
+    {
+      "step": 160000,
+      "val_loss": 0.08293093211948871,
+      "is_best": false
+    },
+    {
+      "step": 162000,
+      "val_loss": 0.08265814691781997,
+      "is_best": true
+    },
+    {
+      "step": 164000,
+      "val_loss": 0.08255939610302448,
+      "is_best": false
+    },
+    {
+      "step": 166000,
+      "val_loss": 0.08243215069174767,
+      "is_best": true
+    },
+    {
+      "step": 168000,
+      "val_loss": 0.08237381383776665,
+      "is_best": false
+    },
+    {
+      "step": 170000,
+      "val_loss": 0.08224569536745548,
+      "is_best": true
+    },
+    {
+      "step": 172000,
+      "val_loss": 0.08175018027424813,
+      "is_best": true
+    },
+    {
+      "step": 174000,
+      "val_loss": 0.08147743046283722,
+      "is_best": true
+    },
+    {
+      "step": 176000,
+      "val_loss": 0.08134926736354828,
+      "is_best": true
+    },
+    {
+      "step": 178000,
+      "val_loss": 0.08119755104184151,
+      "is_best": true
+    },
+    {
+      "step": 180000,
+      "val_loss": 0.08098303243517875,
+      "is_best": true
+    },
+    {
+      "step": 182000,
+      "val_loss": 0.08083430662751198,
+      "is_best": true
+    },
+    {
+      "step": 184000,
+      "val_loss": 0.08075620025396348,
+      "is_best": false
+    },
+    {
+      "step": 186000,
+      "val_loss": 0.08071153879165649,
+      "is_best": true
+    },
+    {
+      "step": 188000,
+      "val_loss": 0.08060774371027947,
+      "is_best": true
+    },
+    {
+      "step": 190000,
+      "val_loss": 0.08043729111552239,
+      "is_best": true
+    },
+    {
+      "step": 192000,
+      "val_loss": 0.08043097078800202,
+      "is_best": false
+    },
+    {
+      "step": 194000,
+      "val_loss": 0.08030171811580658,
+      "is_best": true
+    },
+    {
+      "step": 196000,
+      "val_loss": 0.0801584355533123,
+      "is_best": true
+    },
+    {
+      "step": 198000,
+      "val_loss": 0.08031808502972126,
+      "is_best": false
+    },
+    {
+      "step": 200000,
+      "val_loss": 0.08014592058956622,
+      "is_best": false
+    },
+    {
+      "step": 202000,
+      "val_loss": 0.08018554925918579,
+      "is_best": false
+    },
+    {
+      "step": 204000,
+      "val_loss": 0.080075081884861,
+      "is_best": false
+    },
+    {
+      "step": 206000,
+      "val_loss": 0.08003105364739894,
+      "is_best": true
+    },
+    {
+      "step": 208000,
+      "val_loss": 0.08000266060233116,
+      "is_best": false
+    },
+    {
+      "step": 210000,
+      "val_loss": 0.07977610364556313,
+      "is_best": true
+    },
+    {
+      "step": 212000,
+      "val_loss": 0.07969884380698204,
+      "is_best": false
+    },
+    {
+      "step": 214000,
+      "val_loss": 0.07972076945006848,
+      "is_best": false
+    },
+    {
+      "step": 216000,
+      "val_loss": 0.07959268309175968,
+      "is_best": true
+    },
+    {
+      "step": 218000,
+      "val_loss": 0.07973637379705906,
+      "is_best": false
+    },
+    {
+      "step": 220000,
+      "val_loss": 0.07950971886515618,
+      "is_best": false
+    },
+    {
+      "step": 222000,
+      "val_loss": 0.07958703100681305,
+      "is_best": false
+    },
+    {
+      "step": 224000,
+      "val_loss": 0.07928988814353943,
+      "is_best": true
+    },
+    {
+      "step": 226000,
+      "val_loss": 0.07930094912648201,
+      "is_best": false
+    },
+    {
+      "step": 228000,
+      "val_loss": 0.07923967525362968,
+      "is_best": false
+    },
+    {
+      "step": 230000,
+      "val_loss": 0.07910252682864666,
+      "is_best": true
+    },
+    {
+      "step": 232000,
+      "val_loss": 0.07892937749624253,
+      "is_best": true
+    },
+    {
+      "step": 234000,
+      "val_loss": 0.07889925137162208,
+      "is_best": false
+    },
+    {
+      "step": 236000,
+      "val_loss": 0.07898523852229118,
+      "is_best": false
+    },
+    {
+      "step": 238000,
+      "val_loss": 0.0789519054442644,
+      "is_best": false
+    },
+    {
+      "step": 240000,
+      "val_loss": 0.0786466185003519,
+      "is_best": true
+    },
+    {
+      "step": 242000,
+      "val_loss": 0.07836773455142974,
+      "is_best": true
+    },
+    {
+      "step": 244000,
+      "val_loss": 0.07828806571662426,
+      "is_best": false
+    },
+    {
+      "step": 246000,
+      "val_loss": 0.07822567343711853,
+      "is_best": true
+    },
+    {
+      "step": 248000,
+      "val_loss": 0.07820320792496205,
+      "is_best": false
+    },
+    {
+      "step": 250000,
+      "val_loss": 0.07801372431218624,
+      "is_best": true
+    },
+    {
+      "step": 252000,
+      "val_loss": 0.07778445452451706,
+      "is_best": true
+    },
+    {
+      "step": 254000,
+      "val_loss": 0.07786059230566025,
+      "is_best": false
+    },
+    {
+      "step": 256000,
+      "val_loss": 0.07778166174888611,
+      "is_best": false
+    },
+    {
+      "step": 258000,
+      "val_loss": 0.077612299695611,
+      "is_best": true
+    },
+    {
+      "step": 260000,
+      "val_loss": 0.07786328442394734,
+      "is_best": false
+    },
+    {
+      "step": 262000,
+      "val_loss": 0.07792684808373451,
+      "is_best": false
+    },
+    {
+      "step": 264000,
+      "val_loss": 0.07772408165037632,
+      "is_best": false
+    },
+    {
+      "step": 266000,
+      "val_loss": 0.07749054044485092,
+      "is_best": true
+    },
+    {
+      "step": 268000,
+      "val_loss": 0.07764131501317025,
+      "is_best": false
+    },
+    {
+      "step": 270000,
+      "val_loss": 0.07767125517129898,
+      "is_best": false
+    },
+    {
+      "step": 272000,
+      "val_loss": 0.0774715644866228,
+      "is_best": false
+    },
+    {
+      "step": 274000,
+      "val_loss": 0.07756716549396515,
+      "is_best": false
+    },
+    {
+      "step": 276000,
+      "val_loss": 0.077669285684824,
+      "is_best": false
+    },
+    {
+      "step": 278000,
+      "val_loss": 0.07751208856701851,
+      "is_best": false
+    },
+    {
+      "step": 280000,
+      "val_loss": 0.0775740846991539,
+      "is_best": false
+    },
+    {
+      "step": 282000,
+      "val_loss": 0.07763112001121045,
+      "is_best": false
+    },
+    {
+      "step": 284000,
+      "val_loss": 0.07775797516107559,
+      "is_best": false
+    },
+    {
+      "step": 286000,
+      "val_loss": 0.07773635894060135,
+      "is_best": false
+    },
+    {
+      "step": 288000,
+      "val_loss": 0.07777424775063992,
+      "is_best": false
+    },
+    {
+      "step": 290000,
+      "val_loss": 0.07788946971297264,
+      "is_best": false
+    },
+    {
+      "step": 292000,
+      "val_loss": 0.07771993309259415,
+      "is_best": false
+    },
+    {
+      "step": 294000,
+      "val_loss": 0.07775396384298801,
+      "is_best": false
+    },
+    {
+      "step": 296000,
+      "val_loss": 0.07741786792874336,
+      "is_best": false
+    },
+    {
+      "step": 298000,
+      "val_loss": 0.0776047582179308,
+      "is_best": false
+    },
+    {
+      "step": 300000,
+      "val_loss": 0.07771605812013149,
+      "is_best": false
+    },
+    {
+      "step": 302000,
+      "val_loss": 0.07778031006455421,
+      "is_best": false
+    },
+    {
+      "step": 304000,
+      "val_loss": 0.07775483623147011,
+      "is_best": false
+    },
+    {
+      "step": 306000,
+      "val_loss": 0.07774234816431999,
+      "is_best": false
+    },
+    {
+      "step": 308000,
+      "val_loss": 0.07784154810011387,
+      "is_best": false
+    },
+    {
+      "step": 310000,
+      "val_loss": 0.07768513008952141,
+      "is_best": false
+    },
+    {
+      "step": 312000,
+      "val_loss": 0.07767222762107849,
+      "is_best": false
+    },
+    {
+      "step": 314000,
+      "val_loss": 0.07758095465600491,
+      "is_best": false
+    },
+    {
+      "step": 316000,
+      "val_loss": 0.07782790213823318,
+      "is_best": false
+    },
+    {
+      "step": 318000,
+      "val_loss": 0.07790139943361282,
+      "is_best": false
+    },
+    {
+      "step": 320000,
+      "val_loss": 0.07788247466087342,
+      "is_best": false
+    },
+    {
+      "step": 322000,
+      "val_loss": 0.07780050769448281,
+      "is_best": false
+    },
+    {
+      "step": 324000,
+      "val_loss": 0.07762324661016465,
+      "is_best": false
+    },
+    {
+      "step": 326000,
+      "val_loss": 0.07754831314086914,
+      "is_best": false
+    },
+    {
+      "step": 328000,
+      "val_loss": 0.07757821284234524,
+      "is_best": false
+    },
+    {
+      "step": 330000,
+      "val_loss": 0.07768870376050473,
+      "is_best": false
+    },
+    {
+      "step": 332000,
+      "val_loss": 0.07744311973452568,
+      "is_best": false
+    },
+    {
+      "step": 334000,
+      "val_loss": 0.07750015079975128,
+      "is_best": false
+    },
+    {
+      "step": 336000,
+      "val_loss": 0.07749272488057614,
+      "is_best": false
+    },
+    {
+      "step": 338000,
+      "val_loss": 0.0777024820446968,
+      "is_best": false
+    },
+    {
+      "step": 340000,
+      "val_loss": 0.07741766169667244,
+      "is_best": false
+    },
+    {
+      "step": 342000,
+      "val_loss": 0.07755232207477093,
+      "is_best": false
+    },
+    {
+      "step": 344000,
+      "val_loss": 0.07742398709058762,
+      "is_best": false
+    },
+    {
+      "step": 346000,
+      "val_loss": 0.07748476959764958,
+      "is_best": false
+    },
+    {
+      "step": 348000,
+      "val_loss": 0.0774360128492117,
+      "is_best": false
+    },
+    {
+      "step": 350000,
+      "val_loss": 0.07723974712193012,
+      "is_best": true
+    },
+    {
+      "step": 352000,
+      "val_loss": 0.07744969442486763,
+      "is_best": false
+    },
+    {
+      "step": 354000,
+      "val_loss": 0.07714835584163665,
+      "is_best": false
+    },
+    {
+      "step": 356000,
+      "val_loss": 0.07726379066705703,
+      "is_best": false
+    },
+    {
+      "step": 358000,
+      "val_loss": 0.07746909968554974,
+      "is_best": false
+    },
+    {
+      "step": 360000,
+      "val_loss": 0.07751287207007408,
+      "is_best": false
+    },
+    {
+      "step": 362000,
+      "val_loss": 0.077718795388937,
+      "is_best": false
+    },
+    {
+      "step": 364000,
+      "val_loss": 0.07759027376770973,
+      "is_best": false
+    },
+    {
+      "step": 366000,
+      "val_loss": 0.07776063680648804,
+      "is_best": false
+    },
+    {
+      "step": 368000,
+      "val_loss": 0.07793061286211014,
+      "is_best": false
+    },
+    {
+      "step": 370000,
+      "val_loss": 0.07770123638212681,
+      "is_best": false
+    },
+    {
+      "step": 372000,
+      "val_loss": 0.07787431932985783,
+      "is_best": false
+    },
+    {
+      "step": 374000,
+      "val_loss": 0.07764264151453971,
+      "is_best": false
+    },
+    {
+      "step": 376000,
+      "val_loss": 0.07769488230347633,
+      "is_best": false
+    },
+    {
+      "step": 378000,
+      "val_loss": 0.07769211582839489,
+      "is_best": false
+    },
+    {
+      "step": 380000,
+      "val_loss": 0.07758060216903687,
+      "is_best": false
+    },
+    {
+      "step": 382000,
+      "val_loss": 0.07756522580981255,
+      "is_best": false
+    },
+    {
+      "step": 384000,
+      "val_loss": 0.07767760835587978,
+      "is_best": false
+    },
+    {
+      "step": 386000,
+      "val_loss": 0.07783023156225681,
+      "is_best": false
+    },
+    {
+      "step": 388000,
+      "val_loss": 0.0778348145633936,
+      "is_best": false
+    },
+    {
+      "step": 390000,
+      "val_loss": 0.0778129331767559,
+      "is_best": false
+    },
+    {
+      "step": 392000,
+      "val_loss": 0.07765257075428962,
+      "is_best": false
+    },
+    {
+      "step": 394000,
+      "val_loss": 0.07766246750950813,
+      "is_best": false
+    },
+    {
+      "step": 396000,
+      "val_loss": 0.07771324187517166,
+      "is_best": false
+    },
+    {
+      "step": 398000,
+      "val_loss": 0.07761868230998516,
+      "is_best": false
+    },
+    {
+      "step": 400000,
+      "val_loss": 0.0775458862632513,
+      "is_best": false
+    },
+    {
+      "step": 402000,
+      "val_loss": 0.07755509927868844,
+      "is_best": false
+    },
+    {
+      "step": 404000,
+      "val_loss": 0.07732924565672875,
+      "is_best": false
+    },
+    {
+      "step": 406000,
+      "val_loss": 0.07742972657084465,
+      "is_best": false
+    },
+    {
+      "step": 408000,
+      "val_loss": 0.07764421343803406,
+      "is_best": false
+    },
+    {
+      "step": 410000,
+      "val_loss": 0.0778494095057249,
+      "is_best": false
+    },
+    {
+      "step": 412000,
+      "val_loss": 0.07764991775155067,
+      "is_best": false
+    },
+    {
+      "step": 414000,
+      "val_loss": 0.07773790813982487,
+      "is_best": false
+    },
+    {
+      "step": 416000,
+      "val_loss": 0.07753975339233875,
+      "is_best": false
+    },
+    {
+      "step": 418000,
+      "val_loss": 0.077628842741251,
+      "is_best": false
+    },
+    {
+      "step": 420000,
+      "val_loss": 0.07769241765141487,
+      "is_best": false
+    },
+    {
+      "step": 422000,
+      "val_loss": 0.07775531679391862,
+      "is_best": false
+    },
+    {
+      "step": 424000,
+      "val_loss": 0.07782485544681549,
+      "is_best": false
+    },
+    {
+      "step": 426000,
+      "val_loss": 0.0778455138206482,
+      "is_best": false
+    },
+    {
+      "step": 428000,
+      "val_loss": 0.07771950483322143,
+      "is_best": false
+    },
+    {
+      "step": 430000,
+      "val_loss": 0.07764738917350769,
+      "is_best": false
+    },
+    {
+      "step": 432000,
+      "val_loss": 0.07768708810210229,
+      "is_best": false
+    },
+    {
+      "step": 434000,
+      "val_loss": 0.07784441590309144,
+      "is_best": false
+    },
+    {
+      "step": 436000,
+      "val_loss": 0.07773922301828862,
+      "is_best": false
+    },
+    {
+      "step": 438000,
+      "val_loss": 0.07766459941864014,
+      "is_best": false
+    },
+    {
+      "step": 440000,
+      "val_loss": 0.07784233182668686,
+      "is_best": false
+    },
+    {
+      "step": 442000,
+      "val_loss": 0.07782529473304749,
+      "is_best": false
+    },
+    {
+      "step": 444000,
+      "val_loss": 0.07782753691077232,
+      "is_best": false
+    },
+    {
+      "step": 446000,
+      "val_loss": 0.07797180026769639,
+      "is_best": false
+    },
+    {
+      "step": 448000,
+      "val_loss": 0.07792588219046592,
+      "is_best": false
+    },
+    {
+      "step": 450000,
+      "val_loss": 0.07769548840820789,
+      "is_best": false
+    },
+    {
+      "step": 452000,
+      "val_loss": 0.0779469008743763,
+      "is_best": false
+    },
+    {
+      "step": 454000,
+      "val_loss": 0.07770203411579132,
+      "is_best": false
+    },
+    {
+      "step": 456000,
+      "val_loss": 0.07777679443359375,
+      "is_best": false
+    },
+    {
+      "step": 458000,
+      "val_loss": 0.07793105177581311,
+      "is_best": false
+    },
+    {
+      "step": 460000,
+      "val_loss": 0.07791424095630646,
+      "is_best": false
+    },
+    {
+      "step": 462000,
+      "val_loss": 0.07790105417370796,
+      "is_best": false
+    },
+    {
+      "step": 464000,
+      "val_loss": 0.0779809732735157,
+      "is_best": false
+    },
+    {
+      "step": 466000,
+      "val_loss": 0.07802786216139794,
+      "is_best": false
+    },
+    {
+      "step": 468000,
+      "val_loss": 0.07787705190479756,
+      "is_best": false
+    },
+    {
+      "step": 470000,
+      "val_loss": 0.07794359475374221,
+      "is_best": false
+    },
+    {
+      "step": 472000,
+      "val_loss": 0.07783002153038979,
+      "is_best": false
+    },
+    {
+      "step": 474000,
+      "val_loss": 0.0779610401391983,
+      "is_best": false
+    },
+    {
+      "step": 476000,
+      "val_loss": 0.07790347211062908,
+      "is_best": false
+    },
+    {
+      "step": 478000,
+      "val_loss": 0.07804669313132763,
+      "is_best": false
+    },
+    {
+      "step": 480000,
+      "val_loss": 0.07815324082970619,
+      "is_best": false
+    },
+    {
+      "step": 482000,
+      "val_loss": 0.07806909099221229,
+      "is_best": false
+    },
+    {
+      "step": 484000,
+      "val_loss": 0.07804589696228505,
+      "is_best": false
+    },
+    {
+      "step": 486000,
+      "val_loss": 0.07808103039860725,
+      "is_best": false
+    },
+    {
+      "step": 488000,
+      "val_loss": 0.07819119788706302,
+      "is_best": false
+    },
+    {
+      "step": 490000,
+      "val_loss": 0.07812470763921738,
+      "is_best": false
+    },
+    {
+      "step": 492000,
+      "val_loss": 0.07822297044098377,
+      "is_best": false
+    },
+    {
+      "step": 494000,
+      "val_loss": 0.0783569110929966,
+      "is_best": false
+    },
+    {
+      "step": 496000,
+      "val_loss": 0.07831276632845402,
+      "is_best": false
+    },
+    {
+      "step": 498000,
+      "val_loss": 0.07818804502487182,
+      "is_best": false
+    },
+    {
+      "step": 500000,
+      "val_loss": 0.0781294833123684,
+      "is_best": false
+    }
+  ],
+  "hardware": {
+    "device": "cuda",
+    "name": "NVIDIA GeForce RTX 5090",
+    "precision": "BF16 + TF32",
+    "micro_batch_size": 64,
+    "grad_accum_steps": 1,
+    "num_workers": 8
+  },
+  "checkpoints": {
+    "best": "checkpoints/best.pt",
+    "latest": "checkpoints/latest.pt"
+  },
+  "configs": {
+    "model": {
+      "d_model": 768,
+      "n_heads": 12,
+      "n_layers": 12,
+      "d_ff": 3072,
+      "dropout": 0.1,
+      "num_elem_types": 13,
+      "max_elements": 80,
+      "max_corners": 64,
+      "num_rel_edge_types": 9,
+      "wall_aug_points": 8,
+      "enable_discrete": true,
+      "discrete_num_bits": 8,
+      "discrete_n_layers": 4,
+      "enable_arch_cond": true,
+      "num_zone_types": 6,
+      "num_role_types": 6,
+      "enable_spatial_bias": true,
+      "enable_hop_bias": true,
+      "enable_qk_norm": true,
+      "enable_branch_gates": true,
+      "max_hop_dist": 5,
+      "grad_checkpointing": true
+    },
+    "diffusion": {
+      "num_timesteps": 1000,
+      "schedule": "cosine",
+      "cosine_s": 0.008,
+      "clip_denoised": true,
+      "clip_range": 1.0,
+      "discrete_train_t": 32,
+      "discrete_sample_t": 32,
+      "discrete_loss_weight": 1.0,
+      "min_snr_gamma": 5.0,
+      "geom_loss_t": 400,
+      "sdf_grid_res": 48,
+      "sdf_tau": 0.015,
+      "sdf_overlap_loss_weight": 1.5,
+      "sdf_boundary_loss_weight": 1.0,
+      "sdf_cavity_loss_weight": 0.25,
+      "door_wall_loss_weight": 1.5,
+      "door_span_contact_loss_weight": 1.0,
+      "overlap_loss_weight": 0.1,
+      "ortho_loss_weight": 0.1,
+      "shared_wall_loss_weight": 0.25,
+      "boundary_loss_weight": 0.25,
+      "opening_ground_loss_weight": 0.25,
+      "compactness_loss_weight": 0.15,
+      "adjacency_contact_loss_weight": 0.25,
+      "zoning_cohesion_loss_weight": 0.1,
+      "area_loss_weight": 0.3
+    },
+    "data": {
+      "data_path": "../Dataset/ResPlan.pkl",
+      "split_path": "../Dataset/split.json",
+      "cache_dir": "data_cache",
+      "simplify_tolerance": 1.0,
+      "max_elements": 80,
+      "max_corners_per_elem": 64,
+      "wall_aug_points": 8,
+      "norm_margin": 0.95,
+      "include_augmented_split": true,
+      "p_fix_boundary": 0.5,
+      "p_fix_rooms": 0.5,
+      "p_condition_area": 0.5,
+      "random_dihedral": true,
+      "merge_wall_gaps": true,
+      "decompose_circulation": true,
+      "extract_wet_walls": true,
+      "p_drop_arch_cond": 0.15,
+      "quality_sampling_power": 1.5,
+      "complexity_sampling_power": 1.0
+    },
+    "train": {
+      "batch_size": 64,
+      "lr": 0.0001,
+      "lr_min": 1e-06,
+      "warmup_steps": 2000,
+      "lr_schedule": "cosine",
+      "weight_decay": 0.0001,
+      "total_steps": 500000,
+      "ema_decay": 0.9999,
+      "grad_clip": 1.0,
+      "amp": true,
+      "precision": "auto",
+      "micro_batch_size": 64,
+      "grad_checkpointing": true,
+      "compile_model": true,
+      "bucket_batching": true,
+      "num_workers": -1,
+      "log_every": 100,
+      "val_every": 2000,
+      "save_every": 0,
+      "early_stop_patience": 0,
+      "early_stop_min_delta": 0.0001,
+      "early_stop_min_steps": 50000,
+      "checkpoint_dir": "checkpoints",
+      "metrics_dir": "metrics",
+      "final_eval_samples": 50,
+      "final_eval_candidates": 10,
+      "final_eval_steps": 50,
+      "seed": 42
+    }
+  }
+}
