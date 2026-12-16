@@ -59,8 +59,8 @@ class IfcExportConfig:
     units: str = "m"  # "m" | "cm" | "mm" | "ft"
     wall_height_m: float = 2.80
     slab_thickness_m: float = 0.20
-    ext_wall_m: float = 0.20
-    int_wall_m: float = 0.10
+    ext_wall_m: Optional[float] = None
+    int_wall_m: Optional[float] = None
     door_height_m: float = 2.10
     window_sill_m: float = 0.90
     window_height_m: float = 1.20
@@ -684,13 +684,19 @@ def build_ifc_model(
 ) -> ifcopenshell.file:
     """Build a complete, native IFC4 BIM file (LOD 300) from a `BimFloorplan`."""
     cfg = config or IfcExportConfig()
+    eff_ext_wall_m = float(
+        cfg.ext_wall_m if cfg.ext_wall_m is not None else (plan.ext_wall_m if plan.ext_wall_m is not None else 0.20)
+    )
+    eff_int_wall_m = float(
+        cfg.int_wall_m if cfg.int_wall_m is not None else (plan.int_wall_m if plan.int_wall_m is not None else 0.10)
+    )
     bim: SynthesizedBimPlan = synthesize_bim_plan(
         plan=plan,
         scale_factor=cfg.scale_factor,
         wall_height_m=cfg.wall_height_m,
         slab_thickness_m=cfg.slab_thickness_m,
-        ext_wall_m=cfg.ext_wall_m,
-        int_wall_m=cfg.int_wall_m,
+        ext_wall_m=eff_ext_wall_m,
+        int_wall_m=eff_int_wall_m,
         door_height_m=cfg.door_height_m,
         window_sill_m=cfg.window_sill_m,
         window_height_m=cfg.window_height_m,
@@ -740,18 +746,18 @@ def build_ifc_model(
     mats = MaterialLibrary(
         model,
         body_context=body_ctx,
-        ext_wall_u=cfg.ext_wall_m * u,
-        int_wall_u=cfg.int_wall_m * u,
+        ext_wall_u=eff_ext_wall_m * u,
+        int_wall_u=eff_int_wall_m * u,
         slab_thick_u=bim.slab_thickness_m * u,
         balc_thick_u=balc_thick_m * u,
     )
 
     # --- BIM Element Type Library (IfcRelDefinesByType) ---
     wall_type_ext = api_root.create_entity(
-        model, ifc_class="IfcWallType", predefined_type="SOLIDWALL", name=f"EXT-WALL-{int(round(cfg.ext_wall_m * 1000))}"
+        model, ifc_class="IfcWallType", predefined_type="SOLIDWALL", name=f"EXT-WALL-{int(round(eff_ext_wall_m * 1000))}"
     )
     wall_type_int = api_root.create_entity(
-        model, ifc_class="IfcWallType", predefined_type="PARTITIONING", name=f"INT-WALL-{int(round(cfg.int_wall_m * 1000))}"
+        model, ifc_class="IfcWallType", predefined_type="PARTITIONING", name=f"INT-WALL-{int(round(eff_int_wall_m * 1000))}"
     )
     mats.assign_material_to_type(wall_type_ext, mats.layer_sets["wall_ext"])
     mats.assign_material_to_type(wall_type_int, mats.layer_sets["wall_int"])
@@ -826,7 +832,7 @@ def build_ifc_model(
 
     # 1. Floor slab & optional ceiling/roof slab
     if bim.boundary_poly is not None:
-        floor_poly = bim.boundary_poly.buffer(0.5 * cfg.ext_wall_m, join_style="mitre", mitre_limit=2.0)
+        floor_poly = bim.boundary_poly.buffer(0.5 * eff_ext_wall_m, join_style="mitre", mitre_limit=2.0)
         if not isinstance(floor_poly, Polygon) or floor_poly.is_empty:
             floor_poly = bim.boundary_poly
 

@@ -18,7 +18,9 @@ from condiffplan.schema import (
     ConnectionEdge,
     CoordFrame,
     FloorplanGraph,
+    NeighborSpec,
     RoomNode,
+    SiteSpec,
     VectorElement,
     VectorFloorplan,
 )
@@ -36,6 +38,8 @@ __all__ = [
     "DiffusionConfig",
     "TrainConfig",
     "CoordFrame",
+    "NeighborSpec",
+    "SiteSpec",
     "BoundarySpec",
     "RoomNode",
     "ConnectionEdge",

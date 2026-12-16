@@ -11,8 +11,151 @@ from shapely.ops import linemerge, unary_union
 from shapely.validation import make_valid
 
 from condiffplan.data.dataset import ElementManifestItem
-from condiffplan.data.preprocess import _canonicalize_ccw
-from condiffplan.schema import FloorplanGraph, VectorElement, VectorFloorplan
+from condiffplan.data.preprocess import _canonicalize_ccw, _signed_area
+from condiffplan.schema import FloorplanGraph, NeighborSpec, VectorElement, VectorFloorplan
+
+_CARDINAL_OUTWARD_NORMALS: Dict[str, Tuple[float, float]] = {
+    "north": (0.0, 1.0),
+    "south": (0.0, -1.0),
+    "east": (1.0, 0.0),
+    "west": (-1.0, 0.0),
+}
+
+
+def _build_neighbor_blocked_geom_norm(
+    neighbor: Optional[NeighborSpec],
+    boundary: Optional[VectorElement],
+    rooms: Sequence[VectorElement],
+    cf,
+    tol: float = 0.028,
+    coords_are_normalized: bool = False,
+) -> Polygon:
+    """Resolve `NeighborSpec` (sides, boundary_edges, segments, polygons) into a normalized Shapely buffer."""
+    if neighbor is None or neighbor.is_empty:
+        return Polygon()
+
+    geoms: List = []
+
+    # 1. Cardinal sides and boundary_edges resolved against boundary (or interior room union fallback)
+    ref_rings: List[np.ndarray] = []
+    if boundary is not None and len(boundary.coords_norm) >= 3:
+        ref_rings.append(np.asarray(boundary.coords_norm, dtype=np.float64))
+    elif rooms:
+        int_polys = []
+        for r in rooms:
+            if r.type != "balcony":
+                p, _ = coords_to_valid_polygon(r.coords_norm)
+                if not p.is_empty:
+                    int_polys.append(p)
+        if int_polys:
+            u = unary_union(int_polys)
+            if isinstance(u, Polygon) and not u.is_empty:
+                ref_rings.append(np.asarray(u.exterior.coords[:-1], dtype=np.float64))
+            elif hasattr(u, "geoms"):
+                for g in u.geoms:
+                    if isinstance(g, Polygon) and not g.is_empty:
+                        ref_rings.append(np.asarray(g.exterior.coords[:-1], dtype=np.float64))
+
+    if neighbor.sides and ref_rings:
+        target_vecs = [_CARDINAL_OUTWARD_NORMALS[s] for s in neighbor.sides if s in _CARDINAL_OUTWARD_NORMALS]
+        for ring in ref_rings:
+            n_v = len(ring)
+            if n_v < 3:
+                continue
+            ccw_sign = 1.0 if _signed_area(ring.astype(np.float32)) >= 0.0 else -1.0
+            for i in range(n_v):
+                p0 = ring[i]
+                p1 = ring[(i + 1) % n_v]
+                dx = float(p1[0] - p0[0])
+                dy = float(p1[1] - p0[1])
+                elen = math.hypot(dx, dy)
+                if elen < 1e-6:
+                    continue
+                # Right-hand normal of CCW edge points outward
+                nx = ccw_sign * dy / elen
+                ny = -ccw_sign * dx / elen
+                if any((nx * tx + ny * ty) > 0.707 for tx, ty in target_vecs):
+                    geoms.append(LineString([tuple(p0), tuple(p1)]).buffer(tol, cap_style=2))
+
+    if neighbor.boundary_edges and boundary is not None and len(boundary.coords_norm) >= 3:
+        ring = np.asarray(boundary.coords_norm, dtype=np.float64)
+        n_v = len(ring)
+        for e_idx in neighbor.boundary_edges:
+            if 0 <= e_idx < n_v:
+                p0 = ring[e_idx]
+                p1 = ring[(e_idx + 1) % n_v]
+                geoms.append(LineString([tuple(p0), tuple(p1)]).buffer(tol, cap_style=2))
+
+    # 2. Explicit line segments
+    for seg in neighbor.segments:
+        s_norm = np.asarray(seg, dtype=np.float64) if coords_are_normalized else np.asarray(cf.normalize(seg), dtype=np.float64)
+        if s_norm.shape == (2, 2):
+            geoms.append(LineString([tuple(s_norm[0]), tuple(s_norm[1])]).buffer(tol, cap_style=2))
+
+    # 3. Explicit neighbor polygons
+    for poly_arr in neighbor.polygons:
+        p_norm = np.asarray(poly_arr, dtype=np.float64) if coords_are_normalized else np.asarray(cf.normalize(poly_arr), dtype=np.float64)
+        p_geom, _ = coords_to_valid_polygon(p_norm)
+        if not p_geom.is_empty:
+            geoms.append(p_geom.buffer(tol))
+
+    if not geoms:
+        return Polygon()
+    try:
+        u = unary_union(geoms)
+        return u if not u.is_empty else Polygon()
+    except Exception:
+        return Polygon()
+
+
+def compute_neighbor_violation_rate(
+    plan: VectorFloorplan,
+    neighbor: Optional[NeighborSpec] = None,
+    extra_blocked_count: int = 0,
+) -> float:
+    """Compute fraction of constrained exterior elements (windows, balconies, optional front_door)
+    that touch/overlap blocked neighbor party walls (in [0, 1], 0.0 = fully compliant).
+    """
+    eff_nbr = neighbor if neighbor is not None else (plan.site.neighbor if plan.site is not None else None)
+    if eff_nbr is None or eff_nbr.is_empty:
+        return 0.0
+
+    nbr_buf = _build_neighbor_blocked_geom_norm(
+        neighbor=eff_nbr,
+        boundary=plan.boundary,
+        rooms=plan.rooms,
+        cf=plan.coord_frame,
+        tol=0.032,
+        coords_are_normalized=False,
+    )
+    if nbr_buf.is_empty:
+        return 0.0
+
+    violations = max(0, int(extra_blocked_count))
+    total = max(0, int(extra_blocked_count))
+
+    for op in plan.openings:
+        is_ext_win = op.type == "window" and len(op.connected_rooms) <= 1
+        is_blocked_fd = eff_nbr.block_front_door and op.type == "front_door"
+        if not (is_ext_win or is_blocked_fd):
+            continue
+        total += 1
+        p, _ = coords_to_valid_polygon(op.coords_norm)
+        if not p.is_empty and p.intersects(nbr_buf):
+            violations += 1
+
+    if eff_nbr.block_balconies:
+        for r in plan.rooms:
+            if r.type != "balcony":
+                continue
+            total += 1
+            p, _ = coords_to_valid_polygon(r.coords_norm)
+            if not p.is_empty and p.intersects(nbr_buf):
+                violations += 1
+
+    if total == 0:
+        return 0.0
+    return float(np.clip(violations / float(total), 0.0, 1.0))
 
 
 def coords_to_valid_polygon(coords: np.ndarray) -> tuple[Polygon, bool]:
@@ -243,6 +386,8 @@ def compute_layout_metrics(
     raw_overlap_ratio: Optional[float] = None,
     raw_outside_boundary_ratio: Optional[float] = None,
     target_areas: Optional[Dict[str, float]] = None,
+    neighbor: Optional[NeighborSpec] = None,
+    neighbor_blocked_count: int = 0,
 ) -> Dict[str, float]:
     """Compute Occupancy Ratio (Eq. 11), Gap, Overlap, Validity, Graph, Usability, and Area Fidelity."""
     all_elems = plan.all_elements
@@ -360,6 +505,13 @@ def compute_layout_metrics(
     usability_score, area_fidelity = _compute_usability_and_area_scores(
         plan, bnd_poly=bnd_poly, target_areas=target_areas
     )
+    eff_nbr = neighbor if neighbor is not None else (plan.site.neighbor if plan.site is not None else None)
+    has_nbr = eff_nbr is not None and not eff_nbr.is_empty
+    nbr_viol = (
+        compute_neighbor_violation_rate(plan, neighbor=eff_nbr, extra_blocked_count=neighbor_blocked_count)
+        if has_nbr
+        else 0.0
+    )
     selection_score = float(
         occupancy_ratio
         - 2.5 * overlap_ratio
@@ -367,6 +519,7 @@ def compute_layout_metrics(
         - 3.0 * outside_boundary_ratio
         - 1.5 * raw_out
         - 1.5 * outside_room_frac
+        - (2.0 * nbr_viol if has_nbr else 0.0)
         + 0.10 * valid_rate
         + 0.35 * edge_f1
         + 0.65 * edge_recall
@@ -377,7 +530,7 @@ def compute_layout_metrics(
         + 0.15 * area_fidelity
     )
 
-    return {
+    metrics_out = {
         "occupancy_ratio": occupancy_ratio,
         "gap_ratio": gap_ratio,
         "overlap_ratio": overlap_ratio,
@@ -394,6 +547,9 @@ def compute_layout_metrics(
         "area_fidelity_score": area_fidelity,
         "selection_score": selection_score,
     }
+    if has_nbr:
+        metrics_out["neighbor_violation_rate"] = nbr_viol
+    return metrics_out
 
 
 def tokens_to_vector_floorplan(
@@ -428,6 +584,10 @@ def tokens_to_vector_floorplan(
         else:
             openings.append(el)
 
+    out_site = None
+    if graph.site is not None and not graph.site.is_empty:
+        out_site = graph.site.denormalized_copy(cf) if graph.coords_are_normalized else graph.site
+
     vplan = VectorFloorplan(
         rooms=rooms,
         openings=openings,
@@ -435,6 +595,7 @@ def tokens_to_vector_floorplan(
         edges=list(graph.edges),
         coord_frame=cf,
         plan_id=graph.plan_id,
+        site=out_site,
     )
     if compute_metrics:
         target_areas = {
@@ -1513,19 +1674,23 @@ def _ground_openings_to_walls(
     cf,
     global_wxs: np.ndarray,
     global_wys: np.ndarray,
-) -> Tuple[List[VectorElement], float, float]:
+    neighbor_buf: Optional[Polygon] = None,
+    block_front_door: bool = False,
+) -> Tuple[List[VectorElement], float, float, int]:
     """Ground every unfixed opening onto its geometrically valid wall segment.
 
     - Fixed openings are preserved verbatim (0.0 drift).
-    - `front_door`: placed on the entry room's exterior boundary wall, excluding segments touching balconies.
+    - `front_door`: placed on the entry room's exterior boundary wall, excluding segments touching balconies
+      (and excluding `neighbor_buf` when `block_front_door=True`).
     - 2-room `door`/`window`: placed strictly on the real shared wall between the two connected rooms
       (no fake buffered corner walls across 3-4 room intersections), enforcing architectural minimum door width.
-    - Exterior `window` (1-room): placed on the room's free exterior wall (strictly excluding balconies);
-      unplaceable redundant windows are omitted rather than dumped across balcony walls or solid voids.
-    - Returns `(final_openings, opening_grounded_rate, door_grounded_rate)`.
+    - Exterior `window` (1-room): placed on the room's free exterior wall (strictly excluding balconies and
+      blocked `neighbor_buf` party walls); unplaceable redundant windows are omitted rather than dumped across
+      balcony walls, neighbor party walls, or solid voids.
+    - Returns `(final_openings, opening_grounded_rate, door_grounded_rate, neighbor_blocked_count)`.
     """
     if not openings:
-        return [], 1.0, 1.0
+        return [], 1.0, 1.0, 0
 
     is_meter_scale = float(cf.scale) < 40.0
     min_door_seg_len = max(0.72 / max(float(cf.scale), 1e-4), 0.045) if is_meter_scale else 0.045
@@ -1569,6 +1734,8 @@ def _ground_openings_to_walls(
     total_tracked = 0
     door_grounded_count = 0
     door_tracked = 0
+    neighbor_blocked_count = 0
+    has_nbr_buf = neighbor_buf is not None and not neighbor_buf.is_empty
 
     for orig_idx, op in indexed_ops:
         is_door_like = op.type in ("front_door", "door")
@@ -1628,12 +1795,22 @@ def _ground_openings_to_walls(
             if rp is not None and bnd_poly is not None:
                 ext_raw = rp.boundary.intersection(bnd_poly.boundary)
                 ext_free = ext_raw.difference(balcony_buf) if not balcony_buf.is_empty else ext_raw
-                segs = _extract_line_segments(ext_free)
+                if block_front_door and has_nbr_buf:
+                    ext_open = ext_free.difference(neighbor_buf)
+                    segs = _extract_line_segments(ext_open)
+                    if not segs:
+                        segs = _extract_line_segments(ext_free)
+                else:
+                    segs = _extract_line_segments(ext_free)
                 if not segs:
                     # Fallback to any exterior wall of the entry room if completely balcony-wrapped
                     segs = _extract_line_segments(ext_raw)
             elif rp is not None:
-                segs = _extract_line_segments(rp.boundary)
+                ext_free = rp.boundary
+                if block_front_door and has_nbr_buf:
+                    segs = _extract_line_segments(ext_free.difference(neighbor_buf))
+                if not segs:
+                    segs = _extract_line_segments(ext_free)
 
             desired_hl = float(np.clip(pred_hl, 0.045, 0.095))
             rect, ok = _place_opening_on_segments(
@@ -1740,20 +1917,33 @@ def _ground_openings_to_walls(
                 placed_results[orig_idx] = None
             continue
 
-        # Case C: Exterior window on a single room -> free exterior wall (strictly excluding balconies)
+        # Case C: Exterior window on a single room -> free exterior wall (excluding balconies & neighbor walls)
         rid = op.connected_rooms[0]
         rp = room_polys.get(rid)
         segs = []
+        had_non_nbr_ext = False
         if rp is not None and bnd_poly is not None:
             ext_raw = rp.boundary.intersection(bnd_poly.boundary)
             ext_free = ext_raw.difference(balcony_buf) if not balcony_buf.is_empty else ext_raw
-            segs = _extract_line_segments(ext_free)
+            pre_nbr_segs = _extract_line_segments(ext_free)
+            if has_nbr_buf:
+                ext_open = ext_free.difference(neighbor_buf)
+                segs = _extract_line_segments(ext_open)
+                had_non_nbr_ext = bool(pre_nbr_segs) and not bool(segs)
+            else:
+                segs = pre_nbr_segs
         elif rp is not None:
             # Unconstrained without boundary: exterior wall is room boundary minus other interior rooms
             others = [p for k, p in room_polys.items() if k != rid]
             other_u = unary_union(others).buffer(0.015) if others else Polygon()
             ext_free = rp.boundary.difference(other_u) if not other_u.is_empty else rp.boundary
-            segs = _extract_line_segments(ext_free)
+            pre_nbr_segs = _extract_line_segments(ext_free)
+            if has_nbr_buf:
+                ext_open = ext_free.difference(neighbor_buf)
+                segs = _extract_line_segments(ext_open)
+                had_non_nbr_ext = bool(pre_nbr_segs) and not bool(segs)
+            else:
+                segs = pre_nbr_segs
 
         desired_hl = float(np.clip(pred_hl, 0.048, 0.145))
         rect, ok = _place_opening_on_segments(
@@ -1774,7 +1964,9 @@ def _ground_openings_to_walls(
                 placed_polys.append(p)
             grounded_count += 1
         else:
-            # Prune redundant unplaceable window rather than dumping it across a balcony or solid void
+            if had_non_nbr_ext:
+                neighbor_blocked_count += 1
+            # Prune redundant unplaceable window rather than dumping it across a balcony, neighbor wall, or void
             placed_results[orig_idx] = None
 
     final_openings = [
@@ -1782,7 +1974,7 @@ def _ground_openings_to_walls(
     ]
     grounded_rate = float(grounded_count) / max(total_tracked, 1)
     door_grounded_rate = float(door_grounded_count) / max(door_tracked, 1) if door_tracked > 0 else 1.0
-    return final_openings, grounded_rate, door_grounded_rate
+    return final_openings, grounded_rate, door_grounded_rate, neighbor_blocked_count
 
 
 def _snap_opening_to_wall_lines(
@@ -1972,17 +2164,33 @@ def cleanup_vector_floorplan(
     global_wxs = np.unique(np.concatenate(all_wall_xs)) if all_wall_xs else np.empty(0, dtype=np.float32)
     global_wys = np.unique(np.concatenate(all_wall_ys)) if all_wall_ys else np.empty(0, dtype=np.float32)
 
-    # 3. Openings: geometry-grounded placement on shared/exterior walls (or legacy snap)
+    # 3. Openings: geometry-grounded placement on shared/exterior walls (respecting neighbor walls)
+    eff_nbr = plan.site.neighbor if plan.site is not None else None
+    nbr_buf = (
+        _build_neighbor_blocked_geom_norm(
+            neighbor=eff_nbr,
+            boundary=new_boundary,
+            rooms=new_rooms,
+            cf=cf,
+            tol=0.028,
+            coords_are_normalized=False,
+        )
+        if eff_nbr is not None and not eff_nbr.is_empty
+        else Polygon()
+    )
     opening_grounded_rate = 1.0
     door_grounded_rate = 1.0
+    neighbor_blocked_count = 0
     if rectify_openings and ground_openings:
-        new_openings, opening_grounded_rate, door_grounded_rate = _ground_openings_to_walls(
+        new_openings, opening_grounded_rate, door_grounded_rate, neighbor_blocked_count = _ground_openings_to_walls(
             openings=plan.openings,
             rooms=new_rooms,
             boundary=new_boundary,
             cf=cf,
             global_wxs=global_wxs,
             global_wys=global_wys,
+            neighbor_buf=nbr_buf if not nbr_buf.is_empty else None,
+            block_front_door=bool(eff_nbr.block_front_door) if eff_nbr is not None else False,
         )
     else:
         new_openings = []
@@ -2031,6 +2239,7 @@ def cleanup_vector_floorplan(
         edges=list(plan.edges),
         coord_frame=cf,
         plan_id=plan.plan_id,
+        site=plan.site,
     )
     cleaned.metrics = compute_layout_metrics(
         cleaned,
@@ -2039,5 +2248,7 @@ def cleanup_vector_floorplan(
         raw_overlap_ratio=raw_overlap_ratio,
         raw_outside_boundary_ratio=raw_outside_boundary_ratio,
         target_areas=target_areas,
+        neighbor=eff_nbr,
+        neighbor_blocked_count=neighbor_blocked_count,
     )
     return cleaned

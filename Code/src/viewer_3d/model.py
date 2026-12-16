@@ -256,6 +256,26 @@ def is_floorplan_json_payload(payload: Any) -> bool:
     return isinstance(first, dict) and isinstance(first.get("coords"), list)
 
 
+def extract_site_wall_thickness(payload: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
+    """Extract optional (ext_wall_m, int_wall_m) from a VectorFloorplan JSON `site` block."""
+    site_raw = payload.get("site")
+    if not isinstance(site_raw, dict):
+        return None, None
+    ext_w = site_raw.get("ext_wall_m")
+    int_w = site_raw.get("int_wall_m")
+    wd = site_raw.get("wall_depth")
+    if isinstance(wd, dict):
+        if ext_w is None and wd.get("exterior") is not None:
+            ext_w = wd["exterior"]
+        if int_w is None and wd.get("interior") is not None:
+            int_w = wd["interior"]
+    elif wd is not None and ext_w is None:
+        ext_w = wd
+    ext_f = float(ext_w) if ext_w is not None and float(ext_w) > 0 else None
+    int_f = float(int_w) if int_w is not None and float(int_w) > 0 else (round(0.5 * ext_f, 4) if ext_f is not None else None)
+    return ext_f, int_f
+
+
 def load_raw_plan(path: Union[str, Path]) -> Dict[str, Any]:
     """Load a raw VectorFloorplan JSON file preserving all keys."""
     p = Path(path)

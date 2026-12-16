@@ -8,7 +8,7 @@ import webbrowser
 from pathlib import Path
 from typing import Optional, Sequence
 
-from viewer_3d.model import ViewerConfig
+from viewer_3d.model import ViewerConfig, extract_site_wall_thickness, load_raw_plan
 from viewer_3d.server import create_server
 
 
@@ -63,8 +63,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--wall-height", type=float, default=2.80, help="Wall height in meters (default: 2.80).")
     parser.add_argument("--slab-thickness", type=float, default=0.20, help="Floor slab thickness in meters (default: 0.20).")
-    parser.add_argument("--ext-wall", type=float, default=0.20, help="Exterior wall thickness in meters (default: 0.20).")
-    parser.add_argument("--int-wall", type=float, default=0.10, help="Interior wall thickness in meters (default: 0.10).")
+    parser.add_argument("--ext-wall", type=float, default=None, help="Exterior wall thickness in meters (default: JSON site.ext_wall_m or 0.20).")
+    parser.add_argument("--int-wall", type=float, default=None, help="Interior wall thickness in meters (default: JSON site.int_wall_m or 0.10).")
     parser.add_argument("--door-height", type=float, default=2.10, help="Door height in meters (default: 2.10).")
     parser.add_argument("--window-sill", type=float, default=0.90, help="Window sill height in meters (default: 0.90).")
     parser.add_argument("--window-height", type=float, default=1.20, help="Window height in meters (default: 1.20).")
@@ -135,11 +135,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     raw_input = args.input or args.path
     in_path = Path(raw_input) if raw_input else _default_input_path()
 
+    ext_wall_m = args.ext_wall
+    int_wall_m = args.int_wall
+    if (ext_wall_m is None or int_wall_m is None) and in_path.is_file():
+        try:
+            site_ext, site_int = extract_site_wall_thickness(load_raw_plan(in_path))
+            if ext_wall_m is None and site_ext is not None:
+                ext_wall_m = site_ext
+            if int_wall_m is None and site_int is not None:
+                int_wall_m = site_int
+        except Exception:
+            pass
+
     cfg = ViewerConfig(
         wall_height_m=args.wall_height,
         slab_thickness_m=args.slab_thickness,
-        ext_wall_m=args.ext_wall,
-        int_wall_m=args.int_wall,
+        ext_wall_m=float(ext_wall_m) if ext_wall_m is not None else 0.20,
+        int_wall_m=float(int_wall_m) if int_wall_m is not None else 0.10,
         door_height_m=args.door_height,
         window_sill_m=args.window_sill,
         window_height_m=args.window_height,

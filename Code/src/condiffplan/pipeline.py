@@ -197,6 +197,7 @@ class ConDiffPlanPipeline:
                 coords_are_normalized=graph.coords_are_normalized,
                 plan_id=graph.plan_id,
                 quality_score=1.0,
+                site=graph.site,
             )
 
         eff_guidance = (

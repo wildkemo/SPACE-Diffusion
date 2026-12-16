@@ -1,0 +1,318 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://condiffplan.local/schemas/inference-input-v2.schema.json",
+  "title": "ConDiffPlan Floorplan Inference Specification (v2.0)",
+  "description": "Comprehensive room-only bubble diagram and site specification for zero-retraining ConDiffPlan inference. Fully backward-compatible with v1 flat JSON inputs.",
+  "type": "object",
+  "required": ["nodes"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional path to this JSON Schema file for editor autocomplete and validation."
+    },
+    "schema_version": {
+      "type": "string",
+      "default": "2.0",
+      "description": "Schema version identifier (optional; v1 files without it remain valid)."
+    },
+    "plan_id": {
+      "type": ["string", "integer", "null"],
+      "description": "Plan identifier (defaults to JSON filename stem when omitted)."
+    },
+    "units": {
+      "type": "string",
+      "enum": ["m", "cm", "mm", "ft"],
+      "default": "m",
+      "description": "Coordinate and wall_depth length unit (auto-converted to meters on load)."
+    },
+    "quality_score": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 1.0,
+      "description": "Target architectural quality conditioning score in [0.0, 1.0]."
+    },
+    "coords_are_normalized": {
+      "type": "boolean",
+      "description": "Set true only if coordinates are already normalized in [-1, 1]; auto-detected otherwise."
+    },
+    "coord_frame": {
+      "type": ["object", "null"],
+      "properties": {
+        "center_x": { "type": "number" },
+        "center_y": { "type": "number" },
+        "scale": { "type": "number", "exclusiveMinimum": 0 }
+      },
+      "required": ["center_x", "center_y", "scale"]
+    },
+    "site": {
+      "type": ["object", "null"],
+      "description": "Architectural site metadata (wall thickness, target areas, neighbor party walls). No retraining required.",
+      "properties": {
+        "units": {
+          "type": "string",
+          "enum": ["m", "cm", "mm", "ft"],
+          "default": "m"
+        },
+        "net_area_sqm": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "description": "Target interior net floor area in m² (also enables nodes[].area_sqm on unconstrained plans)."
+        },
+        "gross_area_sqm": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "description": "Optional gross building area in m² for reference metadata."
+        },
+        "wall_depth": {
+          "description": "Wall thickness in document units: single number (exterior; interior defaults to 0.5x) or {exterior, interior} object.",
+          "oneOf": [
+            { "type": "number", "exclusiveMinimum": 0 },
+            {
+              "type": "object",
+              "properties": {
+                "exterior": { "type": "number", "exclusiveMinimum": 0 },
+                "interior": { "type": "number", "exclusiveMinimum": 0 }
+              },
+              "additionalProperties": false
+            },
+            { "type": "null" }
+          ]
+        },
+        "ext_wall_m": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "description": "Explicit exterior wall thickness in meters (overrides wall_depth)."
+        },
+        "int_wall_m": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "description": "Explicit interior partition wall thickness in meters."
+        },
+        "neighbor": {
+          "$ref": "#/$defs/neighbor"
+        }
+      },
+      "additionalProperties": false
+    },
+    "wall_depth": {
+      "description": "Top-level alias for site.wall_depth.",
+      "oneOf": [
+        { "type": "number", "exclusiveMinimum": 0 },
+        {
+          "type": "object",
+          "properties": {
+            "exterior": { "type": "number", "exclusiveMinimum": 0 },
+            "interior": { "type": "number", "exclusiveMinimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        { "type": "null" }
+      ]
+    },
+    "net_area": {
+      "type": ["number", "null"],
+      "exclusiveMinimum": 0,
+      "description": "Top-level alias for site.net_area_sqm (in document squared units)."
+    },
+    "net_area_sqm": {
+      "type": ["number", "null"],
+      "exclusiveMinimum": 0,
+      "description": "Top-level alias for site.net_area_sqm (in m²)."
+    },
+    "neighbor": {
+      "$ref": "#/$defs/neighbor"
+    },
+    "boundary": {
+      "type": ["object", "null"],
+      "description": "Interior building envelope (balconies attach outside it). Omit or set null for unconstrained generation.",
+      "properties": {
+        "is_fixed": {
+          "type": "boolean",
+          "default": false
+        },
+        "coords": {
+          "$ref": "#/$defs/polygon"
+        },
+        "width": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Rectangular shorthand width (with height) in document units."
+        },
+        "height": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Rectangular shorthand height (with width) in document units."
+        },
+        "num_corners": {
+          "type": ["integer", "null"],
+          "minimum": 3,
+          "maximum": 64
+        }
+      },
+      "additionalProperties": false
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Room nodes in the bubble diagram (rooms only — never doors, windows, or boundary).",
+      "items": {
+        "type": "object",
+        "required": ["id", "type"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "type": {
+            "type": "string",
+            "enum": [
+              "living",
+              "bedroom",
+              "bathroom",
+              "kitchen",
+              "balcony",
+              "storage",
+              "stair",
+              "corridor",
+              "foyer"
+            ]
+          },
+          "zone": {
+            "type": ["string", "null"],
+            "enum": ["none", "public", "private", "service", "circulation", "outdoor", null]
+          },
+          "role": {
+            "type": ["string", "null"],
+            "enum": ["none", "master", "standard", "ensuite", "shared", "powder", null]
+          },
+          "area_sqm": {
+            "type": ["number", "null"],
+            "exclusiveMinimum": 0,
+            "description": "Target room area in m² (requires boundary.coords or site.net_area_sqm)."
+          },
+          "area_ratio": {
+            "type": ["number", "null"],
+            "exclusiveMinimum": 0,
+            "maximum": 1.0,
+            "description": "Target room area fraction of total boundary area in (0, 1]."
+          },
+          "target_area": {
+            "type": ["number", "null"],
+            "minimum": 0.01,
+            "maximum": 1.0,
+            "description": "Pre-normalized sqrt(room_area / boundary_area) in [0.01, 1.0]."
+          },
+          "has_front_door": { "type": "boolean", "default": false },
+          "num_exterior_windows": { "type": "integer", "minimum": 0, "default": 0 },
+          "num_corners": { "type": ["integer", "null"], "minimum": 3, "maximum": 64 },
+          "is_fixed": { "type": "boolean", "default": false },
+          "coords": {
+            "oneOf": [{ "$ref": "#/$defs/polygon" }, { "type": "null" }]
+          },
+          "front_door_coords": {
+            "type": ["array", "null"],
+            "items": { "$ref": "#/$defs/polygon" }
+          },
+          "exterior_window_coords": {
+            "type": ["array", "null"],
+            "items": { "$ref": "#/$defs/polygon" }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "edges": {
+      "type": "array",
+      "default": [],
+      "description": "Typed room-to-room connection edges.",
+      "items": {
+        "type": "object",
+        "required": ["source", "target"],
+        "properties": {
+          "source": { "type": "string", "minLength": 1 },
+          "target": { "type": "string", "minLength": 1 },
+          "type": {
+            "type": "string",
+            "enum": ["via_door", "adjacency", "via_window", "wet_wall"],
+            "default": "via_door"
+          },
+          "count": { "type": "integer", "minimum": 1, "default": 1 },
+          "is_fixed": { "type": "boolean", "default": false },
+          "opening_coords": {
+            "type": ["array", "null"],
+            "items": { "$ref": "#/$defs/polygon" }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "generation": {
+      "type": ["object", "null"],
+      "description": "Optional default inference sampling settings (overridden by CLI flags when specified).",
+      "properties": {
+        "num_candidates": { "type": "integer", "minimum": 1 },
+        "steps": { "type": "integer", "minimum": 1 },
+        "sampler": { "type": "string", "enum": ["ddim", "ddpm"] },
+        "eta": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "guidance_scale": { "type": "number", "minimum": 0.0 },
+        "seed": { "type": ["integer", "null"] }
+      },
+      "additionalProperties": false
+    }
+  },
+  "$defs": {
+    "point2d": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "segment2d": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/point2d" },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "polygon": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/point2d" },
+      "minItems": 3
+    },
+    "neighbor": {
+      "description": "Blocked neighbor / party-wall facades. Blocks exterior windows and balconies by default; front_door stays allowed unless block_front_door=true.",
+      "oneOf": [
+        {
+          "type": "array",
+          "items": { "type": "string", "enum": ["north", "south", "east", "west"] }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "sides": {
+              "type": "array",
+              "items": { "type": "string", "enum": ["north", "south", "east", "west"] },
+              "default": []
+            },
+            "boundary_edges": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 0 },
+              "default": []
+            },
+            "segments": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/segment2d" },
+              "default": []
+            },
+            "polygons": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/polygon" },
+              "default": []
+            },
+            "block_front_door": { "type": "boolean", "default": false },
+            "block_balconies": { "type": "boolean", "default": true }
+          },
+          "additionalProperties": false
+        },
+        { "type": "null" }
+      ]
+    }
+  }
+}

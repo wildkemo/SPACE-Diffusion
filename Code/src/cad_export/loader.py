@@ -61,6 +61,26 @@ class CadFloorplan:
     openings: List[CadPolygon]
     edges: List[CadEdge] = field(default_factory=list)
     metrics: Dict[str, float] = field(default_factory=dict)
+    ext_wall_m: Optional[float] = None
+    int_wall_m: Optional[float] = None
+
+
+def _extract_site_walls(site_raw: Any) -> Tuple[Optional[float], Optional[float]]:
+    if not isinstance(site_raw, dict):
+        return None, None
+    ext_w = site_raw.get("ext_wall_m")
+    int_w = site_raw.get("int_wall_m")
+    wd = site_raw.get("wall_depth")
+    if isinstance(wd, dict):
+        if ext_w is None and wd.get("exterior") is not None:
+            ext_w = wd["exterior"]
+        if int_w is None and wd.get("interior") is not None:
+            int_w = wd["interior"]
+    elif wd is not None and ext_w is None:
+        ext_w = wd
+    ext_f = float(ext_w) if ext_w is not None and float(ext_w) > 0 else None
+    int_f = float(int_w) if int_w is not None and float(int_w) > 0 else (round(0.5 * ext_f, 4) if ext_f is not None else None)
+    return ext_f, int_f
 
 
 def _parse_element(raw: Dict[str, Any]) -> CadPolygon:
@@ -113,6 +133,7 @@ def _from_geojson(payload: Dict[str, Any], default_plan_id: str) -> CadFloorplan
         for e in props.get("edges", [])
     ]
     metrics = {k: float(v) for k, v in (props.get("metrics") or {}).items()}
+    ext_w, int_w = _extract_site_walls(props.get("site"))
     return CadFloorplan(
         plan_id=plan_id,
         boundary=boundary,
@@ -120,6 +141,8 @@ def _from_geojson(payload: Dict[str, Any], default_plan_id: str) -> CadFloorplan
         openings=openings,
         edges=edges,
         metrics=metrics,
+        ext_wall_m=ext_w,
+        int_wall_m=int_w,
     )
 
 
@@ -165,6 +188,7 @@ def load_floorplan_json(spec_or_path: Union[str, Path, Dict[str, Any]]) -> CadFl
         for e in payload.get("edges", [])
     ]
     metrics = {k: float(v) for k, v in (payload.get("metrics") or {}).items()}
+    ext_w, int_w = _extract_site_walls(payload.get("site"))
     return CadFloorplan(
         plan_id=str(payload.get("plan_id") or default_id),
         boundary=boundary,
@@ -172,4 +196,6 @@ def load_floorplan_json(spec_or_path: Union[str, Path, Dict[str, Any]]) -> CadFl
         openings=openings,
         edges=edges,
         metrics=metrics,
+        ext_wall_m=ext_w,
+        int_wall_m=int_w,
     )

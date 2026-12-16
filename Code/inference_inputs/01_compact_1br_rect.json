@@ -1,13 +1,43 @@
 {
+  "$schema": "./schema.json",
+  "schema_version": "2.0",
   "plan_id": "01_compact_1br_rect",
+  "units": "m",
   "quality_score": 1.0,
+  "site": {
+    "net_area_sqm": 55.5,
+    "gross_area_sqm": 63.2,
+    "wall_depth": {
+      "exterior": 0.2,
+      "interior": 0.1
+    },
+    "neighbor": {
+      "sides": [
+        "west"
+      ],
+      "block_front_door": false,
+      "block_balconies": true
+    }
+  },
   "boundary": {
     "is_fixed": true,
     "coords": [
-      [0.0, 0.0],
-      [9.0, 0.0],
-      [9.0, 6.5],
-      [0.0, 6.5]
+      [
+        0.0,
+        0.0
+      ],
+      [
+        9.0,
+        0.0
+      ],
+      [
+        9.0,
+        6.5
+      ],
+      [
+        0.0,
+        6.5
+      ]
     ]
   },
   "nodes": [
@@ -65,13 +95,53 @@
     }
   ],
   "edges": [
-    {"source": "foyer_0", "target": "living_0", "type": "adjacency"},
-    {"source": "foyer_0", "target": "storage_0", "type": "via_door"},
-    {"source": "foyer_0", "target": "bathroom_0", "type": "via_door"},
-    {"source": "living_0", "target": "kitchen_0", "type": "adjacency"},
-    {"source": "kitchen_0", "target": "bathroom_0", "type": "wet_wall"},
-    {"source": "living_0", "target": "bedroom_0", "type": "via_door"},
-    {"source": "living_0", "target": "balcony_0", "type": "via_door"},
-    {"source": "bedroom_0", "target": "balcony_0", "type": "via_window"}
+    {
+      "source": "foyer_0",
+      "target": "living_0",
+      "type": "adjacency",
+      "count": 1
+    },
+    {
+      "source": "foyer_0",
+      "target": "storage_0",
+      "type": "via_door",
+      "count": 1
+    },
+    {
+      "source": "foyer_0",
+      "target": "bathroom_0",
+      "type": "via_door",
+      "count": 1
+    },
+    {
+      "source": "living_0",
+      "target": "kitchen_0",
+      "type": "adjacency",
+      "count": 1
+    },
+    {
+      "source": "kitchen_0",
+      "target": "bathroom_0",
+      "type": "wet_wall",
+      "count": 1
+    },
+    {
+      "source": "living_0",
+      "target": "bedroom_0",
+      "type": "via_door",
+      "count": 1
+    },
+    {
+      "source": "living_0",
+      "target": "balcony_0",
+      "type": "via_door",
+      "count": 1
+    },
+    {
+      "source": "bedroom_0",
+      "target": "balcony_0",
+      "type": "via_window",
+      "count": 1
+    }
   ]
 }

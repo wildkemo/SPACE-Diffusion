@@ -27,12 +27,23 @@ from condiffplan.config import (
 )
 
 
+CARDINAL_SIDES: Tuple[str, ...] = ("north", "south", "east", "west")
+VALID_UNITS: Tuple[str, ...] = ("m", "cm", "mm", "ft")
+
+
 def _as_coords_array(coords: Optional[Union[Sequence[Sequence[float]], np.ndarray]]) -> Optional[np.ndarray]:
     if coords is None:
         return None
     arr = np.asarray(coords, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[1] != 2 or arr.shape[0] < 3:
         raise ValueError(f"Polygon coords must have shape [N>=3, 2], got {arr.shape}")
+    return arr
+
+
+def _as_segment_array(seg: Union[Sequence[Sequence[float]], np.ndarray]) -> np.ndarray:
+    arr = np.asarray(seg, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape != (2, 2):
+        raise ValueError(f"Segment coords must have shape [2, 2], got {arr.shape}")
     return arr
 
 
@@ -91,6 +102,221 @@ class CoordFrame:
             center_x=float(d.get("center_x", 128.0)),
             center_y=float(d.get("center_y", 128.0)),
             scale=float(d.get("scale", 128.0)),
+        )
+
+
+@dataclass
+class NeighborSpec:
+    """Blocked neighbor / party-wall facade specification for inference grounding and MCS ranking.
+
+    Supports three ergonomic representations (may be combined):
+      - `sides`: cardinal boundary facades ("north" | "south" | "east" | "west")
+      - `boundary_edges`: 0-based edge indices along `boundary.coords`
+      - `segments`: explicit 2-point line segments `[[x1, y1], [x2, y2]]`
+      - `polygons`: explicit neighbor footprint polygons `[[x, y], ...]`
+    """
+
+    sides: Tuple[str, ...] = ()
+    boundary_edges: Tuple[int, ...] = ()
+    segments: List[np.ndarray] = field(default_factory=list)
+    polygons: List[np.ndarray] = field(default_factory=list)
+    block_front_door: bool = False
+    block_balconies: bool = True
+
+    def __post_init__(self) -> None:
+        clean_sides: List[str] = []
+        for s in self.sides:
+            sl = str(s).strip().lower()
+            if sl not in CARDINAL_SIDES:
+                raise ValueError(
+                    f"NeighborSpec.sides entries must be in {CARDINAL_SIDES}, got {s!r}"
+                )
+            if sl not in clean_sides:
+                clean_sides.append(sl)
+        self.sides = tuple(clean_sides)
+
+        clean_edges: List[int] = []
+        for idx in self.boundary_edges:
+            ii = int(idx)
+            if ii < 0:
+                raise ValueError(f"NeighborSpec.boundary_edges must be >= 0, got {ii}")
+            if ii not in clean_edges:
+                clean_edges.append(ii)
+        self.boundary_edges = tuple(clean_edges)
+
+        self.segments = [_as_segment_array(seg) for seg in (self.segments or [])]
+        poly_list: List[np.ndarray] = []
+        for poly in self.polygons or []:
+            arr = _as_coords_array(poly)
+            if arr is not None:
+                poly_list.append(arr)
+        self.polygons = poly_list
+        self.block_front_door = bool(self.block_front_door)
+        self.block_balconies = bool(self.block_balconies)
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.sides or self.boundary_edges or self.segments or self.polygons)
+
+    def normalized_copy(self, cf: CoordFrame) -> "NeighborSpec":
+        return NeighborSpec(
+            sides=self.sides,
+            boundary_edges=self.boundary_edges,
+            segments=[cf.normalize(s) for s in self.segments],
+            polygons=[cf.normalize(p) for p in self.polygons],
+            block_front_door=self.block_front_door,
+            block_balconies=self.block_balconies,
+        )
+
+    def denormalized_copy(self, cf: CoordFrame) -> "NeighborSpec":
+        return NeighborSpec(
+            sides=self.sides,
+            boundary_edges=self.boundary_edges,
+            segments=[cf.denormalize(s) for s in self.segments],
+            polygons=[cf.denormalize(p) for p in self.polygons],
+            block_front_door=self.block_front_door,
+            block_balconies=self.block_balconies,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "sides": list(self.sides),
+            "boundary_edges": list(self.boundary_edges),
+            "segments": [np.round(s, 4).tolist() for s in self.segments],
+            "polygons": [np.round(p, 4).tolist() for p in self.polygons],
+            "block_front_door": bool(self.block_front_door),
+            "block_balconies": bool(self.block_balconies),
+        }
+        return out
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "NeighborSpec":
+        if isinstance(d, (list, tuple)):
+            # Shorthand: neighbor: ["west", "east"]
+            return cls(sides=tuple(str(x) for x in d))
+        if not isinstance(d, dict):
+            raise TypeError(f"Expected dict or list for neighbor spec, got {type(d).__name__}")
+        return cls(
+            sides=tuple(d.get("sides") or ()),
+            boundary_edges=tuple(d.get("boundary_edges") or ()),
+            segments=list(d.get("segments") or ()),
+            polygons=list(d.get("polygons") or ()),
+            block_front_door=bool(d.get("block_front_door", False)),
+            block_balconies=bool(d.get("block_balconies", True)),
+        )
+
+
+@dataclass
+class SiteSpec:
+    """Non-retraining architectural site metadata (wall thickness, areas, units, neighbor facades)."""
+
+    wall_depth: Optional[float] = None
+    ext_wall_m: Optional[float] = None
+    int_wall_m: Optional[float] = None
+    net_area_sqm: Optional[float] = None
+    gross_area_sqm: Optional[float] = None
+    units: str = "m"
+    neighbor: Optional[NeighborSpec] = None
+
+    def __post_init__(self) -> None:
+        u = str(self.units or "m").strip().lower()
+        if u not in VALID_UNITS:
+            raise ValueError(f"SiteSpec.units must be one of {VALID_UNITS}, got {self.units!r}")
+        self.units = u
+
+        if self.ext_wall_m is None and self.wall_depth is not None:
+            self.ext_wall_m = float(self.wall_depth)
+        if self.wall_depth is None and self.ext_wall_m is not None:
+            self.wall_depth = float(self.ext_wall_m)
+        if self.int_wall_m is None and self.ext_wall_m is not None:
+            self.int_wall_m = round(0.5 * float(self.ext_wall_m), 4)
+
+        for name in ("wall_depth", "ext_wall_m", "int_wall_m", "net_area_sqm", "gross_area_sqm"):
+            val = getattr(self, name)
+            if val is not None:
+                fval = float(val)
+                if fval <= 0.0:
+                    raise ValueError(f"SiteSpec.{name} must be > 0, got {fval}")
+                setattr(self, name, fval)
+
+        if isinstance(self.neighbor, (dict, list, tuple)):
+            self.neighbor = NeighborSpec.from_dict(self.neighbor)
+
+    @property
+    def is_empty(self) -> bool:
+        has_nbr = self.neighbor is not None and not self.neighbor.is_empty
+        return (
+            self.wall_depth is None
+            and self.ext_wall_m is None
+            and self.int_wall_m is None
+            and self.net_area_sqm is None
+            and self.gross_area_sqm is None
+            and self.units == "m"
+            and not has_nbr
+        )
+
+    def normalized_copy(self, cf: CoordFrame) -> "SiteSpec":
+        return SiteSpec(
+            wall_depth=self.wall_depth,
+            ext_wall_m=self.ext_wall_m,
+            int_wall_m=self.int_wall_m,
+            net_area_sqm=self.net_area_sqm,
+            gross_area_sqm=self.gross_area_sqm,
+            units=self.units,
+            neighbor=self.neighbor.normalized_copy(cf) if self.neighbor is not None else None,
+        )
+
+    def denormalized_copy(self, cf: CoordFrame) -> "SiteSpec":
+        return SiteSpec(
+            wall_depth=self.wall_depth,
+            ext_wall_m=self.ext_wall_m,
+            int_wall_m=self.int_wall_m,
+            net_area_sqm=self.net_area_sqm,
+            gross_area_sqm=self.gross_area_sqm,
+            units=self.units,
+            neighbor=self.neighbor.denormalized_copy(cf) if self.neighbor is not None else None,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"units": self.units}
+        if self.net_area_sqm is not None:
+            out["net_area_sqm"] = round(float(self.net_area_sqm), 4)
+        if self.gross_area_sqm is not None:
+            out["gross_area_sqm"] = round(float(self.gross_area_sqm), 4)
+        if self.ext_wall_m is not None or self.int_wall_m is not None:
+            out["wall_depth"] = round(float(self.ext_wall_m or self.wall_depth or 0.20), 4)
+            out["ext_wall_m"] = round(float(self.ext_wall_m), 4) if self.ext_wall_m is not None else None
+            out["int_wall_m"] = round(float(self.int_wall_m), 4) if self.int_wall_m is not None else None
+        if self.neighbor is not None and not self.neighbor.is_empty:
+            out["neighbor"] = self.neighbor.to_dict()
+        return out
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "SiteSpec":
+        wd_raw = d.get("wall_depth")
+        ext_wall = d.get("ext_wall_m")
+        int_wall = d.get("int_wall_m")
+        wall_depth: Optional[float] = None
+        if isinstance(wd_raw, dict):
+            if ext_wall is None and wd_raw.get("exterior") is not None:
+                ext_wall = float(wd_raw["exterior"])
+            if int_wall is None and wd_raw.get("interior") is not None:
+                int_wall = float(wd_raw["interior"])
+            wall_depth = float(ext_wall) if ext_wall is not None else None
+        elif wd_raw is not None:
+            wall_depth = float(wd_raw)
+
+        net_area = d.get("net_area_sqm", d.get("net_area"))
+        gross_area = d.get("gross_area_sqm", d.get("gross_area"))
+        nbr_raw = d.get("neighbor")
+        return cls(
+            wall_depth=wall_depth,
+            ext_wall_m=float(ext_wall) if ext_wall is not None else None,
+            int_wall_m=float(int_wall) if int_wall is not None else None,
+            net_area_sqm=float(net_area) if net_area is not None else None,
+            gross_area_sqm=float(gross_area) if gross_area is not None else None,
+            units=str(d.get("units", "m")),
+            neighbor=NeighborSpec.from_dict(nbr_raw) if nbr_raw is not None else None,
         )
 
 
@@ -266,6 +492,7 @@ class FloorplanGraph:
     coords_are_normalized: bool = True
     plan_id: Optional[Union[int, str]] = None
     quality_score: Optional[float] = None
+    site: Optional[SiteSpec] = None
 
     def __post_init__(self) -> None:
         self.validate()
@@ -346,6 +573,7 @@ class FloorplanGraph:
             coords_are_normalized=True,
             plan_id=self.plan_id,
             quality_score=self.quality_score,
+            site=self.site.normalized_copy(cf) if self.site is not None else None,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -359,6 +587,8 @@ class FloorplanGraph:
         }
         if self.quality_score is not None:
             out["quality_score"] = float(self.quality_score)
+        if self.site is not None and not self.site.is_empty:
+            out["site"] = self.site.to_dict()
         return out
 
     def to_json(self, indent: int = 2) -> str:
@@ -368,6 +598,7 @@ class FloorplanGraph:
     def from_dict(cls, payload: Dict[str, Any]) -> "FloorplanGraph":
         bnd_raw = payload.get("boundary")
         cf_raw = payload.get("coord_frame")
+        site_raw = payload.get("site")
         return cls(
             nodes=[RoomNode.from_dict(n) for n in payload["nodes"]],
             edges=[ConnectionEdge.from_dict(e) for e in payload.get("edges", [])],
@@ -380,6 +611,7 @@ class FloorplanGraph:
                 if payload.get("quality_score") is not None
                 else None
             ),
+            site=SiteSpec.from_dict(site_raw) if site_raw is not None else None,
         )
 
     @classmethod
@@ -393,6 +625,7 @@ class FloorplanGraph:
             coord_frame=self.coord_frame.to_dict(),
             coords_are_normalized=self.coords_are_normalized,
             boundary=self.boundary.to_dict() if self.boundary is not None else None,
+            site=self.site.to_dict() if (self.site is not None and not self.site.is_empty) else None,
         )
         for n in self.nodes:
             G.add_node(
@@ -501,6 +734,7 @@ class FloorplanGraph:
         if coords_are_normalized is None:
             coords_are_normalized = bool(G.graph.get("coords_are_normalized", True))
 
+        site_dict = G.graph.get("site")
         return cls(
             nodes=nodes,
             edges=edges,
@@ -509,6 +743,7 @@ class FloorplanGraph:
             coords_are_normalized=coords_are_normalized,
             plan_id=G.graph.get("plan_id"),
             quality_score=G.graph.get("quality_score"),
+            site=SiteSpec.from_dict(site_dict) if site_dict is not None else None,
         )
 
     def with_fixed_rooms(
@@ -591,6 +826,7 @@ class FloorplanGraph:
             coords_are_normalized=True,
             plan_id=self.plan_id,
             quality_score=self.quality_score,
+            site=self.site,
         )
 
 
@@ -650,6 +886,7 @@ class VectorFloorplan:
     coord_frame: CoordFrame = field(default_factory=CoordFrame)
     metrics: Dict[str, float] = field(default_factory=dict)
     plan_id: Optional[Union[int, str]] = None
+    site: Optional[SiteSpec] = None
 
     @property
     def all_elements(self) -> List[VectorElement]:
@@ -661,7 +898,7 @@ class VectorFloorplan:
         return out
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "plan_id": self.plan_id,
             "coord_frame": self.coord_frame.to_dict(),
             "metrics": {k: float(v) for k, v in self.metrics.items()},
@@ -670,6 +907,9 @@ class VectorFloorplan:
             "openings": [o.to_dict() for o in self.openings],
             "edges": [e.to_dict() for e in self.edges],
         }
+        if self.site is not None and not self.site.is_empty:
+            out["site"] = self.site.to_dict()
+        return out
 
     def to_json(self, indent: int = 2) -> str:
         return json.dumps(self.to_dict(), indent=indent)
@@ -677,6 +917,7 @@ class VectorFloorplan:
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "VectorFloorplan":
         bnd = d.get("boundary")
+        site_raw = d.get("site")
         return cls(
             rooms=[VectorElement.from_dict(r) for r in d.get("rooms", [])],
             openings=[VectorElement.from_dict(o) for o in d.get("openings", [])],
@@ -685,4 +926,5 @@ class VectorFloorplan:
             coord_frame=CoordFrame.from_dict(d["coord_frame"]) if "coord_frame" in d else CoordFrame(),
             metrics={k: float(v) for k, v in d.get("metrics", {}).items()},
             plan_id=d.get("plan_id"),
+            site=SiteSpec.from_dict(site_raw) if site_raw is not None else None,
         )

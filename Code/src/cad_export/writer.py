@@ -31,8 +31,8 @@ class DxfExportConfig:
     """Configuration for architectural CAD DXF export."""
 
     units: str = "m"  # "m" | "cm" | "mm" | "ft"
-    ext_wall_m: float = 0.20
-    int_wall_m: float = 0.10
+    ext_wall_m: Optional[float] = None
+    int_wall_m: Optional[float] = None
     scale_factor: float = 1.0
     dxf_version: str = "R2010"
     wall_hatch: bool = True
@@ -77,11 +77,17 @@ def build_dxf_document(
 ) -> Drawing:
     """Build a complete, standards-compliant `ezdxf.Drawing` from a `CadFloorplan`."""
     cfg = config or DxfExportConfig()
+    eff_ext_wall_m = float(
+        cfg.ext_wall_m if cfg.ext_wall_m is not None else (plan.ext_wall_m if plan.ext_wall_m is not None else 0.20)
+    )
+    eff_int_wall_m = float(
+        cfg.int_wall_m if cfg.int_wall_m is not None else (plan.int_wall_m if plan.int_wall_m is not None else 0.10)
+    )
     cad: SynthesizedCadPlan = synthesize_cad_geometry(
         plan=plan,
         units=cfg.units,
-        ext_wall_m=cfg.ext_wall_m,
-        int_wall_m=cfg.int_wall_m,
+        ext_wall_m=eff_ext_wall_m,
+        int_wall_m=eff_int_wall_m,
         scale_factor=cfg.scale_factor,
     )
 

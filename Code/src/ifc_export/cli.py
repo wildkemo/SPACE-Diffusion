@@ -58,14 +58,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ext-wall",
         type=float,
-        default=0.20,
-        help="Exterior wall thickness in meters (default: 0.20).",
+        default=None,
+        help="Exterior wall thickness in meters (default: JSON site.ext_wall_m or 0.20).",
     )
     parser.add_argument(
         "--int-wall",
         type=float,
-        default=0.10,
-        help="Interior partition wall thickness in meters (default: 0.10).",
+        default=None,
+        help="Interior partition wall thickness in meters (default: JSON site.int_wall_m or 0.10).",
     )
     parser.add_argument(
         "--door-height",

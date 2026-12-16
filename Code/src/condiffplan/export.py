@@ -72,13 +72,16 @@ def to_geojson(plan: VectorFloorplan, use_normalized: bool = False) -> Dict[str,
                 },
             }
         )
+    props: Dict[str, Any] = {
+        "plan_id": plan.plan_id,
+        "metrics": plan.metrics,
+        "edges": [e.to_dict() for e in plan.edges],
+    }
+    if plan.site is not None and not plan.site.is_empty:
+        props["site"] = plan.site.to_dict()
     return {
         "type": "FeatureCollection",
-        "properties": {
-            "plan_id": plan.plan_id,
-            "metrics": plan.metrics,
-            "edges": [e.to_dict() for e in plan.edges],
-        },
+        "properties": props,
         "features": features,
     }
 
@@ -98,7 +101,12 @@ def to_shapely_dict(plan: VectorFloorplan) -> Dict[str, Any]:
         if not poly.is_empty:
             by_type[op.type].append(poly)
 
-    out: Dict[str, Any] = {"id": plan.plan_id, "wall_depth": 4.0}
+    wd_val = (
+        float(plan.site.ext_wall_m or plan.site.wall_depth)
+        if (plan.site is not None and (plan.site.ext_wall_m is not None or plan.site.wall_depth is not None))
+        else 4.0
+    )
+    out: Dict[str, Any] = {"id": plan.plan_id, "wall_depth": wd_val}
     if plan.boundary is not None:
         bpoly, _ = coords_to_valid_polygon(plan.boundary.coords)
         out["inner"] = bpoly

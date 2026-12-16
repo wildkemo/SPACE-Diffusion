@@ -38,17 +38,35 @@ from condiffplan.schema import (
     ConnectionEdge,
     CoordFrame,
     FloorplanGraph,
+    NeighborSpec,
     RoomNode,
+    SiteSpec,
+    VALID_UNITS,
     VectorFloorplan,
 )
+
+_UNIT_TO_METERS: Dict[str, float] = {
+    "m": 1.0,
+    "cm": 0.01,
+    "mm": 0.001,
+    "ft": 0.3048,
+}
+
+
+def _unit_scale_to_meters(units: Optional[str]) -> Tuple[str, float]:
+    u = str(units or "m").strip().lower()
+    if u not in _UNIT_TO_METERS:
+        raise ValueError(f"Unsupported units {units!r}; expected one of {VALID_UNITS}.")
+    return u, _UNIT_TO_METERS[u]
 
 
 def _canonicalize_coords_opt(
     coords: Optional[Union[Sequence[Sequence[float]], np.ndarray]],
+    scale: float = 1.0,
 ) -> Optional[np.ndarray]:
     if coords is None:
         return None
-    arr = np.asarray(coords, dtype=np.float32)
+    arr = np.asarray(coords, dtype=np.float32) * float(scale)
     if arr.ndim != 2 or arr.shape[1] != 2 or arr.shape[0] < 3:
         raise ValueError(f"Polygon coords must have shape [N>=3, 2], got {arr.shape}")
     return _canonicalize_ccw(arr)
@@ -56,15 +74,120 @@ def _canonicalize_coords_opt(
 
 def _canonicalize_coords_list_opt(
     coords_list: Optional[Sequence[Union[Sequence[Sequence[float]], np.ndarray]]],
+    scale: float = 1.0,
 ) -> Optional[List[np.ndarray]]:
     if coords_list is None:
         return None
     out: List[np.ndarray] = []
     for c in coords_list:
-        arr = _canonicalize_coords_opt(c)
+        arr = _canonicalize_coords_opt(c, scale=scale)
         if arr is not None:
             out.append(arr)
     return out if out else None
+
+
+def _parse_site_and_neighbor(
+    payload: Dict[str, Any],
+    units: str,
+    unit_scale: float,
+    raw_bnd_coords_m: Optional[np.ndarray],
+) -> Optional[SiteSpec]:
+    """Parse nested `site` block or flat top-level aliases (`wall_depth`, `net_area`, `neighbor`)."""
+    site_raw = dict(payload.get("site") or {}) if isinstance(payload.get("site"), dict) else {}
+
+    # Accept flat top-level aliases for convenience
+    for alias, dest in (
+        ("wall_depth", "wall_depth"),
+        ("ext_wall_m", "ext_wall_m"),
+        ("int_wall_m", "int_wall_m"),
+        ("net_area_sqm", "net_area_sqm"),
+        ("net_area", "net_area"),
+        ("gross_area_sqm", "gross_area_sqm"),
+        ("gross_area", "gross_area"),
+        ("neighbor", "neighbor"),
+    ):
+        if alias in payload and payload[alias] is not None and dest not in site_raw:
+            site_raw[dest] = payload[alias]
+
+    if not site_raw and units == "m":
+        return None
+
+    # Wall thickness: `wall_depth` is in document units; `ext_wall_m`/`int_wall_m` are always meters
+    ext_wall_m: Optional[float] = (
+        float(site_raw["ext_wall_m"]) if site_raw.get("ext_wall_m") is not None else None
+    )
+    int_wall_m: Optional[float] = (
+        float(site_raw["int_wall_m"]) if site_raw.get("int_wall_m") is not None else None
+    )
+    wall_depth_m: Optional[float] = None
+    wd_raw = site_raw.get("wall_depth")
+    if isinstance(wd_raw, dict):
+        if ext_wall_m is None and wd_raw.get("exterior") is not None:
+            ext_wall_m = float(wd_raw["exterior"]) * unit_scale
+        if int_wall_m is None and wd_raw.get("interior") is not None:
+            int_wall_m = float(wd_raw["interior"]) * unit_scale
+        wall_depth_m = ext_wall_m
+    elif wd_raw is not None:
+        wall_depth_m = float(wd_raw) * unit_scale
+
+    # Area metadata: `*_sqm` is always m^2; bare `net_area`/`gross_area` scales by unit_scale^2
+    area_scale = unit_scale * unit_scale
+    net_area_sqm: Optional[float] = None
+    if site_raw.get("net_area_sqm") is not None:
+        net_area_sqm = float(site_raw["net_area_sqm"])
+    elif site_raw.get("net_area") is not None:
+        net_area_sqm = float(site_raw["net_area"]) * area_scale
+
+    gross_area_sqm: Optional[float] = None
+    if site_raw.get("gross_area_sqm") is not None:
+        gross_area_sqm = float(site_raw["gross_area_sqm"])
+    elif site_raw.get("gross_area") is not None:
+        gross_area_sqm = float(site_raw["gross_area"]) * area_scale
+
+    # Neighbor / party-wall constraints
+    nbr_spec: Optional[NeighborSpec] = None
+    nbr_raw = site_raw.get("neighbor")
+    if nbr_raw is not None:
+        base_nbr = NeighborSpec.from_dict(nbr_raw)
+        scaled_segs = [s * float(unit_scale) for s in base_nbr.segments]
+        scaled_polys = [p * float(unit_scale) for p in base_nbr.polygons]
+        remaining_edge_idxs: List[int] = []
+
+        # Resolve `boundary_edges` against the user's pre-canonicalized boundary coords so CW/roll
+        # canonicalization never shifts an edge index to the wrong facade.
+        if base_nbr.boundary_edges:
+            if raw_bnd_coords_m is not None:
+                n_v = int(raw_bnd_coords_m.shape[0])
+                for e_idx in base_nbr.boundary_edges:
+                    if e_idx >= n_v:
+                        raise ValueError(
+                            f"neighbor.boundary_edges index {e_idx} out of range for boundary with {n_v} vertices."
+                        )
+                    p0 = raw_bnd_coords_m[e_idx]
+                    p1 = raw_bnd_coords_m[(e_idx + 1) % n_v]
+                    scaled_segs.append(np.stack([p0, p1], axis=0).astype(np.float32))
+            else:
+                remaining_edge_idxs = list(base_nbr.boundary_edges)
+
+        nbr_spec = NeighborSpec(
+            sides=base_nbr.sides,
+            boundary_edges=tuple(remaining_edge_idxs),
+            segments=scaled_segs,
+            polygons=scaled_polys,
+            block_front_door=base_nbr.block_front_door,
+            block_balconies=base_nbr.block_balconies,
+        )
+
+    site = SiteSpec(
+        wall_depth=wall_depth_m,
+        ext_wall_m=ext_wall_m,
+        int_wall_m=int_wall_m,
+        net_area_sqm=net_area_sqm,
+        gross_area_sqm=gross_area_sqm,
+        units=units,
+        neighbor=nbr_spec,
+    )
+    return None if site.is_empty else site
 
 
 def load_inference_graph(
@@ -73,12 +196,17 @@ def load_inference_graph(
 ) -> FloorplanGraph:
     """Load, validate, canonicalize, and normalize a custom floorplan JSON spec for inference.
 
-    Accepts either a full `FloorplanGraph` dictionary or a simplified user spec supporting:
-      - `boundary`: `null`, `{"num_corners": N}`, or `{"coords": [[x,y], ...], "is_fixed": true}`
+    Accepts v1 flat specs or comprehensive v2 specs supporting:
+      - `units`: `"m"` (default), `"cm"`, `"mm"`, or `"ft"` (auto-converted to meters)
+      - `site`: optional block (`wall_depth` / `ext_wall_m` / `int_wall_m`, `net_area_sqm`,
+        `gross_area_sqm`, `neighbor` party-wall facades) — flat top-level aliases also accepted
+      - `boundary`: `null`, `{"num_corners": N}`, `{"is_fixed": true, "width": W, "height": H}`,
+        or `{"coords": [[x,y], ...], "is_fixed": true}`
       - `nodes[].area_ratio`: fraction of total boundary area in `(0, 1]` -> `sqrt(area_ratio)`
-      - `nodes[].area_sqm`: area in same squared units as `boundary.coords` -> `sqrt(area_sqm / bnd_area)`
-      - Raw coordinates in any unit (meters, pixels, etc.): auto-computes `CoordFrame` when omitted
-        and canonicalizes every fixed polygon to CCW starting at bottom-left `(min y, min x)`.
+      - `nodes[].area_sqm`: area in m² -> `sqrt(area_sqm / ref_area)` using `boundary.coords` area
+        or `site.net_area_sqm` (enabling `area_sqm` even on unconstrained plans)
+      - Raw coordinates in any unit: auto-computes `CoordFrame` when omitted and canonicalizes
+        every fixed polygon to CCW starting at bottom-left `(min y, min x)`.
     """
     default_plan_id: Optional[str] = None
     if isinstance(spec_or_path, (str, Path)):
@@ -90,36 +218,72 @@ def load_inference_graph(
     else:
         raise TypeError(f"Expected path or dict, got {type(spec_or_path).__name__}")
 
+    site_units_raw = (
+        payload.get("units")
+        or (payload.get("site", {}).get("units") if isinstance(payload.get("site"), dict) else None)
+        or "m"
+    )
+    units, unit_scale = _unit_scale_to_meters(site_units_raw)
+    explicit_norm = payload.get("coords_are_normalized")
+    coord_scale = 1.0 if explicit_norm is True else unit_scale
+
     all_point_arrays: List[np.ndarray] = []
 
-    # 1. Boundary
+    # 1. Boundary (supports explicit coords OR rectangular width/height shorthand)
     bnd_raw = payload.get("boundary")
     bnd_spec: Optional[BoundarySpec] = None
     boundary_area: Optional[float] = None
+    raw_bnd_coords_m: Optional[np.ndarray] = None
     if bnd_raw is not None:
-        bnd_coords = _canonicalize_coords_opt(bnd_raw.get("coords"))
-        bnd_is_fixed = bool(bnd_raw.get("is_fixed", bnd_coords is not None))
-        if bnd_coords is not None:
+        raw_coords_in = bnd_raw.get("coords")
+        if raw_coords_in is None and bnd_raw.get("width") is not None and bnd_raw.get("height") is not None:
+            bw = float(bnd_raw["width"])
+            bh = float(bnd_raw["height"])
+            if bw <= 0.0 or bh <= 0.0:
+                raise ValueError(f"Boundary width/height must be positive, got width={bw}, height={bh}")
+            raw_coords_in = [[0.0, 0.0], [bw, 0.0], [bw, bh], [0.0, bh]]
+
+        if raw_coords_in is not None:
+            raw_arr = np.asarray(raw_coords_in, dtype=np.float32) * float(coord_scale)
+            if raw_arr.ndim != 2 or raw_arr.shape[1] != 2 or raw_arr.shape[0] < 3:
+                raise ValueError(f"Boundary coords must have shape [N>=3, 2], got {raw_arr.shape}")
+            raw_bnd_coords_m = raw_arr
+            bnd_coords = _canonicalize_ccw(raw_arr)
             all_point_arrays.append(bnd_coords)
             boundary_area = abs(_signed_area(bnd_coords))
+        else:
+            bnd_coords = None
+
+        bnd_is_fixed = bool(bnd_raw.get("is_fixed", bnd_coords is not None))
         bnd_spec = BoundarySpec(
             coords=bnd_coords,
             num_corners=bnd_raw.get("num_corners"),
             is_fixed=bnd_is_fixed,
         )
 
+    # 1b. Site & neighbor metadata
+    site_spec = _parse_site_and_neighbor(
+        payload=payload,
+        units=units,
+        unit_scale=coord_scale,
+        raw_bnd_coords_m=raw_bnd_coords_m,
+    )
+    ref_area_sqm: Optional[float] = boundary_area
+    if ref_area_sqm is None and site_spec is not None and site_spec.net_area_sqm is not None:
+        ref_area_sqm = float(site_spec.net_area_sqm)
+
     # 2. Room nodes
     nodes: List[RoomNode] = []
     for n_raw in payload.get("nodes", []):
-        n_coords = _canonicalize_coords_opt(n_raw.get("coords"))
+        n_coords = _canonicalize_coords_opt(n_raw.get("coords"), scale=coord_scale)
         n_is_fixed = bool(n_raw.get("is_fixed", False))
         if n_coords is not None:
             all_point_arrays.append(n_coords)
 
-        fd_coords = _canonicalize_coords_list_opt(n_raw.get("front_door_coords"))
+        fd_coords = _canonicalize_coords_list_opt(n_raw.get("front_door_coords"), scale=coord_scale)
         if fd_coords:
             all_point_arrays.extend(fd_coords)
-        ew_coords = _canonicalize_coords_list_opt(n_raw.get("exterior_window_coords"))
+        ew_coords = _canonicalize_coords_list_opt(n_raw.get("exterior_window_coords"), scale=coord_scale)
         if ew_coords:
             all_point_arrays.extend(ew_coords)
 
@@ -133,14 +297,15 @@ def load_inference_graph(
                 raise ValueError(f"Room {n_raw['id']!r} has non-positive area_ratio={ratio}")
             target_area = float(np.clip(math.sqrt(ratio), 0.01, 1.0))
         elif n_raw.get("area_sqm") is not None:
-            if boundary_area is None or boundary_area <= 1e-6:
+            if ref_area_sqm is None or ref_area_sqm <= 1e-6:
                 raise ValueError(
-                    f"Room {n_raw['id']!r} specified area_sqm, which requires boundary.coords to compute total area."
+                    f"Room {n_raw['id']!r} specified area_sqm, which requires boundary.coords "
+                    f"(or site.net_area_sqm) to compute total area."
                 )
             sqm = float(n_raw["area_sqm"])
             if sqm <= 0.0:
                 raise ValueError(f"Room {n_raw['id']!r} has non-positive area_sqm={sqm}")
-            target_area = float(np.clip(math.sqrt(sqm / boundary_area), 0.01, 1.0))
+            target_area = float(np.clip(math.sqrt(sqm / ref_area_sqm), 0.01, 1.0))
 
         nodes.append(
             RoomNode(
@@ -162,7 +327,7 @@ def load_inference_graph(
     # 3. Room-to-room edges
     edges: List[ConnectionEdge] = []
     for e_raw in payload.get("edges", []):
-        op_coords = _canonicalize_coords_list_opt(e_raw.get("opening_coords"))
+        op_coords = _canonicalize_coords_list_opt(e_raw.get("opening_coords"), scale=coord_scale)
         e_is_fixed = bool(e_raw.get("is_fixed", False))
         if op_coords and e_is_fixed:
             all_point_arrays.extend(op_coords)
@@ -179,7 +344,6 @@ def load_inference_graph(
 
     # 4. Determine coordinate frame and normalization state
     cf_raw = payload.get("coord_frame")
-    explicit_norm = payload.get("coords_are_normalized")
 
     if all_point_arrays:
         all_pts = np.concatenate(all_point_arrays, axis=0)
@@ -202,6 +366,15 @@ def load_inference_graph(
         # Reserve exterior headroom inside [-1, 1] when unfixed balconies must attach outside boundary
         eff_margin = min(float(norm_margin), 0.78) if (has_unfixed_balcony and has_bnd_coords) else float(norm_margin)
         coord_frame = CoordFrame.from_point_cloud(all_pts, margin=eff_margin)
+    elif site_spec is not None and site_spec.net_area_sqm is not None:
+        # Unconstrained generation with explicit target net area: calibrate display frame to match
+        side_m = math.sqrt(float(site_spec.net_area_sqm))
+        half_span = 0.65 * side_m
+        coord_frame = CoordFrame(
+            center_x=half_span,
+            center_y=half_span,
+            scale=half_span / max(float(norm_margin), 1e-3),
+        )
     else:
         # Unconstrained or already normalized without explicit frame: default 10m-scale display frame
         coord_frame = CoordFrame(center_x=5.0, center_y=5.0, scale=5.0 / norm_margin)
@@ -218,6 +391,7 @@ def load_inference_graph(
             if payload.get("quality_score") is not None
             else 1.0
         ),
+        site=site_spec,
     )
     return graph.normalized_copy()
 
@@ -271,7 +445,14 @@ def _collect_input_paths(input_path: Union[str, Path]) -> List[Path]:
         raise FileNotFoundError(f"Inference input path not found: {p}")
     if p.is_file():
         return [p]
-    files = sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() == ".json")
+    files = sorted(
+        f
+        for f in p.iterdir()
+        if f.is_file()
+        and f.suffix.lower() == ".json"
+        and f.name.lower() != "schema.json"
+        and not f.name.lower().endswith(".schema.json")
+    )
     if not files:
         raise ValueError(f"No .json floorplan specifications found in directory: {p}")
     return files
@@ -281,10 +462,10 @@ def run_inference(
     checkpoint_path: Union[str, Path],
     input_path: Union[str, Path],
     output_dir: Union[str, Path] = "outputs/inference",
-    num_candidates: int = 10,
-    sampler: Literal["ddim", "ddpm"] = "ddim",
-    num_steps: int = 50,
-    eta: float = 0.0,
+    num_candidates: Optional[int] = None,
+    sampler: Optional[Literal["ddim", "ddpm"]] = None,
+    num_steps: Optional[int] = None,
+    eta: Optional[float] = None,
     seed: Optional[int] = None,
     device: str = "auto",
     use_ema: bool = True,
@@ -312,7 +493,8 @@ def run_inference(
     load_s = time.perf_counter() - t_load0
     print(
         f"Loaded {checkpoint_path} on {pipeline.device} ({load_s:.2f}s) | "
-        f"sampler={sampler} steps={num_steps} candidates={num_candidates} seed={base_seed}",
+        f"sampler={sampler or 'auto(ddim)'} steps={num_steps or 'auto(50)'} "
+        f"candidates={num_candidates or 'auto(10)'} seed={base_seed}",
         flush=True,
     )
 
@@ -321,29 +503,47 @@ def run_inference(
 
     header = (
         f"{'Plan':<40} │ {'Rooms':>5} │ {'Open':>4} │ {'OR':>6} │ "
-        f"{'OV':>6} │ {'RawOV':>6} │ {'DoorG':>5} │ {'F1':>5} │ {'Drift':>7} │ {'Time':>6}"
+        f"{'OV':>6} │ {'RawOV':>6} │ {'DoorG':>5} │ {'NbrV':>5} │ {'F1':>5} │ {'Drift':>7} │ {'Time':>6}"
     )
     print("\n" + header)
     print("─" * len(header))
 
     for idx, fpath in enumerate(input_files):
-        graph = load_inference_graph(fpath)
+        raw_spec = json.loads(fpath.read_text(encoding="utf-8"))
+        gen_hints = raw_spec.get("generation") if isinstance(raw_spec.get("generation"), dict) else {}
+        graph = load_inference_graph(raw_spec)
+        if graph.plan_id is None:
+            graph.plan_id = fpath.stem
         plan_name = str(graph.plan_id or fpath.stem)
 
+        eff_n_cand = int(num_candidates) if num_candidates is not None else int(gen_hints.get("num_candidates", 10))
+        eff_sampler = sampler if sampler is not None else str(gen_hints.get("sampler", "ddim"))
+        eff_steps = int(num_steps) if num_steps is not None else int(gen_hints.get("steps", 50))
+        eff_eta = float(eta) if eta is not None else float(gen_hints.get("eta", 0.0))
+        eff_guidance = (
+            guidance_scale
+            if guidance_scale is not None
+            else (float(gen_hints["guidance_scale"]) if gen_hints.get("guidance_scale") is not None else None)
+        )
+        plan_seed = (
+            (base_seed + idx)
+            if seed is not None
+            else (int(gen_hints["seed"]) if gen_hints.get("seed") is not None else (base_seed + idx))
+        )
+
         t0 = time.perf_counter()
-        plan_seed = base_seed + idx
         all_candidates = pipeline.generate(
             graph=graph,
-            num_candidates=num_candidates,
-            sampler=sampler,
-            num_steps=num_steps,
-            eta=eta,
+            num_candidates=eff_n_cand,
+            sampler=eff_sampler,  # type: ignore[arg-type]
+            num_steps=eff_steps,
+            eta=eff_eta,
             seed=plan_seed,
             return_all_candidates=True,
             cleanup=cleanup,
             snap_shared_walls=snap_shared_walls,
             resolve_overlaps=resolve_overlaps,
-            guidance_scale=guidance_scale,
+            guidance_scale=eff_guidance,
         )
         assert isinstance(all_candidates, list)
         best_plan = all_candidates[0]
@@ -395,11 +595,12 @@ def run_inference(
             saved_files["grid"] = str(grid_path)
 
         m = best_plan.metrics
+        nbr_str = f"{m['neighbor_violation_rate']:>5.2f}" if "neighbor_violation_rate" in m else "    -"
         print(
             f"{plan_name:<40} │ {len(best_plan.rooms):>5} │ {len(best_plan.openings):>4} │ "
             f"{m.get('occupancy_ratio', 0.0):>6.3f} │ {m.get('overlap_ratio', 0.0):>6.3f} │ "
             f"{m.get('raw_overlap_ratio', 0.0):>6.3f} │ {m.get('door_grounded_rate', 1.0):>5.2f} │ "
-            f"{gc['edge_match_f1']:>5.2f} │ {drift:>7.4f} │ {dt:>5.1f}s",
+            f"{nbr_str} │ {gc['edge_match_f1']:>5.2f} │ {drift:>7.4f} │ {dt:>5.1f}s",
             flush=True,
         )
         results.append(
@@ -441,10 +642,31 @@ def main() -> None:
         default="outputs/inference",
         help="Output directory for generated JSON, SVG, PNG, and summary files",
     )
-    parser.add_argument("--num-candidates", type=int, default=10, help="Candidates for Multi-Candidate Selection")
-    parser.add_argument("--sampler", type=str, default="ddim", choices=["ddim", "ddpm"])
-    parser.add_argument("--steps", type=int, default=50, help="Denoising steps for DDIM (ignored for DDPM)")
-    parser.add_argument("--eta", type=float, default=0.0, help="DDIM stochasticity in [0, 1]")
+    parser.add_argument(
+        "--num-candidates",
+        type=int,
+        default=None,
+        help="Candidates for Multi-Candidate Selection (default: JSON generation.num_candidates or 10)",
+    )
+    parser.add_argument(
+        "--sampler",
+        type=str,
+        default=None,
+        choices=["ddim", "ddpm"],
+        help="Sampler (default: JSON generation.sampler or ddim)",
+    )
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        help="Denoising steps for DDIM (default: JSON generation.steps or 50)",
+    )
+    parser.add_argument(
+        "--eta",
+        type=float,
+        default=None,
+        help="DDIM stochasticity in [0, 1] (default: JSON generation.eta or 0.0)",
+    )
     parser.add_argument(
         "--seed",
         type=int,

@@ -74,8 +74,12 @@ def test_load_inference_graph_rejects_area_sqm_without_boundary() -> None:
 def test_all_unseen_inference_input_specs_validate_cleanly() -> None:
     from shapely.geometry import Polygon
 
-    json_files = sorted(INFERENCE_INPUTS_DIR.glob("*.json"))
-    assert len(json_files) >= 13
+    json_files = sorted(
+        p
+        for p in INFERENCE_INPUTS_DIR.glob("*.json")
+        if p.name.lower() != "schema.json" and not p.name.lower().endswith(".schema.json")
+    )
+    assert len(json_files) >= 14
 
     for fp in json_files:
         raw = json.loads(fp.read_text(encoding="utf-8"))
@@ -87,7 +91,11 @@ def test_all_unseen_inference_input_specs_validate_cleanly() -> None:
             assert np.max(np.abs(g.boundary.coords)) <= 1.0 + 1e-4
             assert _signed_area(g.boundary.coords) > 0.0
             # Verify realistic interior room area sum (~92%-97% of fixed boundary area)
-            bnd_raw = raw.get("boundary", {}).get("coords")
+            bnd_obj = raw.get("boundary") or {}
+            bnd_raw = bnd_obj.get("coords")
+            if bnd_raw is None and bnd_obj.get("width") and bnd_obj.get("height"):
+                w, h = float(bnd_obj["width"]), float(bnd_obj["height"])
+                bnd_raw = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
             if bnd_raw:
                 bnd_area = float(Polygon(bnd_raw).area)
                 int_sqm = sum(
@@ -481,5 +489,217 @@ def test_cleanup_rectifies_sliver_balcony_to_usable_depth_and_target_area() -> N
     assert area == pytest.approx(6.0, rel=0.12)
     assert cleaned.metrics["overlap_ratio"] == pytest.approx(0.0, abs=1e-4)
     assert cleaned.metrics["usability_score"] > 0.90
+
+
+def test_v2_schema_units_rect_boundary_unconstrained_net_area_and_site_roundtrip() -> None:
+    from condiffplan.schema import FloorplanGraph
+
+    # 1. Units in cm + wall_depth + neighbor boundary_edges (on CW polygon)
+    spec_cm = {
+        "schema_version": "2.0",
+        "plan_id": "cm_rect_test",
+        "units": "cm",
+        "site": {
+            "net_area_sqm": 92.0,
+            "gross_area_sqm": 100.0,
+            "wall_depth": {"exterior": 24.0, "interior": 12.0},
+            "neighbor": {"sides": ["west"], "boundary_edges": [0]},
+        },
+        "boundary": {
+            "is_fixed": True,
+            "coords": [[1000.0, 800.0], [1000.0, 0.0], [0.0, 0.0], [0.0, 800.0]],  # CW, edge 0 is east wall x=10m
+        },
+        "nodes": [
+            {"id": "living_0", "type": "living", "area_sqm": 50.0, "has_front_door": True},
+            {"id": "bedroom_0", "type": "bedroom", "area_sqm": 26.0, "num_exterior_windows": 1},
+        ],
+        "edges": [{"source": "living_0", "target": "bedroom_0", "type": "via_door"}],
+    }
+    g = load_inference_graph(spec_cm)
+    assert g.site is not None
+    assert g.site.ext_wall_m == pytest.approx(0.24, abs=1e-4)
+    assert g.site.int_wall_m == pytest.approx(0.12, abs=1e-4)
+    assert g.site.net_area_sqm == pytest.approx(92.0, abs=1e-4)
+    assert g.site.neighbor is not None
+    assert g.site.neighbor.sides == ("west",)
+    # Edge 0 from user's CW coords was resolved to an exact normalized segment along east wall x=10m
+    assert len(g.site.neighbor.segments) == 1
+    seg_raw = g.coord_frame.denormalize(g.site.neighbor.segments[0])
+    assert float(seg_raw[0, 0]) == pytest.approx(10.0, abs=1e-3)
+    assert float(seg_raw[1, 0]) == pytest.approx(10.0, abs=1e-3)
+
+    # Round-trip FloorplanGraph to_dict / from_dict preserves site
+    g2 = FloorplanGraph.from_dict(g.to_dict())
+    assert g2.site is not None
+    assert g2.site.ext_wall_m == pytest.approx(0.24, abs=1e-4)
+    assert g2.site.neighbor is not None and g2.site.neighbor.sides == ("west",)
+
+    # 2. Unconstrained plan using area_sqm via site.net_area_sqm (no boundary.coords!)
+    spec_unconstrained = {
+        "plan_id": "unconstrained_net_area_test",
+        "site": {"net_area_sqm": 100.0, "wall_depth": 0.20},
+        "boundary": {"is_fixed": False, "num_corners": 8},
+        "nodes": [
+            {"id": "living_0", "type": "living", "area_sqm": 49.0, "has_front_door": True},
+            {"id": "bedroom_0", "type": "bedroom", "area_sqm": 25.0, "num_exterior_windows": 1},
+        ],
+        "edges": [{"source": "living_0", "target": "bedroom_0", "type": "via_door"}],
+    }
+    gu = load_inference_graph(spec_unconstrained)
+    by_id = {n.id: n for n in gu.nodes}
+    assert by_id["living_0"].target_area == pytest.approx(0.7, abs=1e-4)
+    assert by_id["bedroom_0"].target_area == pytest.approx(0.5, abs=1e-4)
+    assert gu.coord_frame.scale > 6.0  # Calibrated to ~10m x 10m plan rather than default
+
+
+def test_neighbor_wall_grounding_and_mcs_candidate_selection() -> None:
+    from condiffplan.postprocess import cleanup_vector_floorplan, select_best_candidate
+    from condiffplan.schema import (
+        ConnectionEdge,
+        CoordFrame,
+        NeighborSpec,
+        SiteSpec,
+        VectorElement,
+        VectorFloorplan,
+    )
+
+    cf = CoordFrame(center_x=5.0, center_y=5.0, scale=5.263)
+    bnd = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], dtype=np.float32)
+    # Corner room touching BOTH west (x=0, BLOCKED) and south (y=0, OPEN)
+    liv = np.array([[0.0, 0.0], [5.0, 0.0], [5.0, 10.0], [0.0, 10.0]], dtype=np.float32)
+    bed = np.array([[5.0, 0.0], [10.0, 0.0], [10.0, 10.0], [5.0, 10.0]], dtype=np.float32)
+    # Window initially predicted right on the blocked west wall (x=0.0, y=5.0)
+    win_west = np.array([[-0.1, 4.2], [0.1, 4.2], [0.1, 5.8], [-0.1, 5.8]], dtype=np.float32)
+    # Front door on west wall (allowed by default when block_front_door=False)
+    fd_west = np.array([[-0.1, 2.0], [0.1, 2.0], [0.1, 3.0], [-0.1, 3.0]], dtype=np.float32)
+
+    site_west_blocked = SiteSpec(
+        ext_wall_m=0.22,
+        int_wall_m=0.11,
+        neighbor=NeighborSpec(sides=("west",), block_front_door=False, block_balconies=True),
+    )
+
+    plan = VectorFloorplan(
+        rooms=[
+            VectorElement("living_0", "living", liv, cf.normalize(liv), is_fixed=False),
+            VectorElement("bedroom_0", "bedroom", bed, cf.normalize(bed), is_fixed=False),
+        ],
+        openings=[
+            VectorElement("window_0", "window", win_west, cf.normalize(win_west), is_fixed=False, connected_rooms=("living_0",)),
+            VectorElement("front_door_0", "front_door", fd_west, cf.normalize(fd_west), is_fixed=False, connected_rooms=("living_0",)),
+        ],
+        boundary=VectorElement("boundary", "boundary", bnd, cf.normalize(bnd), is_fixed=True),
+        edges=[ConnectionEdge("living_0", "bedroom_0", "via_door")],
+        coord_frame=cf,
+        site=site_west_blocked,
+    )
+
+    cleaned = cleanup_vector_floorplan(plan)
+    ops_by_id = {op.id: op for op in cleaned.openings}
+    # Window MUST be relocated away from blocked west wall (x=0) onto open north (y=10) or south (y=0) wall
+    wc = ops_by_id["window_0"].coords.mean(axis=0)
+    assert float(wc[0]) > 0.5
+    assert min(abs(float(wc[1]) - 0.0), abs(float(wc[1]) - 10.0)) < 0.2
+    # Front door stays allowed on west wall because block_front_door=False
+    assert "front_door_0" in ops_by_id
+    assert cleaned.metrics["neighbor_violation_rate"] == pytest.approx(0.0, abs=1e-6)
+
+    # MCS test: candidate with balcony on open SOUTH wall beats identical candidate with balcony on blocked WEST wall
+    balc_south = np.array([[1.0, -2.0], [4.0, -2.0], [4.0, 0.0], [1.0, 0.0]], dtype=np.float32)
+    balc_west = np.array([[-2.0, 3.0], [0.0, 3.0], [0.0, 6.0], [-2.0, 6.0]], dtype=np.float32)
+
+    cand_good = VectorFloorplan(
+        rooms=[
+            VectorElement("living_0", "living", liv, cf.normalize(liv), is_fixed=True),
+            VectorElement("bedroom_0", "bedroom", bed, cf.normalize(bed), is_fixed=True),
+            VectorElement("balcony_0", "balcony", balc_south, cf.normalize(balc_south), is_fixed=True),
+        ],
+        openings=[],
+        boundary=VectorElement("boundary", "boundary", bnd, cf.normalize(bnd), is_fixed=True),
+        edges=[ConnectionEdge("living_0", "balcony_0", "via_door")],
+        coord_frame=cf,
+        plan_id="good",
+        site=site_west_blocked,
+    )
+    cand_bad = VectorFloorplan(
+        rooms=[
+            VectorElement("living_0", "living", liv, cf.normalize(liv), is_fixed=True),
+            VectorElement("bedroom_0", "bedroom", bed, cf.normalize(bed), is_fixed=True),
+            VectorElement("balcony_0", "balcony", balc_west, cf.normalize(balc_west), is_fixed=True),
+        ],
+        openings=[],
+        boundary=VectorElement("boundary", "boundary", bnd, cf.normalize(bnd), is_fixed=True),
+        edges=[ConnectionEdge("living_0", "balcony_0", "via_door")],
+        coord_frame=cf,
+        plan_id="bad",
+        site=site_west_blocked,
+    )
+    c_good = cleanup_vector_floorplan(cand_good)
+    c_bad = cleanup_vector_floorplan(cand_bad)
+    assert c_good.metrics["neighbor_violation_rate"] == 0.0
+    assert c_bad.metrics["neighbor_violation_rate"] == 1.0
+    assert select_best_candidate([c_bad, c_good]).plan_id == "good"
+
+
+def test_site_wall_depth_propagates_to_dxf_ifc_and_viewer_3d(tmp_path: Path) -> None:
+    from cad_export.loader import load_floorplan_json as load_cad_json
+    from cad_export.writer import DxfExportConfig, convert_json_to_dxf
+    from condiffplan.export import to_geojson, to_json_file, to_shapely_dict
+    from condiffplan.schema import (
+        ConnectionEdge,
+        CoordFrame,
+        SiteSpec,
+        VectorElement,
+        VectorFloorplan,
+    )
+    from ifc_export.builder import IfcExportConfig, build_ifc_model
+    from ifc_export.loader import load_floorplan_json as load_ifc_json
+    from viewer_3d.model import extract_site_wall_thickness
+
+    cf = CoordFrame(center_x=5.0, center_y=4.0, scale=5.263)
+    bnd = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 8.0], [0.0, 8.0]], dtype=np.float32)
+    liv = np.array([[0.0, 0.0], [6.0, 0.0], [6.0, 8.0], [0.0, 8.0]], dtype=np.float32)
+    bed = np.array([[6.0, 0.0], [10.0, 0.0], [10.0, 8.0], [6.0, 8.0]], dtype=np.float32)
+    plan = VectorFloorplan(
+        rooms=[
+            VectorElement("living_0", "living", liv, cf.normalize(liv), is_fixed=True),
+            VectorElement("bedroom_0", "bedroom", bed, cf.normalize(bed), is_fixed=True),
+        ],
+        openings=[],
+        boundary=VectorElement("boundary", "boundary", bnd, cf.normalize(bnd), is_fixed=True),
+        edges=[ConnectionEdge("living_0", "bedroom_0", "via_door")],
+        coord_frame=cf,
+        plan_id="wall_depth_prop",
+        site=SiteSpec(ext_wall_m=0.24, int_wall_m=0.12, net_area_sqm=80.0),
+    )
+
+    json_path = to_json_file(plan, tmp_path / "plan.json")
+    raw = json.loads(json_path.read_text(encoding="utf-8"))
+    assert raw["site"]["ext_wall_m"] == pytest.approx(0.24)
+    assert raw["site"]["int_wall_m"] == pytest.approx(0.12)
+
+    # GeoJSON and Shapely dict propagate site / wall_depth
+    gj = to_geojson(plan)
+    assert gj["properties"]["site"]["ext_wall_m"] == pytest.approx(0.24)
+    assert to_shapely_dict(plan)["wall_depth"] == pytest.approx(0.24)
+
+    # CAD DXF loader & writer pick up 0.24 / 0.12 automatically
+    cad_plan = load_cad_json(json_path)
+    assert cad_plan.ext_wall_m == pytest.approx(0.24)
+    assert cad_plan.int_wall_m == pytest.approx(0.12)
+    dxf_out = convert_json_to_dxf(json_path, tmp_path / "plan.dxf", config=DxfExportConfig())
+    assert dxf_out.exists()
+
+    # IFC4 loader & builder pick up 0.24 / 0.12 automatically (reflected in IfcWallType names!)
+    bim_plan = load_ifc_json(json_path)
+    assert bim_plan.ext_wall_m == pytest.approx(0.24)
+    assert bim_plan.int_wall_m == pytest.approx(0.12)
+    ifc_model = build_ifc_model(bim_plan, config=IfcExportConfig())
+    wall_type_names = {wt.Name for wt in ifc_model.by_type("IfcWallType")}
+    assert "EXT-WALL-240" in wall_type_names
+    assert "INT-WALL-120" in wall_type_names
+
+    # Viewer 3D helper extracts wall thickness directly from raw JSON
+    assert extract_site_wall_thickness(raw) == (pytest.approx(0.24), pytest.approx(0.12))
 
 
