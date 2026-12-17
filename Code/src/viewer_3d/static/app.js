@@ -81,9 +81,7 @@ const renderer = new THREE.WebGPURenderer({
   powerPreference: 'high-performance',
 });
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.autoUpdate = false;
-renderer.shadowMap.needsUpdate = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.type = THREE.PCFShadowMap;
 renderer.toneMapping = THREE.AgXToneMapping;
 renderer.toneMappingExposure = 0.96;
 
@@ -97,8 +95,7 @@ const walkCamera = new THREE.PerspectiveCamera(68, 1, 0.06, 680);
 let activeCamera = perspCamera;
 
 const controls = new OrbitControls(perspCamera, canvas);
-controls.enableDamping = true;
-controls.dampingFactor = 0.08;
+controls.enableDamping = false;
 controls.maxPolarAngle = Math.PI * 0.49;
 controls.minDistance = 2.0;
 controls.maxDistance = 85.0;
@@ -175,10 +172,12 @@ function shouldShowScenery() {
 function ensureUrbanScenery() {
   if (!urbanScenery) {
     urbanScenery = new UrbanScenery(scene);
+    urbanScenery.setQuality(qualityTier);
     sceneryNeedsRebuild = true;
   }
   if (sceneryNeedsRebuild && state.scene) {
     urbanScenery.rebuildForScene(state.scene);
+    urbanScenery.setQuality(qualityTier);
     if (lightingRig) urbanScenery.updateMood(lightingRig.getPreset());
     sceneryNeedsRebuild = false;
   }
@@ -245,7 +244,10 @@ function rebuildPostProcessing() {
     if (!renderPipeline) {
       renderPipeline = new THREE.RenderPipeline(renderer);
     }
-    const scenePass = pass(scene, activeCamera);
+    // On Low quality (or 2D Top), skip off-screen MSAA & GTAO while keeping full crisp native 1.0 resolution
+    // (WebGPU only permits samples 0 or 4 — never 2!) and staying on our ONE unified RenderPipeline.
+    const passOpts = qualityTier === 'low' || cameraMode === '2d' ? { samples: 0 } : {};
+    const scenePass = pass(scene, activeCamera, passOpts);
     activeScenePass = scenePass;
 
     // On Low quality or 2D Top orthographic view, bypass GTAO completely while staying on RenderPipeline
@@ -259,12 +261,12 @@ function rebuildPostProcessing() {
     const sceneDepth = scenePass.getTextureNode('depth');
 
     const aoPass = ao(sceneDepth, null, activeCamera);
-    aoPass.resolutionScale = qualityTier === 'high' ? 1.0 : 0.65;
+    aoPass.resolutionScale = qualityTier === 'high' ? 0.75 : 0.5;
     aoPass.radius.value = cameraMode === 'walk' ? 0.22 : 0.26;
     aoPass.distanceExponent.value = 1.8;
     aoPass.thickness.value = 1.0;
     aoPass.scale.value = 1.0;
-    aoPass.samples.value = qualityTier === 'high' ? 24 : 16;
+    aoPass.samples.value = qualityTier === 'high' ? 12 : 8;
 
     const aoTex = aoPass.getTextureNode();
     // Clean subtle contact darkening (avoids stipple noise on close-up Walk textures; Baked GI provides soft room AO)
@@ -283,13 +285,23 @@ function rebuildPostProcessing() {
 function applyQualityTier(tier, { notify = false } = {}) {
   if (!['low', 'medium', 'high'].includes(tier)) tier = 'medium';
   qualityTier = tier;
-  const maxDpr = tier === 'high' ? 2.0 : tier === 'medium' ? 1.5 : 1.0;
+  const maxDpr = tier === 'high' ? 1.5 : 1.0;
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
   if (rendererReady) {
     renderer.setRenderTarget(null);
     updateRendererSize();
   }
   if (lightingRig) lightingRig.setQuality(tier);
+  if (urbanScenery) urbanScenery.setQuality(tier);
+  // On Low mode, disable extra real-time interior PointLights (Baked GI + emissive lenses light Night cleanly!)
+  if (builtRefs?.interiorPointLights && lightingRig) {
+    const downScale = lightingRig.getPreset().downlightScale;
+    const lightsOn = downScale > 0.001 && tier !== 'low';
+    for (const pl of builtRefs.interiorPointLights) {
+      pl.light.intensity = lightsOn ? pl.baseIntensity * downScale : 0.0;
+      pl.light.visible = lightsOn;
+    }
+  }
   rebuildPostProcessing();
 
   for (const btn of qualityPills.querySelectorAll('.pill-btn')) {
@@ -322,9 +334,10 @@ function applyLightingPreset(presetKey, { rebake = true } = {}) {
     }
   }
   if (builtRefs?.interiorPointLights) {
+    const realLightsOn = lightsOn && qualityTier !== 'low';
     for (const pl of builtRefs.interiorPointLights) {
-      pl.light.intensity = lightsOn ? pl.baseIntensity * downScale : 0.0;
-      pl.light.visible = lightsOn;
+      pl.light.intensity = realLightsOn ? pl.baseIntensity * downScale : 0.0;
+      pl.light.visible = realLightsOn;
     }
   }
   for (const btn of lightingPills.querySelectorAll('.pill-btn')) {

@@ -338,6 +338,8 @@ export class LightingRig {
     // causes a color/depth attachment size mismatch in Three.js r187 WebGPURenderer.
     this.sunLight = new THREE.DirectionalLight(0xffbe76, 2.2);
     this.sunLight.castShadow = true;
+    this.sunLight.shadow.autoUpdate = false; // Event-driven shadows in Three.js r187 ShadowNode (0 ms during Orbit!)
+    this.sunLight.shadow.needsUpdate = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
     this.sunLight.shadow.camera.near = 1;
     this.sunLight.shadow.camera.far = 110;
@@ -370,6 +372,9 @@ export class LightingRig {
   }
 
   invalidateShadows() {
+    if (this.sunLight?.shadow) {
+      this.sunLight.shadow.needsUpdate = true;
+    }
     if (this.renderer?.shadowMap) {
       this.renderer.shadowMap.needsUpdate = true;
     }

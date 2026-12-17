@@ -18,7 +18,7 @@ function makeDataTexture(rgba, size, { isColor = true, repeatX = 1, repeatY = 1 
   tex.magFilter = THREE.LinearFilter;
   tex.minFilter = THREE.LinearMipmapLinearFilter;
   tex.generateMipmaps = true;
-  tex.anisotropy = 16;
+  tex.anisotropy = 4;
   tex.flipY = false;
   tex.userData = { sharedLib: true };
   tex.needsUpdate = true;

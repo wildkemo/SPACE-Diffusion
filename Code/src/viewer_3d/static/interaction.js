@@ -1277,10 +1277,13 @@ export class InteractionController {
 
   _onPointerMove(ev) {
     if (!this.enabled || this.busy) return;
+    // Skip hover raycasting while OrbitControls owns an active mouse drag (orbit / pan / zoom)!
+    if (!this.drag && ev.buttons !== 0) return;
     this._pendingMove = {
       clientX: ev.clientX,
       clientY: ev.clientY,
       altKey: Boolean(ev.altKey),
+      buttons: ev.buttons || 0,
     };
     if (this._moveRafId === null) {
       this._moveRafId = requestAnimationFrame(() => {
@@ -1463,7 +1466,8 @@ export class InteractionController {
       return;
     }
 
-    // Hover picking when idle
+    // Hover picking when idle (never run while a mouse button is held for OrbitControls)
+    if (ev.buttons) return;
     const hit = this._pickInteractive(ev);
     const prevKey = this.hovered ? `${this.hovered.kind}:${this.hovered.id}:${this.hovered.side || ''}` : '';
     const nextKey = hit ? `${hit.kind}:${hit.id}:${hit.side || ''}` : '';

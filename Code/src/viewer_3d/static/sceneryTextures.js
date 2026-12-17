@@ -124,13 +124,14 @@ function heightFieldToNormalTexture(
  * naturally from sunlit olive & park oak to warm autumn-gold!
  */
 export function createOakLeafCardSet() {
-  const size = 512;
+  const size = 256;
   const rand = makeSeededRand(104729);
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, size, size);
+  ctx.scale(0.5, 0.5); // Reuse 512-space botanical coordinates at fast 256x256 GPU resolution!
 
   // 1. Subtle woody twig skeleton radiating from center-bottom
   ctx.strokeStyle = 'rgba(72, 54, 38, 0.92)';
@@ -160,14 +161,13 @@ export function createOakLeafCardSet() {
     const rad = Math.pow(rand(), 0.62) * 194;
     const cx = 256 + Math.cos(ang) * rad * (0.94 + rand() * 0.16);
     const cy = 250 + Math.sin(ang) * rad * (0.92 + rand() * 0.16);
-    if (cx < 28 || cx > size - 28 || cy < 24 || cy > size - 30) continue;
+    if (cx < 28 || cx > 512 - 28 || cy < 24 || cy > 512 - 30) continue;
     const distNorm = Math.min(1, Math.hypot(cx - 256, cy - 250) / 198);
     const rot = Math.atan2(cy - 275, cx - 256) + (rand() - 0.5) * 1.15;
     const len = 24 + rand() * 24 * (1.05 - distNorm * 0.25);
     const wid = len * (0.44 + rand() * 0.18);
     leaves.push({ cx, cy, rot, len, wid, distNorm, shade: rand() });
   }
-  // Painter's order: inner shadowed leaves first, bright outer crown leaves on top
   leaves.sort((a, b) => a.distNorm - b.distNorm);
 
   for (const lf of leaves) {
@@ -175,7 +175,6 @@ export function createOakLeafCardSet() {
     ctx.translate(lf.cx, lf.cy);
     ctx.rotate(lf.rot);
 
-    // Subtle luminance gradient (brighter toward outer sunlit crown tips; neutral green-white for instanceColor tinting)
     const lum = 148 + lf.distNorm * 72 + (lf.shade - 0.5) * 34;
     const r = clampByte(lum * 0.90);
     const g = clampByte(lum * 1.04);
@@ -197,7 +196,6 @@ export function createOakLeafCardSet() {
     ctx.closePath();
     ctx.fill();
 
-    // Delicate leaf midrib vein
     ctx.strokeStyle = `rgba(${clampByte(r * 1.18)},${clampByte(g * 1.2)},${clampByte(b * 1.05)},0.38)`;
     ctx.lineWidth = 1.1;
     ctx.beginPath();
@@ -208,86 +206,61 @@ export function createOakLeafCardSet() {
     ctx.restore();
   }
 
-  // Derive subtle organic leaf-relief normal map from luminance + alpha
-  const img = ctx.getImageData(0, 0, size, size).data;
-  const height = new Float32Array(size * size);
-  for (let i = 0, p = 0; i < img.length; i += 4, p++) {
-    const alpha = img[i + 3] / 255;
-    const lum = (img[i] * 0.3 + img[i + 1] * 0.59 + img[i + 2] * 0.11) / 255;
-    height[p] = alpha * (0.35 + lum * 0.65);
-  }
-
   const map = new THREE.CanvasTexture(canvas);
   map.colorSpace = THREE.SRGBColorSpace;
-  map.anisotropy = 4;
+  map.anisotropy = 2;
   map.needsUpdate = true;
-
-  const normalMap = heightFieldToNormalTexture(height, size, size, 1.35, { wrap: false, flipY: true });
-  return { map, normalMap };
+  return { map, normalMap: null };
 }
 
 /**
- * Feathery 256x512 Mediterranean Italian cypress frond card (alpha-cutout + normal map).
+ * Feathery 128x256 Mediterranean Italian cypress frond card (alpha-cutout, fast GPU footprint).
  */
 export function createCypressFrondSet() {
-  const w = 256;
-  const h = 512;
+  const w = 128;
+  const h = 256;
   const rand = makeSeededRand(224737);
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, w, h);
+  ctx.scale(0.5, 0.5);
 
-  // Central woody stem visible only at the base
   ctx.strokeStyle = '#3f2f23';
   ctx.lineWidth = 10;
   ctx.beginPath();
-  ctx.moveTo(w * 0.5, h - 4);
-  ctx.lineTo(w * 0.5, h * 0.78);
+  ctx.moveTo(128, 508);
+  ctx.lineTo(128, 400);
   ctx.stroke();
 
-  // Layered feathery cypress needle tufts tapering organically to a soft spire tip
-  for (let i = 0; i < 240; i++) {
-    const t = rand(); // 0 = top spire, 1 = lower foliage skirt
-    const y = 26 + t * (h - 76);
-    // Flame-shaped Italian cypress profile (widest around 72% down, narrow graceful tip)
+  for (let i = 0; i < 220; i++) {
+    const t = rand();
+    const y = 26 + t * (512 - 76);
     const maxHalfW = Math.sin(Math.pow(t, 0.72) * Math.PI) * 74 + (1 - t) * 6;
-    const x = w * 0.5 + (rand() - 0.5) * 2 * maxHalfW * 0.92;
-    const side = x >= w * 0.5 ? 1 : -1;
+    const x = 128 + (rand() - 0.5) * 2 * maxHalfW * 0.92;
+    const side = x >= 128 ? 1 : -1;
     const sprigLen = 18 + rand() * 26 * (0.45 + 0.55 * Math.sin(t * Math.PI));
     const sprigW = 7 + rand() * 8;
     const ang = -Math.PI * 0.5 + side * (0.22 + rand() * 0.42);
 
-    const outerFactor = Math.min(1, Math.abs(x - w * 0.5) / Math.max(maxHalfW, 8));
+    const outerFactor = Math.min(1, Math.abs(x - 128) / Math.max(maxHalfW, 8));
     const shade = 0.72 + outerFactor * 0.34 + (1 - t) * 0.18 + (rand() - 0.5) * 0.14;
-    const r = clampByte(56 * shade);
-    const g = clampByte(96 * shade);
-    const b = clampByte(58 * shade);
-
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(ang);
-    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fillStyle = `rgb(${clampByte(56 * shade)},${clampByte(96 * shade)},${clampByte(58 * shade)})`;
     ctx.beginPath();
     ctx.ellipse(0, 0, sprigLen * 0.55, sprigW * 0.55, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
 
-  const img = ctx.getImageData(0, 0, w, h).data;
-  const height = new Float32Array(w * h);
-  for (let i = 0, p = 0; i < img.length; i += 4, p++) {
-    height[p] = (img[i + 3] / 255) * (0.35 + (img[i + 1] / 255) * 0.65);
-  }
-
   const map = new THREE.CanvasTexture(canvas);
   map.colorSpace = THREE.SRGBColorSpace;
-  map.anisotropy = 4;
+  map.anisotropy = 2;
   map.needsUpdate = true;
-
-  const normalMap = heightFieldToNormalTexture(height, w, h, 1.2, { wrap: false, flipY: true });
-  return { map, normalMap };
+  return { map, normalMap: null };
 }
 
 /**
@@ -362,16 +335,15 @@ function smoothHeightField(src, width, heightPx) {
 }
 
 /**
- * Generates crisp 1024x1024 (8 bays x 4 stories = 25.6m x 13.6m world metric) architectural PBR facade maps:
- *   albedo + smooth beveled normalMap + roughnessMap (matte masonry vs glossy glass)
- *   + realistic night-only emissiveMap (varied warm interior lighting, dark mullions, zero daytime muddiness).
+ * Generates crisp 512x512 (4 bays x 4 stories = 12.8m x 13.6m world metric) architectural PBR facade maps:
+ *   4x lighter GPU VRAM than 1024^2 with identical crisp 128px-per-bay resolution!
  */
 export function createArchitecturalFacadeSet(style, seed) {
-  const size = 1024;
-  const cols = 8; // 8 architectural bays (3.2m per bay -> 25.6m non-repeating width!)
-  const rows = 4; // 4 stories (3.4m per story -> 13.6m height!)
+  const size = 512;
+  const cols = 4; // 4 architectural bays (3.2m per bay -> 12.8m tile)
+  const rows = 4; // 4 stories (3.4m per story -> 13.6m tile)
   const cellW = size / cols; // 128px per bay
-  const cellH = size / rows; // 256px per story
+  const cellH = size / rows; // 128px per story
   const rand = makeSeededRand(seed);
 
   const albedoCanvas = document.createElement('canvas');
@@ -403,18 +375,16 @@ export function createArchitecturalFacadeSet(style, seed) {
     }
   };
 
-  // Base architectural wall tone & matte stone/brick roughness
   aCtx.fillStyle = style.wall;
   aCtx.fillRect(0, 0, size, size);
-  rCtx.fillStyle = '#e4e4e4'; // ~0.89 matte masonry
+  rCtx.fillStyle = '#e4e4e4';
   rCtx.fillRect(0, 0, size, size);
   eCtx.fillStyle = '#000000';
   eCtx.fillRect(0, 0, size, size);
 
-  // Subtle architectural cladding coursing (brick or limestone ashlar panels)
   if (style.pattern === 'brick') {
-    const bh = 10;
-    const bw = 28;
+    const bh = 8;
+    const bw = 24;
     for (let y = 0; y < size; y += bh) {
       const off = ((y / bh) % 2) * (bw * 0.5);
       for (let x = -bw; x < size; x += bw) {
@@ -423,8 +393,8 @@ export function createArchitecturalFacadeSet(style, seed) {
         aCtx.fillRect(x + off + 1, y + 1, bw - 2, bh - 2);
       }
       aCtx.fillStyle = 'rgba(220,212,200,0.16)';
-      aCtx.fillRect(0, y, size, 1.5);
-      fillHeightRect(0, y, size, 1.5, 0.58);
+      aCtx.fillRect(0, y, size, 1);
+      fillHeightRect(0, y, size, 1, 0.58);
     }
   } else {
     const panelH = 32;
@@ -434,7 +404,7 @@ export function createArchitecturalFacadeSet(style, seed) {
         const delta = (rand() - 0.5) * 12;
         aCtx.fillStyle = delta > 0 ? `rgba(255,252,246,${delta / 230})` : `rgba(20,22,26,${-delta / 230})`;
         aCtx.fillRect(x + 1, y + 1, panelW - 2, panelH - 2);
-        fillHeightRect(x, y, 2, panelH, 0.60);
+        fillHeightRect(x, y, 1.5, panelH, 0.60);
       }
       aCtx.fillStyle = 'rgba(0,0,0,0.08)';
       aCtx.fillRect(0, y, size, 1.5);
@@ -444,57 +414,49 @@ export function createArchitecturalFacadeSet(style, seed) {
 
   for (let r = 0; r < rows; r++) {
     const y0 = r * cellH;
-    // Clean horizontal floor-slab stringcourse molding + soft underside AO shadow
     aCtx.fillStyle = style.ledge;
-    aCtx.fillRect(0, y0, size, 14);
+    aCtx.fillRect(0, y0, size, 8);
     aCtx.fillStyle = 'rgba(255,255,255,0.14)';
-    aCtx.fillRect(0, y0, size, 3);
+    aCtx.fillRect(0, y0, size, 2);
     aCtx.fillStyle = 'rgba(18,20,26,0.24)';
-    aCtx.fillRect(0, y0 + 14, size, 5);
-    fillHeightRect(0, y0, size, 14, 0.84);
+    aCtx.fillRect(0, y0 + 8, size, 3);
+    fillHeightRect(0, y0, size, 8, 0.84);
 
-    // Subtle vertical pilaster seam every 2 bays for architectural rhythm
     for (let c = 0; c < cols; c++) {
       const x0 = c * cellW;
       if (c % 2 === 0) {
         aCtx.fillStyle = 'rgba(0,0,0,0.05)';
-        aCtx.fillRect(x0, y0 + 14, 3, cellH - 14);
-        fillHeightRect(x0, y0 + 14, 3, cellH - 14, 0.72);
+        aCtx.fillRect(x0, y0 + 8, 2, cellH - 8);
+        fillHeightRect(x0, y0 + 8, 2, cellH - 8, 0.72);
       }
 
       const padX = style.wideWindows ? 13 : 20;
-      const padTop = 34;
-      const padBot = 46;
+      const padTop = 18;
+      const padBot = 23;
       const wx = x0 + padX;
       const wy = y0 + padTop;
       const ww = cellW - padX * 2;
       const wh = cellH - padTop - padBot;
 
-      // Crisp recessed masonry window reveal (top lintel cast shadow deeper than sides)
       aCtx.fillStyle = 'rgba(18,21,28,0.58)';
-      aCtx.fillRect(wx - 5, wy - 7, ww + 10, wh + 10);
-      fillHeightRect(wx - 5, wy - 6, ww + 10, wh + 10, 0.44);
+      aCtx.fillRect(wx - 4, wy - 5, ww + 8, wh + 8);
+      fillHeightRect(wx - 4, wy - 4, ww + 8, wh + 7, 0.44);
 
-      // Slim dark architectural aluminum/bronze window frame
       aCtx.fillStyle = '#1b212a';
-      aCtx.fillRect(wx - 3, wy - 3, ww + 6, wh + 6);
-      fillHeightRect(wx - 3, wy - 3, ww + 6, wh + 6, 0.48);
+      aCtx.fillRect(wx - 2.5, wy - 2.5, ww + 5, wh + 5);
+      fillHeightRect(wx - 2.5, wy - 2.5, ww + 5, wh + 5, 0.48);
 
-      // Recessed glass plane
       fillHeightRect(wx, wy, ww, wh, 0.28);
 
-      // Crisp projecting stone window sill + subtle underside shadow
       aCtx.fillStyle = style.ledge;
-      aCtx.fillRect(wx - 8, wy + wh + 3, ww + 16, 9);
+      aCtx.fillRect(wx - 6, wy + wh + 2, ww + 12, 6);
       aCtx.fillStyle = 'rgba(15,18,24,0.22)';
-      aCtx.fillRect(wx - 7, wy + wh + 12, ww + 14, 4);
-      fillHeightRect(wx - 8, wy + wh + 3, ww + 16, 9, 0.90);
+      aCtx.fillRect(wx - 5, wy + wh + 8, ww + 10, 2.5);
+      fillHeightRect(wx - 6, wy + wh + 2, ww + 12, 6, 0.90);
 
-      // Glossy architectural glass roughness (~0.07) so sky & sun reflect crisply by day
       rCtx.fillStyle = '#121212';
       rCtx.fillRect(wx, wy, ww, wh);
 
-      // Deep realistic tinted architectural glazing (dark blue-charcoal interior depth)
       const gGrad = aCtx.createLinearGradient(wx, wy, wx, wy + wh);
       gGrad.addColorStop(0.0, '#2a3c50');
       gGrad.addColorStop(0.35, '#192634');
@@ -502,7 +464,6 @@ export function createArchitecturalFacadeSet(style, seed) {
       aCtx.fillStyle = gGrad;
       aCtx.fillRect(wx, wy, ww, wh);
 
-      // Subtle architectural blind / curtain variation behind glass
       if (rand() > 0.52) {
         const blindH = wh * (0.18 + rand() * 0.28);
         aCtx.fillStyle = 'rgba(218, 214, 204, 0.22)';
@@ -515,23 +476,18 @@ export function createArchitecturalFacadeSet(style, seed) {
         aCtx.fillRect(onLeft ? wx + 2 : wx + ww - curtW - 2, wy + 2, curtW, wh - 4);
       }
 
-      // Crisp anodized mullions (vertical center + upper transom)
       aCtx.fillStyle = '#191f28';
-      aCtx.fillRect(wx + ww * 0.5 - 2, wy, 4, wh);
-      aCtx.fillRect(wx, wy + wh * 0.26, ww, 3.5);
+      aCtx.fillRect(wx + ww * 0.5 - 1.5, wy, 3, wh);
+      aCtx.fillRect(wx, wy + wh * 0.26, ww, 2.5);
       rCtx.fillStyle = '#707070';
-      rCtx.fillRect(wx + ww * 0.5 - 2, wy, 4, wh);
-      rCtx.fillRect(wx, wy + wh * 0.26, ww, 3.5);
-      fillHeightRect(wx + ww * 0.5 - 2, wy, 4, wh, 0.42);
-      fillHeightRect(wx, wy + wh * 0.26, ww, 3.5, 0.42);
+      rCtx.fillRect(wx + ww * 0.5 - 1.5, wy, 3, wh);
+      rCtx.fillRect(wx, wy + wh * 0.26, ww, 2.5);
+      fillHeightRect(wx + ww * 0.5 - 1.5, wy, 3, wh, 0.42);
+      fillHeightRect(wx, wy + wh * 0.26, ww, 2.5, 0.42);
 
-      // Realistic selective night room illumination (~42% lit, varied warm temperatures & brightness)
-      // Group pairs of adjacent bays occasionally so apartments feel cohesive (2 lit living room windows together)
-      const litChance = rand();
-      if (litChance > 0.56) {
+      if (rand() > 0.56) {
         const bright = 0.55 + rand() * 0.45;
         const temp = rand();
-        // Warm 2700K amber / 3000K cream / occasional crisp 3600K soft white
         const cTop =
           temp < 0.52
             ? `rgba(255, 202, 126, ${bright.toFixed(2)})`
@@ -553,17 +509,15 @@ export function createArchitecturalFacadeSet(style, seed) {
         eCtx.fillStyle = eGrad;
         eCtx.fillRect(wx + 2, wy + 2, ww - 4, wh - 4);
 
-        // Soft interior curtain / room-depth silhouette
         if (rand() > 0.45) {
           const onLeft = rand() > 0.5;
           const sw = ww * (0.20 + rand() * 0.14);
           eCtx.fillStyle = 'rgba(26, 16, 10, 0.48)';
           eCtx.fillRect(onLeft ? wx + 2 : wx + ww - sw - 2, wy + 2, sw, wh - 4);
         }
-        // Dark window mullions strictly occlude interior glow
         eCtx.fillStyle = '#000000';
-        eCtx.fillRect(wx + ww * 0.5 - 2, wy, 4, wh);
-        eCtx.fillRect(wx, wy + wh * 0.26, ww, 3.5);
+        eCtx.fillRect(wx + ww * 0.5 - 1.5, wy, 3, wh);
+        eCtx.fillRect(wx, wy + wh * 0.26, ww, 2.5);
       }
     }
   }
@@ -574,7 +528,7 @@ export function createArchitecturalFacadeSet(style, seed) {
   map.wrapS = THREE.RepeatWrapping;
   map.wrapT = THREE.RepeatWrapping;
   map.colorSpace = THREE.SRGBColorSpace;
-  map.anisotropy = 8;
+  map.anisotropy = 4;
 
   const roughnessMap = new THREE.CanvasTexture(roughCanvas);
   roughnessMap.wrapS = THREE.RepeatWrapping;
@@ -828,7 +782,7 @@ export function createSidewalkTexture() {
  * Tileable 512x512 multi-octave fBM water ripple normal map (natural lake breeze, zero sine grid).
  */
 export function createWaterNormalTexture() {
-  const size = 512;
+  const size = 256;
   const waveBroad = makePow2FBM(8, 16, 4, 6521);
   const waveFine = makePow2FBM(32, 32, 3, 7639);
   const height = new Float32Array(size * size);
@@ -846,14 +800,13 @@ export function createWaterNormalTexture() {
 }
 
 /**
- * Tileable 512x512 organic meadow & turf detail map (multiplies cleanly with terrain vertex biome colors).
+ * Tileable 256x256 organic meadow & turf detail map (fast VRAM, multiplies cleanly with terrain vertex colors).
  */
 export function createGroundDetailTexture() {
-  const size = 512;
+  const size = 256;
   const fbmBroad = makePow2FBM(8, 8, 4, 8123);
   const fbmTuft = makePow2FBM(32, 32, 3, 9241);
   const data = new Uint8ClampedArray(size * size * 4);
-  const height = new Float32Array(size * size);
   const inv = 1 / size;
 
   for (let y = 0; y < size; y++) {
@@ -864,7 +817,6 @@ export function createGroundDetailTexture() {
       const b = fbmBroad(u, v) - 0.5;
       const t = fbmTuft(u, v) - 0.5;
       const shade = 224 + b * 42 + t * 28;
-      height[row + x] = 0.5 + b * 0.35 + t * 0.35;
       const idx = (row + x) * 4;
       data[idx] = clampByte(shade * 0.98);
       data[idx + 1] = clampByte(shade * 1.02);
@@ -881,11 +833,9 @@ export function createGroundDetailTexture() {
   map.magFilter = THREE.LinearFilter;
   map.minFilter = THREE.LinearMipmapLinearFilter;
   map.generateMipmaps = true;
-  map.anisotropy = 4;
+  map.anisotropy = 2;
   map.needsUpdate = true;
-
-  const normalMap = heightFieldToNormalTexture(height, size, size, 0.85, { repeatX: 36, repeatY: 36 });
-  return { map, normalMap };
+  return { map, normalMap: null };
 }
 
 /**

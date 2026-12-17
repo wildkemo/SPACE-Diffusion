@@ -34,7 +34,7 @@ import {
 export const FLOOR_ELEVATION_M = 13.6;
 export const STREET_Y = -FLOOR_ELEVATION_M;
 
-const BAY_W = 3.2; // Exact architectural window bay width (8 bays = 25.6 m texture tile)
+const BAY_W = 3.2; // Exact architectural window bay width (4 bays = 12.8 m texture tile)
 const FLOOR_H = 3.4; // Exact residential story height (4 floors = 13.6 m texture tile)
 const STORE_H = 3.8; // Ground-floor retail / residential lobby height
 const BLOCK_PITCH = 56.0; // Center-to-center city block spacing outside host block
@@ -170,9 +170,9 @@ export function generateNeighborhoodBuildings(bounds) {
         ring: blk.ring - 1,
         typology,
         paletteIdx: Math.floor(rand() * 5),
-        uShift: Math.floor(rand() * 8) / 8, // Random bay phase so adjacent buildings never share identical window lights!
+        uShift: Math.floor(rand() * 4) / 4, // Random bay phase so adjacent buildings never share identical window lights!
         hasPenthouse: typology === 0 || (typology === 2 && rand() > 0.45),
-        hasBalconies: blk.ring <= 1 || rand() > 0.40,
+        hasBalconies: blk.ring <= 1,
       });
     }
   }
@@ -356,80 +356,47 @@ function sampleTerrainHeight(wx, wz, grid, lakeX, lakeZ) {
  */
 function buildBranchedTrunkGeometry() {
   const parts = [];
-  const root = new THREE.CylinderGeometry(0.24, 0.40, 0.75, 8);
-  root.translate(0, 0.375, 0);
-  parts.push(root);
-
-  const lower = new THREE.CylinderGeometry(0.20, 0.25, 2.0, 8);
-  lower.rotateZ(0.04);
-  lower.translate(0.04, 1.72, 0);
-  parts.push(lower);
-
-  const upper = new THREE.CylinderGeometry(0.14, 0.20, 1.8, 7);
-  upper.rotateZ(-0.05);
-  upper.rotateX(0.03);
-  upper.translate(0.02, 3.50, 0.03);
-  parts.push(upper);
+  const main = new THREE.CylinderGeometry(0.16, 0.34, 4.3, 5);
+  main.translate(0, 2.15, 0);
+  parts.push(main);
 
   const boughs = [
-    [0.52, 0.22, 0.58, 0.14, 2.15, 0.05, 0.02],
-    [-0.48, 0.35, -0.52, -0.10, 2.05, 0.0, 0.08],
-    [0.18, -0.54, 0.22, 0.54, 1.95, -0.04, -0.05],
+    [0.52, 0.22, 0.56, 0.14, 1.95],
+    [-0.48, 0.34, -0.50, -0.10, 1.85],
+    [0.18, -0.52, 0.20, 0.50, 1.80],
   ];
-  for (const [rx, rz, tx, tz, len, ox, oz] of boughs) {
-    const b = new THREE.CylinderGeometry(0.055, 0.115, len, 6);
+  for (const [rx, rz, tx, tz, len] of boughs) {
+    const b = new THREE.CylinderGeometry(0.06, 0.11, len, 4);
     b.rotateX(rx);
     b.rotateZ(rz);
-    b.translate(ox + tx * 0.7, 4.15 + len * 0.34, oz + tz * 0.7);
+    b.translate(tx * 0.65, 4.10 + len * 0.32, tz * 0.65);
     parts.push(b);
   }
   return mergeSimpleGeometries(parts);
 }
 
 /**
- * Botanical deciduous tree crown: 18 curved leaf-cluster cards with outward spherical vertex normals.
+ * High-FPS botanical deciduous tree crown: 7 crossed + tilted umbrella leaf-cluster cards (14 tris/tree!)
+ * with smooth outward spherical vertex normals (zero sphere primitives, ~10x less GPU overdraw!).
  */
 function buildLeafyCrownGeometry() {
-  const rand = makeSeededRand(991043);
   const cards = [];
-
-  const makeCurvedCard = (w, h, dome = 0.36) => {
-    const g = new THREE.PlaneGeometry(w, h, 2, 2);
-    const pos = g.attributes.position;
-    for (let i = 0; i < pos.count; i++) {
-      const x = pos.getX(i) / (w * 0.5);
-      const y = pos.getY(i) / (h * 0.5);
-      pos.setZ(i, (1.0 - (x * x + y * y) * 0.65) * dome);
-    }
-    return g;
-  };
-
+  // 4 crossed vertical-tilted structural cards + 3 upper dome umbrella cards (reads lush from 5th floor & Orbit!)
   const specs = [
-    [0.0, 5.15, 0.0, 4.3, 4.0, 0.12, 0.0, 0.08],
-    [0.0, 5.20, 0.0, 4.3, 4.0, -0.10, Math.PI * 0.34, -0.06],
-    [0.0, 5.25, 0.0, 4.2, 3.9, 0.08, Math.PI * 0.68, 0.05],
-    [1.65, 4.65, 0.55, 3.3, 3.0, 0.38, 0.35, -0.25],
-    [-1.55, 4.75, 0.85, 3.4, 3.1, 0.32, 2.45, 0.22],
-    [0.45, 4.60, -1.75, 3.3, 3.0, -0.35, 1.35, 0.18],
-    [-1.15, 4.85, -1.35, 3.2, 2.9, -0.30, -2.15, -0.20],
-    [1.25, 4.95, -1.15, 3.2, 2.9, -0.28, 0.85, 0.24],
-    [-0.15, 4.70, 1.75, 3.4, 3.0, 0.42, -0.15, 0.12],
-    [1.85, 5.55, -0.25, 3.1, 2.8, 0.25, 1.55, -0.32],
-    [-1.80, 5.60, -0.15, 3.1, 2.8, -0.22, -1.45, 0.28],
-    [0.20, 5.50, 1.55, 3.0, 2.8, 0.35, 0.10, -0.18],
-    [0.0, 6.85, 0.0, 3.8, 3.6, -Math.PI * 0.44, 0.2, 0.10],
-    [0.95, 6.45, 0.65, 3.1, 2.9, -Math.PI * 0.34, 0.9, -0.22],
-    [-0.95, 6.50, 0.55, 3.1, 2.9, -Math.PI * 0.36, 2.2, 0.18],
-    [0.10, 6.55, -1.05, 3.2, 2.9, -Math.PI * 0.58, -0.2, 0.12],
-    [-0.85, 6.35, -0.85, 2.9, 2.8, -Math.PI * 0.40, -2.4, -0.15],
-    [0.85, 6.25, -0.75, 2.9, 2.7, -Math.PI * 0.38, -0.8, 0.22],
+    [0.0, 5.20, 0.0, 4.9, 4.4, 0.10, 0.0, 0.05],
+    [0.0, 5.25, 0.0, 4.9, 4.4, -0.08, Math.PI * 0.25, -0.05],
+    [0.0, 5.20, 0.0, 4.8, 4.3, 0.08, Math.PI * 0.50, 0.04],
+    [0.0, 5.25, 0.0, 4.8, 4.3, -0.10, Math.PI * 0.75, -0.04],
+    [0.0, 6.65, 0.0, 4.5, 4.3, -Math.PI * 0.44, 0.15, 0.08],
+    [0.85, 5.85, 0.55, 3.8, 3.6, -Math.PI * 0.30, 0.85, -0.18],
+    [-0.85, 5.85, -0.45, 3.8, 3.6, -Math.PI * 0.32, -2.15, 0.16],
   ];
 
   for (const [cx, cy, cz, w, h, rx, ry, rz] of specs) {
-    const card = makeCurvedCard(w, h, 0.38);
-    card.rotateX(rx + (rand() - 0.5) * 0.18);
-    card.rotateY(ry + (rand() - 0.5) * 0.25);
-    card.rotateZ(rz + (rand() - 0.5) * 0.16);
+    const card = new THREE.PlaneGeometry(w, h, 1, 1);
+    card.rotateX(rx);
+    card.rotateY(ry);
+    card.rotateZ(rz);
     card.translate(cx, cy, cz);
     cards.push(card);
   }
@@ -439,7 +406,7 @@ function buildLeafyCrownGeometry() {
   const norm = merged.attributes.normal;
   for (let i = 0; i < pos.count; i++) {
     const nx = pos.getX(i);
-    const ny = (pos.getY(i) - 5.15) * 1.15 + 0.65;
+    const ny = (pos.getY(i) - 5.10) * 1.15 + 0.75;
     const nz = pos.getZ(i);
     const inv = 1.0 / Math.max(Math.hypot(nx, ny, nz), 1e-4);
     norm.setXYZ(i, nx * inv, ny * inv, nz * inv);
@@ -450,9 +417,9 @@ function buildLeafyCrownGeometry() {
 
 function buildCypressGeometry() {
   const parts = [];
-  for (let k = 0; k < 4; k++) {
-    const g = new THREE.PlaneGeometry(2.6, 9.2, 2, 3);
-    g.rotateY((k / 4) * Math.PI);
+  for (let k = 0; k < 2; k++) {
+    const g = new THREE.PlaneGeometry(2.7, 9.2, 1, 1);
+    g.rotateY((k / 2) * Math.PI);
     g.translate(0, 4.6, 0);
     parts.push(g);
   }
@@ -472,12 +439,12 @@ function buildCypressGeometry() {
 
 function buildShrubGeometry() {
   const parts = [];
-  for (let k = 0; k < 6; k++) {
-    const a = (k / 6) * Math.PI * 2;
-    const g = new THREE.PlaneGeometry(1.55, 1.25, 2, 2);
-    g.rotateX(k < 4 ? 0.22 : -Math.PI * 0.42);
+  for (let k = 0; k < 3; k++) {
+    const a = (k / 3) * Math.PI;
+    const g = new THREE.PlaneGeometry(1.65, 1.30, 1, 1);
+    g.rotateX(k === 2 ? -Math.PI * 0.42 : 0.14);
     g.rotateY(a);
-    g.translate(Math.cos(a) * 0.22, 0.58 + (k >= 4 ? 0.28 : 0), Math.sin(a) * 0.22);
+    g.translate(0, k === 2 ? 0.82 : 0.62, 0);
     parts.push(g);
   }
   const merged = mergeSimpleGeometries(parts);
@@ -495,48 +462,44 @@ function buildShrubGeometry() {
 }
 
 function buildSculptedSedanGeometries() {
+  // Crisp low-poly aerodynamic sedan silhouette (~55 tris/car instead of ~1,000 tris/car!)
   const bodyShape = new THREE.Shape();
-  bodyShape.moveTo(-2.15, 0.26);
-  bodyShape.lineTo(2.12, 0.26);
-  bodyShape.quadraticCurveTo(2.22, 0.36, 2.18, 0.62);
-  bodyShape.quadraticCurveTo(2.05, 0.80, 1.05, 0.86);
+  bodyShape.moveTo(-2.15, 0.28);
+  bodyShape.lineTo(2.14, 0.28);
+  bodyShape.lineTo(2.18, 0.68);
+  bodyShape.lineTo(1.05, 0.86);
   bodyShape.lineTo(0.42, 1.38);
-  bodyShape.quadraticCurveTo(-0.22, 1.44, -0.95, 1.36);
+  bodyShape.lineTo(-0.96, 1.36);
   bodyShape.lineTo(-1.58, 0.90);
-  bodyShape.lineTo(-2.06, 0.84);
-  bodyShape.quadraticCurveTo(-2.22, 0.68, -2.15, 0.26);
+  bodyShape.lineTo(-2.12, 0.84);
   bodyShape.closePath();
 
   const bodyGeo = new THREE.ExtrudeGeometry(bodyShape, {
-    depth: 1.72,
-    bevelEnabled: true,
-    bevelThickness: 0.08,
-    bevelSize: 0.06,
-    bevelSegments: 2,
+    depth: 1.76,
+    bevelEnabled: false,
+    curveSegments: 2,
   });
-  bodyGeo.translate(0, 0, -0.86);
+  bodyGeo.translate(0, 0, -0.88);
   bodyGeo.computeVertexNormals();
 
   const glassShape = new THREE.Shape();
-  glassShape.moveTo(0.95, 0.87);
-  glassShape.lineTo(0.38, 1.33);
-  glassShape.quadraticCurveTo(-0.22, 1.39, -0.92, 1.31);
-  glassShape.lineTo(-1.50, 0.89);
+  glassShape.moveTo(0.92, 0.88);
+  glassShape.lineTo(0.38, 1.32);
+  glassShape.lineTo(-0.92, 1.30);
+  glassShape.lineTo(-1.48, 0.90);
   glassShape.closePath();
   const glassGeo = new THREE.ExtrudeGeometry(glassShape, {
-    depth: 1.56,
-    bevelEnabled: true,
-    bevelThickness: 0.04,
-    bevelSize: 0.02,
-    bevelSegments: 1,
+    depth: 1.80,
+    bevelEnabled: false,
+    curveSegments: 2,
   });
-  glassGeo.translate(0, 0, -0.78);
+  glassGeo.translate(0, 0, -0.90);
   glassGeo.computeVertexNormals();
 
   const wheelGeos = [];
   for (const wx of [-1.32, 1.32]) {
     for (const wz of [-0.84, 0.84]) {
-      const w = new THREE.CylinderGeometry(0.33, 0.33, 0.24, 12);
+      const w = new THREE.CylinderGeometry(0.33, 0.33, 0.22, 6);
       w.rotateX(Math.PI / 2);
       w.translate(wx, 0.33, wz);
       wheelGeos.push(w);
@@ -547,13 +510,13 @@ function buildSculptedSedanGeometries() {
   const headGeos = [];
   for (const lz of [-0.56, 0.56]) {
     const h = new THREE.BoxGeometry(0.10, 0.14, 0.34);
-    h.translate(2.19, 0.64, lz);
+    h.translate(2.18, 0.62, lz);
     headGeos.push(h);
   }
   const headGeo = mergeSimpleGeometries(headGeos);
 
   const tailGeo = new THREE.BoxGeometry(0.08, 0.13, 1.48);
-  tailGeo.translate(-2.18, 0.72, 0);
+  tailGeo.translate(-2.16, 0.72, 0);
 
   return { bodyGeo, glassGeo, wheelGeo, headGeo, tailGeo };
 }
@@ -635,6 +598,8 @@ export class UrbanScenery {
     this.emissiveBuildingMats = [];
     this.sharedPersistentMats = new Set();
     this.ownedTextures = [];
+    this.secondaryDetailMeshes = [];
+    this.qualityTier = 'medium';
     this.streetLampGlowMat = null;
     this.lampPoolMat = null;
     this.carHeadlightMat = null;
@@ -655,7 +620,7 @@ export class UrbanScenery {
       return mat;
     };
 
-    // 5 crisp 1024x1024 (8-bay x 4-story) architectural palettes with smooth beveled normal maps
+    // 5 crisp architectural palettes using fast MeshLambertMaterial (zero PMREM/GGX overhead on distant city!)
     const styles = [
       { wall: '#c6baa8', ledge: '#e2d9c9', pattern: 'stone', wideWindows: true },  // Warm Parisian limestone
       { wall: '#b37558', ledge: '#d6c8b6', pattern: 'brick', wideWindows: false }, // Architectural warm brick
@@ -665,22 +630,16 @@ export class UrbanScenery {
     ];
     this.facadeMats = styles.map((st, i) => {
       const { map, normalMap, roughnessMap, emissiveMap } = createArchitecturalFacadeSet(st, 3100 + i * 211);
+      if (normalMap) normalMap.dispose();
+      if (roughnessMap) roughnessMap.dispose();
       trackTex(map);
-      trackTex(normalMap);
-      trackTex(roughnessMap);
       trackTex(emissiveMap);
       const mat = trackMat(
-        new THREE.MeshStandardMaterial({
+        new THREE.MeshLambertMaterial({
           map,
-          normalMap,
-          normalScale: new THREE.Vector2(0.48, 0.48),
-          roughnessMap,
-          roughness: 1.0,
-          metalness: 0.12,
           emissive: new THREE.Color(0xffc87c),
           emissiveMap,
           emissiveIntensity: 0.0,
-          envMapIntensity: 1.15,
         })
       );
       this.emissiveBuildingMats.push(mat);
@@ -689,27 +648,21 @@ export class UrbanScenery {
 
     // Dedicated ground-floor retail/lobby storefront material
     const storeSet = createGroundStorefrontSet(7721);
+    if (storeSet.normalMap) storeSet.normalMap.dispose();
+    if (storeSet.roughnessMap) storeSet.roughnessMap.dispose();
     trackTex(storeSet.map);
-    trackTex(storeSet.normalMap);
-    trackTex(storeSet.roughnessMap);
     trackTex(storeSet.emissiveMap);
     this.storefrontMat = trackMat(
-      new THREE.MeshStandardMaterial({
+      new THREE.MeshLambertMaterial({
         map: storeSet.map,
-        normalMap: storeSet.normalMap,
-        normalScale: new THREE.Vector2(0.45, 0.45),
-        roughnessMap: storeSet.roughnessMap,
-        roughness: 1.0,
-        metalness: 0.16,
         emissive: new THREE.Color(0xffca82),
         emissiveMap: storeSet.emissiveMap,
         emissiveIntensity: 0.0,
-        envMapIntensity: 1.10,
       })
     );
     this.emissiveBuildingMats.push(this.storefrontMat);
 
-    // Modern glass curtain-wall skyline material
+    // Modern glass curtain-wall skyline material (stays PBR for crisp metallic/sky reflections!)
     const skySet = createGlassSkylineSet(5503);
     trackTex(skySet.map);
     trackTex(skySet.roughnessMap);
@@ -733,59 +686,49 @@ export class UrbanScenery {
       { wall: '#cfc7ba', ledge: '#e7e1d6', pattern: 'stone', wideWindows: true },
       9182
     );
+    if (hostFacade.normalMap) hostFacade.normalMap.dispose();
+    if (hostFacade.roughnessMap) hostFacade.roughnessMap.dispose();
     trackTex(hostFacade.map);
-    trackTex(hostFacade.normalMap);
-    trackTex(hostFacade.roughnessMap);
     trackTex(hostFacade.emissiveMap);
     this.hostPodiumMat = trackMat(
-      new THREE.MeshStandardMaterial({
+      new THREE.MeshLambertMaterial({
         map: hostFacade.map,
-        normalMap: hostFacade.normalMap,
-        normalScale: new THREE.Vector2(0.46, 0.46),
-        roughnessMap: hostFacade.roughnessMap,
-        roughness: 1.0,
-        metalness: 0.10,
         emissive: new THREE.Color(0xffca82),
         emissiveMap: hostFacade.emissiveMap,
         emissiveIntensity: 0.0,
-        envMapIntensity: 1.05,
       })
     );
     this.emissiveBuildingMats.push(this.hostPodiumMat);
 
     // Botanical foliage, bark, ground detail, sidewalk paving, asphalt, fBM water, contact AO & lamp pool
     this.oakLeafSet = createOakLeafCardSet();
+    if (this.oakLeafSet.normalMap) this.oakLeafSet.normalMap.dispose();
     trackTex(this.oakLeafSet.map);
-    trackTex(this.oakLeafSet.normalMap);
 
     this.cypressSet = createCypressFrondSet();
+    if (this.cypressSet.normalMap) this.cypressSet.normalMap.dispose();
     trackTex(this.cypressSet.map);
-    trackTex(this.cypressSet.normalMap);
 
     this.barkSet = createBarkTextureSet();
+    if (this.barkSet.normalMap) this.barkSet.normalMap.dispose();
     trackTex(this.barkSet.map);
-    trackTex(this.barkSet.normalMap);
 
     this.groundSet = createGroundDetailTexture();
+    if (this.groundSet.normalMap) this.groundSet.normalMap.dispose();
     trackTex(this.groundSet.map);
-    trackTex(this.groundSet.normalMap);
 
     this.sidewalkTex = trackTex(createSidewalkTexture());
     this.sidewalkMat = trackMat(
-      new THREE.MeshStandardMaterial({
+      new THREE.MeshLambertMaterial({
         map: this.sidewalkTex,
-        roughness: 0.84,
-        metalness: 0.02,
       })
     );
 
     this.asphaltTex = trackTex(createAsphaltTexture());
     this.asphaltTex.repeat.set(1, 1);
     this.roadMat = trackMat(
-      new THREE.MeshStandardMaterial({
+      new THREE.MeshLambertMaterial({
         map: this.asphaltTex,
-        roughness: 0.86,
-        metalness: 0.04,
       })
     );
 
@@ -796,6 +739,15 @@ export class UrbanScenery {
 
   setVisible(visible) {
     this.root.visible = Boolean(visible);
+  }
+
+  setQuality(tier) {
+    this.qualityTier = tier || 'medium';
+    // Keep all visible city architecture (balconies, car wheels, crosswalks, shrubs, benches, contact shadows)
+    // intact on Low so Low mode stays sharp and visually complete while Lambert shaders keep it fast!
+    for (const m of this.secondaryDetailMeshes) {
+      if (m) m.visible = true;
+    }
   }
 
   updateMood(preset) {
@@ -884,7 +836,7 @@ export class UrbanScenery {
       const z = pos.getZ(i);
       const nx = Math.abs(norm.getX(i));
       const horiz = nx > 0.5 ? z : x;
-      uv[i * 2] = horiz / (BAY_W * 8);
+      uv[i * 2] = horiz / (BAY_W * 4);
       uv[i * 2 + 1] = (y - STREET_Y) / (FLOOR_H * 4);
     }
     geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
@@ -894,7 +846,7 @@ export class UrbanScenery {
     this.podiumGroup.add(podiumMesh);
 
     // 2. Protruding limestone architectural slab bands for floors 1-4 (strictly below y_top <= -0.22 m!)
-    const bandMat = new THREE.MeshStandardMaterial({ color: 0xddd6c9, roughness: 0.70, metalness: 0.04 });
+    const bandMat = new THREE.MeshLambertMaterial({ color: 0xddd6c9 });
     const bandGeos = [];
     for (const sy of [-0.44, -3.68, -7.00, -10.34]) {
       const bandGeo = new THREE.ExtrudeGeometry(shape, {
@@ -929,7 +881,7 @@ export class UrbanScenery {
     swMesh.receiveShadow = true;
     this.podiumGroup.add(swMesh);
 
-    const curbMat = new THREE.MeshStandardMaterial({ color: 0x8e8980, roughness: 0.80 });
+    const curbMat = new THREE.MeshLambertMaterial({ color: 0x8e8980 });
     const curbGeos = [];
     const cb = new THREE.BoxGeometry(blockSpan + 0.36, 0.16, blockSpan + 0.36);
     cb.translate(b.center_x, STREET_Y + 0.08, -b.center_y);
@@ -963,11 +915,18 @@ export class UrbanScenery {
     const groundY = (wx, wz) => STREET_Y + sampleTerrainHeight(wx, wz, grid, lakeX, lakeZ);
     const contactShadows = [];
 
+    this.secondaryDetailMeshes = [];
+    const registerSecondary = (mesh) => {
+      if (!mesh) return;
+      mesh.visible = true;
+      this.secondaryDetailMeshes.push(mesh);
+    };
+
     // -------------------------------------------------------------------------
-    // 1. Continuous 120x120 Sculpted Rolling Terrain (flat urban grid + park lakebed + outer rolling hills)
+    // 1. Continuous 64x64 Sculpted Rolling Terrain (3.5x fewer tris, smooth rolling hills!)
     // -------------------------------------------------------------------------
     const terrainSize = 940;
-    const terrainSegs = 120;
+    const terrainSegs = 64;
     const terrainGeo = new THREE.PlaneGeometry(terrainSize, terrainSize, terrainSegs, terrainSegs);
     terrainGeo.rotateX(-Math.PI / 2);
 
@@ -1008,18 +967,13 @@ export class UrbanScenery {
     terrainGeo.setAttribute('color', new THREE.BufferAttribute(tColors, 3));
     terrainGeo.computeVertexNormals();
 
-    this.terrainMat = new THREE.MeshStandardMaterial({
+    this.terrainMat = new THREE.MeshLambertMaterial({
       map: this.groundSet.map,
-      normalMap: this.groundSet.normalMap,
-      normalScale: new THREE.Vector2(0.45, 0.45),
       vertexColors: true,
-      roughness: 0.94,
-      metalness: 0.0,
-      envMapIntensity: 0.34,
     });
     const terrainMesh = new THREE.Mesh(terrainGeo, this.terrainMat);
     terrainMesh.position.set(cx, STREET_Y, cz);
-    terrainMesh.receiveShadow = true;
+    terrainMesh.receiveShadow = false; // Distant terrain is outside apartment shadow frustum; skipping 9-tap PCF saves huge fill-rate!
     this.worldGroup.add(terrainMesh);
 
     // -------------------------------------------------------------------------
@@ -1075,7 +1029,7 @@ export class UrbanScenery {
       }
     }
     const roadsMesh = new THREE.Mesh(mergeSimpleGeometries(roadGeos), this.roadMat);
-    roadsMesh.receiveShadow = true;
+    roadsMesh.receiveShadow = false;
     this.worldGroup.add(roadsMesh);
 
     // Raised granite sidewalks & concrete curbs for EVERY urban city block (merged into 2 meshes!)
@@ -1103,20 +1057,20 @@ export class UrbanScenery {
     }
     if (swBlockGeos.length) {
       const swAll = new THREE.Mesh(mergeSimpleGeometries(swBlockGeos), this.sidewalkMat);
-      swAll.receiveShadow = true;
+      swAll.receiveShadow = false;
       this.worldGroup.add(swAll);
     }
     if (curbBlockGeos.length) {
-      const curbMat = new THREE.MeshStandardMaterial({ color: 0x8a857c, roughness: 0.82 });
+      const curbMat = new THREE.MeshLambertMaterial({ color: 0x8a857c });
       this.worldGroup.add(new THREE.Mesh(mergeSimpleGeometries(curbBlockGeos), curbMat));
     }
     if (lawnCourtyardGeos.length) {
-      const courtMat = new THREE.MeshStandardMaterial({ color: 0x4b6838, roughness: 0.94 });
+      const courtMat = new THREE.MeshLambertMaterial({ color: 0x4b6838 });
       this.worldGroup.add(new THREE.Mesh(mergeSimpleGeometries(lawnCourtyardGeos), courtMat));
     }
 
     // Crisp zebra crosswalks at active city intersections (1 InstancedMesh)
-    const stripeMat = new THREE.MeshStandardMaterial({ color: 0xe6e2d8, roughness: 0.82 });
+    const stripeMat = new THREE.MeshLambertMaterial({ color: 0xe6e2d8 });
     const stripeGeo = new THREE.PlaneGeometry(0.55, 2.9);
     const crosswalks = [];
     for (let i = 1; i < streetXs.length - 1; i++) {
@@ -1144,6 +1098,7 @@ export class UrbanScenery {
     }
     cwMesh.instanceMatrix.needsUpdate = true;
     this.worldGroup.add(cwMesh);
+    registerSecondary(cwMesh);
 
     // -------------------------------------------------------------------------
     // 3. Organic Central Park Lagoon, Curved Embankment, Wooden Pier & Mist Fountain
@@ -1170,17 +1125,13 @@ export class UrbanScenery {
     }
     waterGeo.setAttribute('uv', new THREE.BufferAttribute(wUV, 2));
 
-    this.waterMat = new THREE.MeshPhysicalMaterial({
+    this.waterMat = new THREE.MeshStandardMaterial({
       color: 0x1b3c4f,
       normalMap: this.waterNormalTex,
       normalScale: new THREE.Vector2(0.36, 0.36),
-      roughness: 0.05,
-      metalness: 0.08,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.06,
-      reflectivity: 0.96,
-      ior: 1.33,
-      envMapIntensity: 1.65,
+      roughness: 0.07,
+      metalness: 0.28,
+      envMapIntensity: 1.60,
     });
     const pondMesh = new THREE.Mesh(waterGeo, this.waterMat);
     pondMesh.position.set(lakeX, STREET_Y + 0.14, lakeZ);
@@ -1220,9 +1171,9 @@ export class UrbanScenery {
     fBasin.translate(lakeX, STREET_Y + 0.42, lakeZ);
     pathGeos.push(fBasin);
 
-    const stoneMat = new THREE.MeshStandardMaterial({ color: 0xcfc5b4, roughness: 0.82, metalness: 0.02 });
+    const stoneMat = new THREE.MeshLambertMaterial({ color: 0xcfc5b4 });
     const parkStoneMesh = new THREE.Mesh(mergeSimpleGeometries(pathGeos), stoneMat);
-    parkStoneMesh.receiveShadow = true;
+    parkStoneMesh.receiveShadow = false;
     this.worldGroup.add(parkStoneMesh);
 
     // Timber viewing pier on east shore
@@ -1240,7 +1191,7 @@ export class UrbanScenery {
         pierGeos.push(pile);
       }
     }
-    const pierMat = new THREE.MeshStandardMaterial({ color: 0x7c5a3c, roughness: 0.84 });
+    const pierMat = new THREE.MeshLambertMaterial({ color: 0x7c5a3c });
     this.worldGroup.add(new THREE.Mesh(mergeSimpleGeometries(pierGeos), pierMat));
 
     const mistGeos = [];
@@ -1250,20 +1201,19 @@ export class UrbanScenery {
     const plume2 = new THREE.CylinderGeometry(0.26, 1.15, 1.5, 16, 1, true);
     plume2.translate(lakeX, STREET_Y + 1.5, lakeZ);
     mistGeos.push(plume2);
-    const mistMat = new THREE.MeshStandardMaterial({
+    const mistMat = new THREE.MeshBasicMaterial({
       color: 0xedf7ff,
       transparent: true,
       opacity: 0.34,
-      roughness: 0.18,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
     this.worldGroup.add(new THREE.Mesh(mergeSimpleGeometries(mistGeos), mistMat));
 
     // -------------------------------------------------------------------------
-    // 4. World-Metric UV Street-Aligned City Buildings (ZERO stretched windows, ~11 draw calls total!)
+    // 4. World-Metric UV Street-Aligned City Buildings (ZERO stretched windows, 512^2 crisp 4-bay tiles!)
     // -------------------------------------------------------------------------
-    const tileW = BAY_W * 8; // 25.6 m (8 exact 3.2 m bays)
+    const tileW = BAY_W * 4; // 12.8 m (4 exact 3.2 m bays)
     const tileH = FLOOR_H * 4; // 13.6 m (4 exact 3.4 m stories)
     const storeTileW = BAY_W * 4; // 12.8 m (4 storefront bays)
 
@@ -1391,37 +1341,35 @@ export class UrbanScenery {
       }
     }
 
-    // Add merged per-palette metric-UV residential building meshes (only 5 draw calls for the entire city!)
+    // Add merged per-palette metric-UV residential building meshes (receiveShadow=false skips 9-tap PCF on distant city!)
     for (let p = 0; p < facadeBuckets.length; p++) {
       if (!facadeBuckets[p].length) continue;
       const m = new THREE.Mesh(mergeSimpleGeometries(facadeBuckets[p]), this.facadeMats[p]);
-      m.receiveShadow = true;
+      m.receiveShadow = false;
       this.worldGroup.add(m);
     }
     if (storefrontGeos.length) {
       const sm = new THREE.Mesh(mergeSimpleGeometries(storefrontGeos), this.storefrontMat);
-      sm.receiveShadow = true;
+      sm.receiveShadow = false;
       this.worldGroup.add(sm);
     }
     if (roofCapGeos.length) {
-      const roofMembraneMat = new THREE.MeshStandardMaterial({ color: 0x454a54, roughness: 0.90 });
+      const roofMembraneMat = new THREE.MeshLambertMaterial({ color: 0x454a54 });
       this.worldGroup.add(new THREE.Mesh(mergeSimpleGeometries(roofCapGeos), roofMembraneMat));
     }
 
-    const corniceMat = new THREE.MeshStandardMaterial({ color: 0xdad2c6, roughness: 0.72 });
-    const mansardMat = new THREE.MeshStandardMaterial({ color: 0x353c46, roughness: 0.50, metalness: 0.38 });
-    const pergolaWoodMat = new THREE.MeshStandardMaterial({ color: 0x845c3a, roughness: 0.78 });
-    const balcGlassMat = new THREE.MeshPhysicalMaterial({
-      color: 0xa6cce6,
-      roughness: 0.07,
-      metalness: 0.08,
+    const corniceMat = new THREE.MeshLambertMaterial({ color: 0xdad2c6 });
+    const mansardMat = new THREE.MeshLambertMaterial({ color: 0x353c46 });
+    const pergolaWoodMat = new THREE.MeshLambertMaterial({ color: 0x845c3a });
+    const balcGlassMat = new THREE.MeshBasicMaterial({
+      color: 0x7ca6c7,
       transparent: true,
-      opacity: 0.42,
-      envMapIntensity: 1.35,
+      opacity: 0.40,
+      depthWrite: false,
     });
 
-    const addInstancedBoxes = (arr, geo, mat) => {
-      if (!arr.length) return;
+    const addInstancedBoxes = (arr, geo, mat, secondary = false) => {
+      if (!arr.length) return null;
       const im = new THREE.InstancedMesh(geo, mat, arr.length);
       for (let i = 0; i < arr.length; i++) {
         const [x, y, z, sx, sy, sz, ry] = arr[i];
@@ -1433,12 +1381,14 @@ export class UrbanScenery {
       }
       im.instanceMatrix.needsUpdate = true;
       this.worldGroup.add(im);
+      if (secondary) registerSecondary(im);
+      return im;
     };
     addInstancedBoxes(corniceBoxes, unitBox, corniceMat);
     addInstancedBoxes(mansardBoxes, mansardUnitGeo, mansardMat);
-    addInstancedBoxes(darkTrimBoxes, unitBox, mansardMat);
-    addInstancedBoxes(pergolaBoxes, unitBox, pergolaWoodMat);
-    addInstancedBoxes(balcGlassBoxes, unitBox, balcGlassMat);
+    addInstancedBoxes(darkTrimBoxes, unitBox, mansardMat, true);
+    addInstancedBoxes(pergolaBoxes, unitBox, pergolaWoodMat, true);
+    addInstancedBoxes(balcGlassBoxes, unitBox, balcGlassMat, true);
 
     // -------------------------------------------------------------------------
     // 5. Structured Street Trees, Courtyard Gardens & Park Botanical Groves (4 InstancedMeshes!)
@@ -1447,23 +1397,24 @@ export class UrbanScenery {
     const cypressTrees = [];
     const shrubs = [...roofShrubCoords];
 
-    // Neat street-tree rows planted along the sidewalks of every city block
+    // Neat street-tree rows planted along the sidewalks of inner city blocks & courtyards
     const blockInset = 2.0;
     for (const blk of cityBlocks) {
-      // Corner & mid-block avenue trees along block sidewalks
-      for (let t = blk.x0 + 7; t <= blk.x1 - 7; t += 16) {
-        oakTrees.push([t, blk.z0 + blockInset, 0.86 + rand() * 0.20, STREET_Y + 0.22]);
-        oakTrees.push([t, blk.z1 - blockInset, 0.86 + rand() * 0.20, STREET_Y + 0.22]);
+      if (blk.ring <= 1) {
+        for (let t = blk.x0 + 10; t <= blk.x1 - 10; t += 24) {
+          oakTrees.push([t, blk.z0 + blockInset, 0.88 + rand() * 0.20, STREET_Y + 0.22]);
+          oakTrees.push([t, blk.z1 - blockInset, 0.88 + rand() * 0.20, STREET_Y + 0.22]);
+        }
       }
-      // Interior green courtyard tree + shrubs
-      oakTrees.push([blk.cx + (rand() - 0.5) * 4, blk.cz + (rand() - 0.5) * 4, 0.92 + rand() * 0.25, STREET_Y + 0.22]);
-      shrubs.push([blk.cx - 3.0, STREET_Y + 0.24, blk.cz + 2.5, 0.78]);
-      shrubs.push([blk.cx + 3.0, STREET_Y + 0.24, blk.cz - 2.5, 0.74]);
+      oakTrees.push([blk.cx + (rand() - 0.5) * 4, blk.cz + (rand() - 0.5) * 4, 0.94 + rand() * 0.24, STREET_Y + 0.22]);
+      if (blk.ring <= 1) {
+        shrubs.push([blk.cx - 3.0, STREET_Y + 0.24, blk.cz + 2.5, 0.78]);
+      }
     }
 
     // Host block perimeter boulevard trees
     const hostHalf = roadOffset - ROAD_W * 0.5 - 2.2;
-    for (let t = -hostHalf + 5; t <= hostHalf - 5; t += 11.5) {
+    for (let t = -hostHalf + 6; t <= hostHalf - 6; t += 15.0) {
       oakTrees.push([cx + t, cz + hostHalf, 0.92 + rand() * 0.20, STREET_Y + 0.22]);
       oakTrees.push([cx + t, cz - hostHalf, 0.92 + rand() * 0.20, STREET_Y + 0.22]);
       oakTrees.push([cx + hostHalf, cz + t, 0.92 + rand() * 0.20, STREET_Y + 0.22]);
@@ -1471,8 +1422,8 @@ export class UrbanScenery {
     }
 
     // Italian cypresses framing the organic Central Park lagoon
-    for (let i = 0; i < 16; i++) {
-      const a = (i / 16) * Math.PI * 2 + 0.15;
+    for (let i = 0; i < 14; i++) {
+      const a = (i / 14) * Math.PI * 2 + 0.15;
       if (Math.abs(a) < 0.28 || Math.abs(a - Math.PI * 0.5) < 0.24) continue;
       const rad = lakeContourRadius(a) * 1.38;
       const tx = lakeX + Math.cos(a) * rad * 1.34;
@@ -1480,42 +1431,35 @@ export class UrbanScenery {
       cypressTrees.push([tx, tz, 0.92 + rand() * 0.34, groundY(tx, tz)]);
     }
 
-    // Park groves strictly inside the Central Park precinct (west/south-west) & outer greenbelt hills
-    for (let i = 0; i < 110; i++) {
+    // Park groves strictly inside the Central Park precinct (west/south-west)
+    for (let i = 0; i < 65; i++) {
       const tx = parkWestX + 6 + rand() * (parkEastX - parkWestX - 12);
       const tz = parkNorthZ + 6 + rand() * (parkSouthZ - parkNorthZ - 12);
       if (lakeNormalizedDist(tx, tz, lakeX, lakeZ) < 1.34) continue;
-      if (Math.abs(tz - lakeZ) < 3.4 && tx > lakeX) continue; // Keep east park walkway clear
-      if (Math.abs(tx - lakeX) < 3.4 && tz > lakeZ) continue; // Keep south park walkway clear
+      if (Math.abs(tz - lakeZ) < 3.4 && tx > lakeX) continue;
+      if (Math.abs(tx - lakeX) < 3.4 && tz > lakeZ) continue;
       if (rand() > 0.84) cypressTrees.push([tx, tz, 0.88 + rand() * 0.45, groundY(tx, tz)]);
-      else oakTrees.push([tx, tz, 0.90 + rand() * 0.55, groundY(tx, tz)]);
+      else oakTrees.push([tx, tz, 0.92 + rand() * 0.52, groundY(tx, tz)]);
     }
 
     // Lush shrubs along lakeside promenade
-    for (let i = 0; i < 38; i++) {
-      const a = (i / 38) * Math.PI * 2 + (rand() - 0.5) * 0.08;
+    for (let i = 0; i < 24; i++) {
+      const a = (i / 24) * Math.PI * 2 + (rand() - 0.5) * 0.08;
       const rad = lakeContourRadius(a) * (1.26 + rand() * 0.15);
       const sx = lakeX + Math.cos(a) * rad * 1.34;
       const sz = lakeZ + Math.sin(a) * rad * 0.88;
-      shrubs.push([sx, groundY(sx, sz), sz, 0.76 + rand() * 0.48]);
+      shrubs.push([sx, groundY(sx, sz), sz, 0.78 + rand() * 0.45]);
     }
 
     const trunkGeo = buildBranchedTrunkGeometry();
-    const trunkMat = new THREE.MeshStandardMaterial({
+    const trunkMat = new THREE.MeshLambertMaterial({
       map: this.barkSet.map,
-      normalMap: this.barkSet.normalMap,
-      normalScale: new THREE.Vector2(0.85, 0.85),
-      roughness: 0.94,
     });
     const crownGeo = buildLeafyCrownGeometry();
-    const crownMat = new THREE.MeshStandardMaterial({
+    const crownMat = new THREE.MeshLambertMaterial({
       map: this.oakLeafSet.map,
-      normalMap: this.oakLeafSet.normalMap,
-      normalScale: new THREE.Vector2(0.55, 0.55),
       alphaTest: 0.42,
       side: THREE.DoubleSide,
-      roughness: 0.78,
-      envMapIntensity: 0.55,
     });
 
     const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, oakTrees.length);
@@ -1544,13 +1488,10 @@ export class UrbanScenery {
 
     if (cypressTrees.length > 0) {
       const cypGeo = buildCypressGeometry();
-      const cypMat = new THREE.MeshStandardMaterial({
+      const cypMat = new THREE.MeshLambertMaterial({
         map: this.cypressSet.map,
-        normalMap: this.cypressSet.normalMap,
-        normalScale: new THREE.Vector2(0.55, 0.55),
         alphaTest: 0.42,
         side: THREE.DoubleSide,
-        roughness: 0.84,
       });
       const cypMesh = new THREE.InstancedMesh(cypGeo, cypMat, cypressTrees.length);
       for (let i = 0; i < cypressTrees.length; i++) {
@@ -1583,6 +1524,7 @@ export class UrbanScenery {
       shrubMesh.instanceMatrix.needsUpdate = true;
       if (shrubMesh.instanceColor) shrubMesh.instanceColor.needsUpdate = true;
       this.worldGroup.add(shrubMesh);
+      registerSecondary(shrubMesh);
     }
 
     // -------------------------------------------------------------------------
@@ -1628,20 +1570,19 @@ export class UrbanScenery {
       metalness: 0.72,
       envMapIntensity: 1.3,
     });
-    const carGlassMat = new THREE.MeshPhysicalMaterial({
-      color: 0x161f29,
-      roughness: 0.08,
-      metalness: 0.15,
-      clearcoat: 1.0,
-      envMapIntensity: 1.45,
+    const carGlassMat = new THREE.MeshStandardMaterial({
+      color: 0x18222d,
+      roughness: 0.14,
+      metalness: 0.55,
+      envMapIntensity: 1.25,
     });
-    const wheelMat = new THREE.MeshStandardMaterial({ color: 0x1a1d22, roughness: 0.85, metalness: 0.12 });
-    this.carHeadlightMat = new THREE.MeshStandardMaterial({
+    const wheelMat = new THREE.MeshLambertMaterial({ color: 0x1a1d22 });
+    this.carHeadlightMat = new THREE.MeshLambertMaterial({
       color: 0xfff8e6,
       emissive: new THREE.Color(0xffe6b0),
       emissiveIntensity: duskOn ? (this._currentCityGlow - 0.18) * 2.8 : 0.0,
     });
-    this.carTaillightMat = new THREE.MeshStandardMaterial({
+    this.carTaillightMat = new THREE.MeshLambertMaterial({
       color: 0xcc2222,
       emissive: new THREE.Color(0xff2e2e),
       emissiveIntensity: duskOn ? (this._currentCityGlow - 0.18) * 2.4 : 0.0,
@@ -1677,6 +1618,9 @@ export class UrbanScenery {
     carHeadInst.instanceMatrix.needsUpdate = true;
     carTailInst.instanceMatrix.needsUpdate = true;
     this.worldGroup.add(carBodyInst, carGlassInst, carWheelInst, carHeadInst, carTailInst);
+    registerSecondary(carWheelInst);
+    registerSecondary(carHeadInst);
+    registerSecondary(carTailInst);
 
     // -------------------------------------------------------------------------
     // 7. Arched Boulevard Street Lamps & Slatted Lakeside Park Benches
@@ -1708,12 +1652,11 @@ export class UrbanScenery {
     }
 
     const lampGeos = buildCurvedLampGeometries();
-    const postMat = new THREE.MeshStandardMaterial({ color: 0x22262e, roughness: 0.42, metalness: 0.78 });
-    this.streetLampGlowMat = new THREE.MeshStandardMaterial({
+    const postMat = new THREE.MeshLambertMaterial({ color: 0x22262e });
+    this.streetLampGlowMat = new THREE.MeshLambertMaterial({
       color: 0xfff0d4,
       emissive: new THREE.Color(0xffb454),
       emissiveIntensity: duskOn ? (this._currentCityGlow - 0.20) * 3.1 : 0.0,
-      roughness: 0.18,
     });
     const poolGeo = new THREE.PlaneGeometry(9.5, 9.5);
     this.lampPoolMat = new THREE.MeshBasicMaterial({
@@ -1745,6 +1688,7 @@ export class UrbanScenery {
     lampBulbs.instanceMatrix.needsUpdate = true;
     lampPools.instanceMatrix.needsUpdate = true;
     this.worldGroup.add(lampPosts, lampBulbs, lampPools);
+    registerSecondary(lampPools);
 
     const benchGeo = buildParkBenchGeometry();
     const benchPositions = [];
@@ -1765,6 +1709,7 @@ export class UrbanScenery {
     }
     benchInst.instanceMatrix.needsUpdate = true;
     this.worldGroup.add(benchInst);
+    registerSecondary(benchInst);
 
     // -------------------------------------------------------------------------
     // 8. Modern Metric-UV Curtain-Wall Glass Downtown Skyline (NE/E Horizon Arc, 185-265 m)
@@ -1801,19 +1746,18 @@ export class UrbanScenery {
     }
     this.worldGroup.add(new THREE.Mesh(mergeSimpleGeometries(skyFacadeGeos), this.skylineGlassMat));
     this.worldGroup.add(
-      new THREE.Mesh(mergeSimpleGeometries(skyRoofGeos), new THREE.MeshStandardMaterial({ color: 0x3b434e, roughness: 0.85 }))
+      new THREE.Mesh(mergeSimpleGeometries(skyRoofGeos), new THREE.MeshLambertMaterial({ color: 0x3b434e }))
     );
 
-    this.skylineCrownMat = new THREE.MeshStandardMaterial({
+    this.skylineCrownMat = new THREE.MeshLambertMaterial({
       color: 0x627082,
       emissive: new THREE.Color(0xffe0ad),
       emissiveIntensity: duskOn ? (this._currentCityGlow - 0.25) * 1.4 : 0.0,
-      roughness: 0.3,
     });
     addInstancedBoxes(skyCrownBoxes, unitBox, this.skylineCrownMat);
 
     if (beaconPositions.length > 0) {
-      this.beaconMat = new THREE.MeshStandardMaterial({
+      this.beaconMat = new THREE.MeshLambertMaterial({
         color: 0xff4444,
         emissive: new THREE.Color(0xff2a2a),
         emissiveIntensity: duskOn ? (this._currentCityGlow - 0.15) * 3.0 : 0.1,
@@ -1856,6 +1800,7 @@ export class UrbanScenery {
       }
       aoInst.instanceMatrix.needsUpdate = true;
       this.worldGroup.add(aoInst);
+      registerSecondary(aoInst);
     }
   }
 

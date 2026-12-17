@@ -669,8 +669,8 @@ function buildRoofAndCeilingGroup(sceneData, wallH, matLib, atlasLayout, bakeabl
     const buckets = new Map();
     const dummy = new THREE.Object3D();
 
-    // Cap real-time non-shadow PointLights cleanly (max 14) so shader stays fast on every GPU
-    const maxRealLights = 14;
+    // Cap real-time non-shadow PointLights cleanly (max 6) so night PBR fragment shaders stay fast across the whole scene
+    const maxRealLights = 6;
     const realLightStep = nLights > maxRealLights ? Math.ceil(nLights / maxRealLights) : 1;
 
     for (let idx = 0; idx < nLights; idx++) {
