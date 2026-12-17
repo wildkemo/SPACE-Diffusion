@@ -663,6 +663,7 @@ def test_offline_webgpu_and_walkthrough_static_assets_served(tmp_path: Path) -> 
         "/static/lighting.js",
         "/static/giBaker.js",
         "/static/giWorker.js",
+        "/static/sceneryTextures.js",
         "/static/scenery.js",
         "/static/walkthrough.js",
         "/static/sceneBuilder.js",
