@@ -63,19 +63,39 @@ condiff-view Code/outputs/inference/14_comprehensive_v2_townhouse.json
   - Use **`Center`** (`C`), **`Flip`** (`F`, persists `swing_sign` in JSON), or **`Delete`** (`Del`/`Backspace`).
 - **Rooms:** Click any interior room floor (without dragging) to inspect its area/dimensions and switch its room type (`Living`, `Bedroom`, `Bathroom`, `Kitchen`, `Storage`, `Corridor`, `Foyer`, `Stair`).
 
-## 3. Controls & Keyboard Shortcuts
+## 3. Physically-Based Rendering, Baked GI & First-Person Walkthrough
+
+### Rendering Stack (100% Offline)
+- **WebGL 2.0 Baseline + Progressive WebGPU:** Powered by Three.js r187's unified `WebGPURenderer` (vendored locally), automatically enabling **WebGPU** where supported and falling back seamlessly to **WebGL 2.0** everywhere else. Check the active backend badge inside **`Render ▾`**.
+- **Automatic Progressive Baked Global Illumination:** A background Web Worker automatically bakes 2-bounce indirect lighting, sky light entering windows, recessed ceiling downlights, and soft corner/crevice AO into a packed `uv1` lightmap atlas on load and right after edits finish. Click **`HQ Bake`** inside **`Render ▾`** for a 3× higher-sample walkthrough bake.
+- **Procedural HDR Cloudscape IBL & 6 Cinematic Moods:** Starts in **Golden Hour** by default (`AgX` tone mapping for rich warm highlights without chalky white blowout). Choose **`Sunrise`**, **`Daylight`**, **`Golden`**, **`Sunset`**, **`Blue Hour`**, or **`Night`** inside **`Render ▾`** to switch the `1024×512` procedural backlit cloud sky, sun angle/color, Baked GI warmth, glowing indoor downlights, and evening city windows.
+- **Procedural PBR Materials (`M`):** Switch instantly between **`Realistic PBR`** (warm honey/walnut oak planks, stone & travertine tiles with recessed grout, sandstone balcony pavers, warm alabaster walls + satin baseboards, walnut/oak paneled doors with brass-nickel handles, dark charcoal window frames & reflective glass) and **`Plan Colors`** for color-coded room editing.
+- **Ambient Occlusion & Quality Tiers:** **`Low`** (direct render, 1024px sun shadows, SSAO off), **`Medium`** (half-res TSL GTAO + 1536px soft shadows), and **`High`** (full-res TSL GTAO + 2048px soft shadows) — auto-selected based on your GPU.
+
+### 5th-Floor Urban Parkside Scenery & Human-Scale Walkthrough (`Walk` / Key `1`)
+- **5th-Floor Urban Parkside View (`13.6 m` elevation):** The apartment sits permanently on the **5th floor** atop a matching 4-story limestone building podium overlooking a tree-lined boulevard, lush central park with a reflective pond and 160+ trees, staggered 3–8 story neighboring buildings (whose windows and boulevard street lamps automatically glow warm at Sunset, Blue Hour, and Night), distant skyline towers, and rolling horizon hills.
+- **Mode-Aware Roof & Scenery:** In **Walk** mode, the roof/ceiling, recessed downlights, HDR cloud sky, and 5th-floor outdoor scenery turn ON automatically (balconies remain open to the sky). In **3D Orbit** mode, use **`Roof`** (`T`) and **`Scenery`** (`V`) to toggle them anytime while keeping default dollhouse editing clean.
+- **Human Scale:** Eye height is normalized to **`1.65 m`** (standard adult height) with a smooth **`0.23 m`** wall/railing sliding collision radius so you walk cleanly through `0.80 m` bathroom doors and out onto balconies without clipping.
+- **Game-Style Controls:** Press **`1`** (or click **`Walk`**), click the viewport for Pointer-Lock mouse look (or click-drag), move with **`WASD` / Arrow keys**, hold **`Shift`** to walk faster, and watch doors **auto-swing open** as you approach (or press **`E`** to manually open/close the nearest door). Press **`R`** to respawn at the entrance, or **`Esc` / `3`** to return to 3D Orbit editing.
+
+## 4. Controls & Keyboard Shortcuts
 
 | Action | Control |
 | :--- | :--- |
-| Move / reshape wall, corner, railing, or opening | Left-click & drag on element |
+| Switch First-Person Walk / 2D Top / 3D Orbit | `1` / `2` / `3` (or segmented toolbar buttons) |
+| Toggle Ceiling & Roof in 3D Orbit | `T` (or `Roof` button) |
+| Toggle 5th-Floor Outdoor Scenery in 3D Orbit | `V` (or `Scenery` button) |
+| Toggle Realistic PBR / Plan Colors | `M` (or `Render ▾` popover) |
+| Walk mode movement & sprint | `WASD` / Arrow keys + hold `Shift` |
+| Walk mode mouse look & door toggle | Click viewport (Pointer Lock) + `E` for doors |
+| Move / reshape wall, corner, railing, or opening | Left-click & drag on element (Orbit/2D) |
 | Resize door / window width | Select opening, drag left/right blue jamb handles |
 | Select room floor or open-plan seam | Single left-click (left-drag still orbits!) |
 | Temporarily bypass smart snapping | Hold `Alt` while dragging |
 | Orbit camera (3D mode) | Left-click & drag on background or floor |
 | Pan camera | Right-click & drag (or Middle-click) |
 | Zoom | Mouse wheel |
-| Switch 2D Top-Down / 3D Orbit | `2` / `3` (or toolbar button) |
-| Fit camera to floorplan | `R` (or `Fit` button) |
+| Fit camera / Respawn in Walk mode | `R` (or `Fit` button) |
 | Toggle Smart Snap | `G` |
 | Toggle room labels | `L` |
 | Center selected opening on host wall | `C` |
@@ -84,9 +104,9 @@ condiff-view Code/outputs/inference/14_comprehensive_v2_townhouse.json
 | Undo / Redo (up to 100 steps) | `Ctrl+Z` / `Ctrl+Y` (or `Ctrl+Shift+Z`) |
 | Save directly to source JSON | `Ctrl+S` (or `Save` button) |
 | Save edited copy | `Save As` button |
-| Deselect / cancel active drag | `Esc` |
+| Deselect / cancel active drag / release mouse | `Esc` |
 
-## 4. Round-Trip Workflow with DXF & IFC
+## 5. Round-Trip Workflow with DXF & IFC
 
 Because `viewer_3d` mutates the native `VectorFloorplan` JSON (`coords`, `num_corners`, `coords_norm`, `connected_rooms`, `edges`, and optional `swing_sign`) directly, any saved file exports cleanly via downstream CAD/BIM exporters:
 

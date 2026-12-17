@@ -440,6 +440,171 @@ def _build_zero_overlap_walls(
     return walls
 
 
+def _compute_roof_polygons(
+    interior_rooms: List[Tuple[str, str, Polygon]],
+    balcony_polys: List[Tuple[str, Polygon]],
+    ext_wall_m: float,
+) -> List[List[List[float]]]:
+    """Compute watertight exterior roof polygons capping all interior rooms while leaving balconies open to sky."""
+    if not interior_rooms:
+        return []
+    int_union = unary_union([poly for _, _, poly in interior_rooms])
+    if int_union.is_empty:
+        return []
+    # Pad outward by half exterior wall thickness (plus small overhang epsilon) to seal top of exterior walls
+    pad = max(0.52 * float(ext_wall_m), 0.06)
+    roof_geom = int_union.buffer(pad, join_style="mitre", mitre_limit=2.0)
+    if balcony_polys:
+        balc_union = unary_union([bpoly for _, bpoly in balcony_polys])
+        if not balc_union.is_empty:
+            # Keep balconies open to the sky while retaining exterior wall cap along shared edge
+            balc_cut = balc_union.buffer(-0.02, join_style="mitre")
+            if not balc_cut.is_empty:
+                roof_geom = roof_geom.difference(balc_cut)
+    polys = _extract_polygons(roof_geom)
+    out: List[List[List[float]]] = []
+    for p in polys:
+        if p.area < 0.25:
+            continue
+        ps = p.simplify(0.01, preserve_topology=True)
+        for sp in _extract_polygons(ps):
+            coords = [[float(pt[0]), float(pt[1])] for pt in sp.exterior.coords[:-1]]
+            if len(coords) >= 3:
+                out.append(coords)
+    return out
+
+
+def _compute_ceiling_lights(
+    interior_rooms: List[Tuple[str, str, Polygon]],
+    walls: List[WallSpec],
+    wall_height_m: float,
+) -> List[Dict[str, Any]]:
+    """Compute interior-verified recessed LED ceiling downlight placements for every interior room."""
+    daylit_rooms: Set[str] = set()
+    for w in walls:
+        if not w.is_external:
+            continue
+        for op in w.openings:
+            if op.type in ("window", "door"):
+                for rid in op.connected_rooms:
+                    daylit_rooms.add(rid)
+                for rid in w.adjacent_rooms:
+                    daylit_rooms.add(rid)
+
+    lights: List[Dict[str, Any]] = []
+    light_idx = 0
+    for rid, rtype, poly in interior_rooms:
+        if poly.is_empty or poly.area < 0.35:
+            continue
+        has_daylight = rid in daylit_rooms
+        minx, miny, maxx, maxy = poly.bounds
+        w_m = max(maxx - minx, 0.1)
+        h_m = max(maxy - miny, 0.1)
+        long_span = max(w_m, h_m)
+        short_span = min(w_m, h_m)
+
+        # Pick 1 light for compact rooms, 2-3 along long axis for large/elongated rooms
+        desired = 1
+        if poly.area >= 22.0 or long_span >= 5.6:
+            desired = 3 if (poly.area >= 34.0 or long_span >= 7.5) else 2
+        elif poly.area >= 13.5 or (rtype == "corridor" and long_span >= 3.8):
+            desired = 2
+
+        safe_poly = poly.buffer(-min(0.32, 0.28 * short_span))
+        target_poly = safe_poly if (not safe_poly.is_empty and safe_poly.area > 0.08) else poly
+
+        pts: List[Tuple[float, float]] = []
+        if desired == 1:
+            rp = target_poly.representative_point()
+            pts.append((float(rp.x), float(rp.y)))
+        else:
+            # Sample candidate slices along the room's long axis so L-shapes still stay strictly inside
+            horiz = w_m >= h_m
+            for k in range(desired):
+                frac = (k + 0.5) / desired
+                if horiz:
+                    sx = minx + frac * w_m
+                    slice_line = LineString([(sx, miny - 0.1), (sx, maxy + 0.1)])
+                else:
+                    sy = miny + frac * h_m
+                    slice_line = LineString([(minx - 0.1, sy), (maxx + 0.1, sy)])
+                inter = target_poly.intersection(slice_line)
+                cand: Optional[Point] = None
+                if not inter.is_empty:
+                    if isinstance(inter, LineString):
+                        cand = inter.interpolate(0.5, normalized=True)
+                    elif hasattr(inter, "geoms"):
+                        ls_list = [g for g in inter.geoms if isinstance(g, LineString) and g.length > 0.05]
+                        if ls_list:
+                            best_ls = max(ls_list, key=lambda g: g.length)
+                            cand = best_ls.interpolate(0.5, normalized=True)
+                if cand is not None and poly.contains(cand):
+                    # Avoid placing two lights too close together
+                    if all(np.hypot(cand.x - px, cand.y - py) >= 1.15 for px, py in pts):
+                        pts.append((float(cand.x), float(cand.y)))
+            if not pts:
+                rp = target_poly.representative_point()
+                pts.append((float(rp.x), float(rp.y)))
+
+        color_temp_k = 3500 if rtype in ("bathroom", "kitchen", "corridor", "storage") else 3000
+        # Windowless rooms receive a brighter baseline so bathrooms & corridors never look pitch black
+        base_lumens = 920.0 if not has_daylight else 720.0
+        per_light_lumens = round(base_lumens / max(len(pts) ** 0.45, 1.0), 1)
+        for px, py in pts:
+            light_idx += 1
+            lights.append(
+                {
+                    "id": f"clight_{light_idx}",
+                    "room_id": rid,
+                    "room_type": rtype,
+                    "pos": [round(px, 4), round(py, 4)],
+                    "z": round(float(wall_height_m) - 0.015, 4),
+                    "radius_m": 0.085,
+                    "lumens": per_light_lumens,
+                    "color_temp_k": color_temp_k,
+                    "is_windowless": not has_daylight,
+                }
+            )
+    return lights
+
+
+def _compute_walk_spawn(
+    interior_rooms: List[Tuple[str, str, Polygon]],
+    bounds: Dict[str, float],
+) -> Optional[Dict[str, Any]]:
+    """Compute a safe human-scale first-person spawn point strictly inside an interior room."""
+    if not interior_rooms:
+        return None
+    priority = {"foyer": 0, "living": 1, "corridor": 2, "kitchen": 3, "bedroom": 4}
+    ranked = sorted(
+        interior_rooms,
+        key=lambda item: (priority.get(item[1], 9), -float(item[2].area)),
+    )
+    rid, rtype, poly = ranked[0]
+    safe = poly.buffer(-0.45)
+    if safe.is_empty or safe.area < 0.05:
+        safe = poly.buffer(-0.25)
+    target = safe if (not safe.is_empty and safe.area > 0.01) else poly
+    pt = target.representative_point()
+    sx, sy = float(pt.x), float(pt.y)
+
+    # Orient initial camera yaw toward the interior centroid of the apartment
+    int_union = unary_union([p for _, _, p in interior_rooms])
+    c = int_union.centroid if not int_union.is_empty else Point(bounds["center_x"], bounds["center_y"])
+    dx = float(c.x) - sx
+    dy = float(c.y) - sy
+    if np.hypot(dx, dy) < 0.35:
+        dx, dy = 0.0, 1.0
+    # In Three.js coords: forward (dx, -dy) -> yaw_rad where forward = (-sin(yaw), 0, -cos(yaw))
+    yaw_rad = float(np.arctan2(-dx, dy))
+    return {
+        "pos": [round(sx, 4), round(sy, 4)],
+        "yaw_rad": round(yaw_rad, 4),
+        "room_id": rid,
+        "room_type": rtype,
+    }
+
+
 def synthesize_viewer_scene(
     raw_plan: Dict[str, Any],
     config: Optional[ViewerConfig] = None,
@@ -839,6 +1004,10 @@ def synthesize_viewer_scene(
         "span": max(max_x - min_x, max_y - min_y, 1.0),
     }
 
+    roof_polygons = _compute_roof_polygons(interior_rooms, balcony_polys, ext_t)
+    ceiling_lights = _compute_ceiling_lights(interior_rooms, walls, wall_h)
+    walk_spawn = _compute_walk_spawn(interior_rooms, bounds)
+
     boundary_coords = [list(pt) for pt in bnd_poly.exterior.coords[:-1]] if bnd_poly is not None else []
     return ViewerScene(
         plan_id=plan_id,
@@ -850,5 +1019,8 @@ def synthesize_viewer_scene(
         railings=railings,
         corners=corners,
         open_seams=open_seams,
+        roof_polygons=roof_polygons,
+        ceiling_lights=ceiling_lights,
+        walk_spawn=walk_spawn,
         bounds=bounds,
     )

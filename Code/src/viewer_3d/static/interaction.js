@@ -1,4 +1,4 @@
-import * as THREE from './vendor/three.module.min.js';
+import * as THREE from 'three';
 import {
   makeFloatingBadgeSprite,
   threeToFp,
@@ -118,6 +118,7 @@ export class InteractionController {
     this.snapEnabled = true;
     this.respectFixed = false;
     this.busy = false;
+    this.enabled = true;
 
     this.hovered = null;
     this.selected = null;
@@ -206,6 +207,18 @@ export class InteractionController {
   setBusy(flag) {
     this.busy = Boolean(flag);
     this.domElement.style.cursor = this.busy ? 'wait' : 'default';
+  }
+
+  setEnabled(flag) {
+    this.enabled = Boolean(flag);
+    if (!this.enabled) {
+      this.cancelDrag();
+      this.hovered = null;
+      this.selected = null;
+      this.pendingClick = null;
+      this._refreshHighlights();
+      this.domElement.style.cursor = 'default';
+    }
   }
 
   deselect() {
@@ -735,7 +748,7 @@ export class InteractionController {
   }
 
   _onPointerDown(ev) {
-    if (this.busy || ev.button !== 0) return;
+    if (!this.enabled || this.busy || ev.button !== 0) return;
     const hit = this._pickInteractive(ev);
 
     // Click-only targets (room floor, open-plan seam, empty background) MUST NOT hijack OrbitControls!
@@ -1202,7 +1215,7 @@ export class InteractionController {
   }
 
   _onPointerMove(ev) {
-    if (this.busy) return;
+    if (!this.enabled || this.busy) return;
     const bypassSnap = Boolean(ev.altKey);
 
     if (this.drag) {
@@ -1394,6 +1407,7 @@ export class InteractionController {
   }
 
   _onPointerUp(ev) {
+    if (!this.enabled) return;
     // Handle click-only selection (room / open-plan seam / background deselect)
     if (this.pendingClick) {
       const pc = this.pendingClick;

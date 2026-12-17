@@ -5,6 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ResPlan 3D Floorplan Viewer</title>
   <link rel="stylesheet" href="/static/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/static/vendor/three.webgpu.js",
+        "three/webgpu": "/static/vendor/three.webgpu.js",
+        "three/tsl": "/static/vendor/three.tsl.js"
+      }
+    }
+  </script>
 </head>
 <body>
   <div id="app">
@@ -18,10 +27,60 @@
       </div>
 
       <div class="toolbar-group">
-        <button id="btnCamera" class="tool-btn" title="Toggle 3D Perspective / 2D Top-Down (Keys 2 / 3)">
-          <span id="btnCameraLabel">3D Orbit</span>
-        </button>
-        <button id="btnResetCam" class="tool-btn" title="Reset camera framing (Key R)">Fit</button>
+        <div class="seg-group" role="group" aria-label="Camera mode">
+          <button id="btnMode3D" class="seg-btn active" title="3D Orbit editing view (Key 3)">3D</button>
+          <button id="btnMode2D" class="seg-btn" title="2D Top-Down orthographic view (Key 2)">2D</button>
+          <button id="btnModeWalk" class="seg-btn" title="First-Person human-scale walkthrough with roof (Key 1)">Walk</button>
+        </div>
+        <button id="btnResetCam" class="tool-btn" title="Reset camera framing / respawn (Key R)">Fit</button>
+        <button id="btnRoof" class="tool-btn" title="Toggle ceiling and roof slab in 3D view (Key T)">Roof</button>
+        <button id="btnScenery" class="tool-btn" title="Toggle 5th-floor outdoor city & park scenery in 3D view (Key V)">Scenery</button>
+        <div class="popover-anchor">
+          <button id="btnRenderMenu" class="tool-btn" title="Lighting, PBR materials, Baked GI, and quality settings">
+            Render ▾
+          </button>
+          <div id="renderPopover" class="render-popover hidden">
+            <div class="pop-header">
+              <span class="pop-title">Rendering</span>
+              <span id="backendBadge" class="backend-badge">Initializing…</span>
+            </div>
+
+            <div class="pop-row">
+              <span class="pop-label">Lighting &amp; Sky</span>
+              <div class="pop-pills pop-grid-3" id="lightingPills">
+                <button class="pill-btn" data-preset="sunrise">Sunrise</button>
+                <button class="pill-btn" data-preset="daylight">Daylight</button>
+                <button class="pill-btn active" data-preset="golden">Golden</button>
+                <button class="pill-btn" data-preset="sunset">Sunset</button>
+                <button class="pill-btn" data-preset="blue_hour">Blue Hour</button>
+                <button class="pill-btn" data-preset="night">Night</button>
+              </div>
+            </div>
+
+            <div class="pop-row">
+              <span class="pop-label">Materials</span>
+              <div class="pop-pills" id="materialPills">
+                <button class="pill-btn active" data-mat="realistic" title="Procedural PBR oak, porcelain tile, plaster (Key M)">Realistic PBR</button>
+                <button class="pill-btn" data-mat="plan" title="Room-type color-coded floors (Key M)">Plan Colors</button>
+              </div>
+            </div>
+
+            <div class="pop-row">
+              <span class="pop-label">Quality</span>
+              <div class="pop-pills" id="qualityPills">
+                <button class="pill-btn" data-quality="low" title="Direct render, 1024px shadows, SSAO off">Low</button>
+                <button class="pill-btn active" data-quality="medium" title="Half-res GTAO, 1536px soft shadows">Medium</button>
+                <button class="pill-btn" data-quality="high" title="Full-res GTAO, 2048px soft shadows">High</button>
+              </div>
+            </div>
+
+            <div class="pop-footer">
+              <span id="giStatusBadge" class="gi-status">GI Ready</span>
+              <button id="btnBakeHQ" class="pill-btn accent" title="Run high-sample 2-bounce Global Illumination lightmap bake">HQ Bake</button>
+            </div>
+          </div>
+        </div>
+
         <span class="sep"></span>
         <button id="btnSnap" class="tool-btn active" title="Toggle smart magnetic & grid snapping (Key G · hold Alt to bypass)">Smart Snap</button>
         <button id="btnLabels" class="tool-btn active" title="Toggle room labels (Key L)">Labels</button>
@@ -53,12 +112,30 @@
       <div id="shortcuts" class="hud-card">
         <span><b>Drag</b> move / reshape</span>
         <span><b>Alt</b> free drag</span>
-        <span><b>C</b> center</span>
-        <span><b>F</b> flip</span>
-        <span><b>Del</b> delete</span>
-        <span><b>2/3</b> 2D/3D</span>
+        <span><b>M</b> PBR / plan</span>
+        <span><b>T</b> roof</span>
+        <span><b>V</b> scenery</span>
+        <span><b>1/2/3</b> walk/2D/3D</span>
         <span><b>Ctrl+Z</b> undo</span>
         <span><b>Ctrl+S</b> save</span>
+      </div>
+
+      <!-- Minimalist First-Person Walkthrough HUD (visible only in Walk mode) -->
+      <div id="walkHud" class="walk-hud hidden">
+        <div class="walk-top-pill hud-card">
+          <span id="walkRoomLabel">Inside Apartment</span>
+          <span id="walkLockHint" class="walk-lock-hint">Click viewport to look around</span>
+        </div>
+        <div id="walkCrosshair" class="walk-crosshair hidden"></div>
+        <div id="walkDoorPrompt" class="walk-door-prompt hud-card hidden">[E] Open Door</div>
+        <div class="walk-bottom-pill hud-card">
+          <span><b>WASD</b> move</span>
+          <span><b>Shift</b> fast</span>
+          <span><b>Mouse</b> look</span>
+          <span><b>E</b> door</span>
+          <span><b>R</b> respawn</span>
+          <span><b>Esc / 3</b> exit</span>
+        </div>
       </div>
 
       <div id="toast" class="toast hidden"></div>

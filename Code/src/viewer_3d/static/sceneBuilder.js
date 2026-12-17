@@ -1,4 +1,10 @@
-import * as THREE from './vendor/three.module.min.js';
+import * as THREE from 'three';
+import { MaterialLibrary, isSharedLibraryTexture } from './materials.js';
+import {
+  assignPlanarLightmapUV1,
+  assignWallLightmapUV1,
+  buildAtlasLayoutForScene,
+} from './giBaker.js';
 
 /**
  * Coordinate convention:
@@ -171,10 +177,68 @@ function buildWallExtrusionGeometry(wall) {
   // Center extrusion thickness around local Z = 0
   geo.translate(0, 0, -0.5 * T);
   geo.computeVertexNormals();
+
+  // Ensure clean real-world metric UVs on all wall faces
+  const pos = geo.attributes.position;
+  const norm = geo.attributes.normal;
+  const uv = new Float32Array(pos.count * 2);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const nx = Math.abs(norm.getX(i));
+    const ny = Math.abs(norm.getY(i));
+    if (ny > 0.7) {
+      uv[i * 2] = x;
+      uv[i * 2 + 1] = z;
+    } else if (nx > 0.7) {
+      uv[i * 2] = z;
+      uv[i * 2 + 1] = y;
+    } else {
+      uv[i * 2] = x;
+      uv[i * 2 + 1] = y;
+    }
+  }
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   return geo;
 }
 
-function buildOpeningGroup(op) {
+/**
+ * Add subtle architectural skirting/baseboards along solid floor-level segments of a wall.
+ */
+function addBaseboardsToWallGroup(wGroup, wall, baseboardMat) {
+  const L = wall.length;
+  const T = wall.thickness;
+  const baseH = 0.095;
+  const baseProj = 0.014;
+  const floorOps = [...(wall.openings || [])]
+    .filter((o) => o.sill_z <= 0.015)
+    .sort((a, b) => a.local_offset - b.local_offset);
+
+  const spans = [];
+  let cursor = 0.02;
+  for (const op of floorOps) {
+    const s0 = Math.max(cursor, 0.02);
+    const s1 = Math.min(op.local_offset - 0.01, L - 0.02);
+    if (s1 - s0 >= 0.08) spans.push([s0, s1]);
+    cursor = Math.max(cursor, op.local_offset + op.width + 0.01);
+  }
+  if (L - 0.02 - cursor >= 0.08) spans.push([cursor, L - 0.02]);
+
+  for (const [s0, s1] of spans) {
+    const segLen = s1 - s0;
+    const midX = 0.5 * (s0 + s1);
+    const geo = new THREE.BoxGeometry(segLen, baseH, T + baseProj * 2);
+    const mesh = new THREE.Mesh(geo, baseboardMat);
+    mesh.position.set(midX, 0.5 * baseH + 0.002, 0);
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+    mesh.userData = { kind: 'wall', wallId: wall.id };
+    wGroup.add(mesh);
+  }
+}
+
+function buildOpeningGroup(op, matLib) {
   const group = new THREE.Group();
   const [cx, cy] = op.world_center;
   const [tx, ty] = op.world_tangent;
@@ -185,27 +249,23 @@ function buildOpeningGroup(op) {
   const H = op.height;
   const sill = op.sill_z;
   const T = Math.max(op.thickness, 0.1);
-  const frameDepth = T + 0.035;
-  const frameThick = 0.045;
+  const frameDepth = T + 0.036;
+  const frameThick = 0.048;
 
   const isWindow = op.type === 'window';
   const isFront = op.type === 'front_door';
 
-  const frameColor = isWindow ? 0x3b4859 : isFront ? 0x5c341d : 0x7c5434;
-  const frameMat = new THREE.MeshStandardMaterial({
-    color: frameColor,
-    roughness: 0.55,
-    metalness: 0.08,
-  });
+  const frameMat = matLib.createOpeningFrameMaterial(op.type);
+  const metalMat = matLib.createBrushedMetalMaterial(0xd4dbe3);
 
   const parts = [];
-  const addBox = (w, h, d, x, y, z, mat) => {
+  const addBox = (w, h, d, x, y, z, mat, { castShadow = !isWindow, targetGroup = group } = {}) => {
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
     mesh.position.set(x, y, z);
-    mesh.castShadow = !isWindow;
+    mesh.castShadow = castShadow;
     mesh.receiveShadow = true;
     mesh.userData = { kind: 'opening', openingId: op.id };
-    group.add(mesh);
+    targetGroup.add(mesh);
     parts.push(mesh);
     return mesh;
   };
@@ -215,52 +275,103 @@ function buildOpeningGroup(op) {
   addBox(frameThick, H, frameDepth, +0.5 * W - 0.5 * frameThick, sill + 0.5 * H, 0, frameMat);
   addBox(W, frameThick, frameDepth, 0, sill + H - 0.5 * frameThick, 0, frameMat);
 
+  let doorPivot = null;
+  let swingArcLine = null;
+  let swingZSign = -Math.sign(op.swing_sign || 1);
+  if (swingZSign === 0) swingZSign = -1;
+
   if (isWindow) {
-    // Window sill bar
-    addBox(W + 0.04, frameThick, frameDepth + 0.04, 0, sill + 0.5 * frameThick, 0, frameMat);
-    // Translucent glass pane
-    const glassMat = new THREE.MeshStandardMaterial({
-      color: 0x8fd3ff,
-      roughness: 0.12,
-      metalness: 0.15,
-      transparent: true,
-      opacity: 0.42,
-    });
+    // Deeper architectural window sill board
+    const sillMat = matLib.createBaseboardMaterial();
+    addBox(W + 0.07, 0.038, frameDepth + 0.075, 0, sill + 0.019, 0, sillMat, { castShadow: true });
+    // Bottom sash rail
+    addBox(Math.max(W - frameThick, 0.1), 0.036, frameDepth * 0.65, 0, sill + 0.052, 0, frameMat);
+
+    // Center vertical mullion on wider windows (>= 1.05m) for architectural realism
+    if (W >= 1.05) {
+      addBox(
+        0.036,
+        Math.max(H - frameThick * 1.5, 0.1),
+        frameDepth * 0.52,
+        0,
+        sill + 0.5 * H,
+        0,
+        frameMat,
+        { castShadow: true }
+      );
+    }
+
+    // Reflective architectural glass pane
+    const glassMat = matLib.createGlassMaterial(0.24);
     addBox(
       Math.max(W - 2 * frameThick, 0.05),
       Math.max(H - 2 * frameThick, 0.05),
-      0.025,
+      0.016,
       0,
       sill + 0.5 * H,
       0,
-      glassMat
+      glassMat,
+      { castShadow: false }
     );
   } else {
-    // Door leaf pivoted at left jamb, slightly opened in the solved swing direction
+    // Architectural door leaf with subtle recessed panels & brushed metal lever handle
     const leafW = Math.max(W - 2 * frameThick, 0.2);
     const leafH = Math.max(H - frameThick - 0.01, 0.5);
-    const leafMat = new THREE.MeshStandardMaterial({
-      color: isFront ? 0x9c4a25 : 0xc69667,
-      roughness: 0.5,
-      metalness: 0.05,
-    });
+    const leafT = 0.044;
+    const leafMat = matLib.createDoorLeafMaterial(isFront);
 
-    // Local -Z is +wall_normal, so swing_sign (+1 along normal) swings toward -Z
-    const swingZSign = -Math.sign(op.swing_sign || 1);
     const pivot = new THREE.Group();
     pivot.position.set(-0.5 * W + frameThick, 0, 0);
     pivot.rotation.y = swingZSign < 0 ? 0.56 : -0.56;
+    doorPivot = pivot;
 
-    const leaf = new THREE.Mesh(new THREE.BoxGeometry(leafW, leafH, 0.042), leafMat);
-    leaf.position.set(0.5 * leafW, 0.5 * leafH + 0.005, 0);
-    leaf.castShadow = true;
-    leaf.receiveShadow = true;
-    leaf.userData = { kind: 'opening', openingId: op.id };
-    pivot.add(leaf);
+    // Main leaf slab
+    addBox(leafW, leafH, leafT, 0.5 * leafW, 0.5 * leafH + 0.006, 0, leafMat, {
+      castShadow: true,
+      targetGroup: pivot,
+    });
+
+    // Subtle raised perimeter stiles/rails for shaker-panel depth
+    const stileW = Math.min(0.085, leafW * 0.16);
+    const trimDepth = leafT + 0.012;
+    addBox(stileW, leafH - 0.04, trimDepth, 0.5 * stileW + 0.008, 0.5 * leafH + 0.006, 0, leafMat, {
+      castShadow: false,
+      targetGroup: pivot,
+    });
+    addBox(stileW, leafH - 0.04, trimDepth, leafW - 0.5 * stileW - 0.008, 0.5 * leafH + 0.006, 0, leafMat, {
+      castShadow: false,
+      targetGroup: pivot,
+    });
+    addBox(leafW - 0.02, 0.11, trimDepth, 0.5 * leafW, leafH * 0.45, 0, leafMat, {
+      castShadow: false,
+      targetGroup: pivot,
+    });
+
+    // Brushed metal lever handle on both faces (at ergonomic 1.02 m handle height)
+    const handleX = Math.max(0.12, leafW - 0.085);
+    const handleY = Math.min(1.02, leafH * 0.52);
+    for (const side of [-1, 1]) {
+      const rose = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 0.014, 12), metalMat);
+      rose.rotation.x = Math.PI / 2;
+      rose.position.set(handleX, handleY, side * (0.5 * leafT + 0.006));
+      rose.userData = { kind: 'opening', openingId: op.id };
+      pivot.add(rose);
+
+      const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.042, 10), metalMat);
+      neck.rotation.x = Math.PI / 2;
+      neck.position.set(handleX, handleY, side * (0.5 * leafT + 0.028));
+      neck.userData = { kind: 'opening', openingId: op.id };
+      pivot.add(neck);
+
+      const lever = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.016, 0.014), metalMat);
+      lever.position.set(handleX - 0.048, handleY, side * (0.5 * leafT + 0.048));
+      lever.userData = { kind: 'opening', openingId: op.id };
+      pivot.add(lever);
+    }
+
     group.add(pivot);
-    parts.push(leaf);
 
-    // Subtle 90-degree floor swing arc
+    // Subtle 90-degree floor swing arc (shown in Orbit/2D edit modes, hidden in Walk mode)
     const arcPts = [];
     const segs = 18;
     const hingeX = -0.5 * W + frameThick;
@@ -274,9 +385,10 @@ function buildOpeningGroup(op) {
     const arcMat = new THREE.LineBasicMaterial({
       color: isFront ? 0xd97745 : 0x94a3b8,
       transparent: true,
-      opacity: 0.55,
+      opacity: 0.5,
     });
-    group.add(new THREE.Line(arcGeo, arcMat));
+    swingArcLine = new THREE.Line(arcGeo, arcMat);
+    group.add(swingArcLine);
 
     // Invisible easy-pick hit volume filling the doorway opening
     const hitMat = new THREE.MeshBasicMaterial({ visible: false });
@@ -286,7 +398,7 @@ function buildOpeningGroup(op) {
     group.add(hitBox);
   }
 
-  // Left & Right Jamb Resize Handles (shown only when this opening is selected)
+  // Left & Right Jamb Resize Handles (shown only when this opening is selected in Edit mode)
   const resizeHandles = [];
   const handleContainer = new THREE.Group();
   handleContainer.visible = false;
@@ -307,7 +419,6 @@ function buildOpeningGroup(op) {
     pill.userData = { kind: 'opening-handle', openingId: op.id, side };
     hGroup.add(pill);
 
-    // Slightly wider invisible hit box for effortless grabbing
     const hitH = new THREE.Mesh(
       new THREE.BoxGeometry(0.18, Math.max(handleH + 0.3, 0.9), frameDepth + 0.24),
       new THREE.MeshBasicMaterial({ visible: false })
@@ -321,6 +432,10 @@ function buildOpeningGroup(op) {
   }
   group.add(handleContainer);
 
+  const orbitAngle = swingZSign < 0 ? 0.56 : -0.56;
+  const openAngle = swingZSign < 0 ? 1.48 : -1.48;
+  const ajarAngle = swingZSign < 0 ? 0.16 : -0.16;
+
   group.userData = {
     kind: 'opening',
     openingId: op.id,
@@ -329,11 +444,17 @@ function buildOpeningGroup(op) {
     highlightParts: parts,
     handleContainer,
     resizeHandles,
+    doorPivot,
+    swingArcLine,
+    orbitAngle,
+    openAngle,
+    ajarAngle,
+    swingZSign,
   };
   return group;
 }
 
-function buildFloorPolygonMesh(room, yPos, roughness = 0.85) {
+function buildFloorPolygonMesh(room, yPos, matLib, materialMode, chart) {
   const coords = room.coords;
   if (!coords || coords.length < 3) return null;
   const shape = new THREE.Shape();
@@ -344,11 +465,17 @@ function buildFloorPolygonMesh(room, yPos, roughness = 0.85) {
   shape.closePath();
 
   const geo = new THREE.ShapeGeometry(shape);
-  const mat = new THREE.MeshStandardMaterial({
-    color: room.color,
-    roughness,
-    metalness: 0.02,
-  });
+  // Real-world metric UV coordinates (ShapeGeometry already outputs position.xy in meters)
+  const pos = geo.attributes.position;
+  const uv = new Float32Array(pos.count * 2);
+  for (let i = 0; i < pos.count; i++) {
+    uv[i * 2] = pos.getX(i);
+    uv[i * 2 + 1] = pos.getY(i);
+  }
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  if (chart) assignPlanarLightmapUV1(geo, chart, false);
+
+  const mat = matLib.createFloorMaterial(room, materialMode);
   const mesh = new THREE.Mesh(geo, mat);
   mesh.rotation.x = -Math.PI / 2;
   mesh.position.y = yPos;
@@ -362,7 +489,191 @@ function buildFloorPolygonMesh(room, yPos, roughness = 0.85) {
   return mesh;
 }
 
-function buildRailingGroup(railing) {
+function buildCeilingPolygonMesh(room, wallH, matLib, chart) {
+  const coords = room.coords;
+  if (!coords || coords.length < 3) return null;
+  // Invert local Y and rotate +PI/2 around X so outward normal faces strictly downward (0, -1, 0)
+  // while vertex (x, -y, 0) lands cleanly at Three.js world (x, wallH, -y)!
+  const shape = new THREE.Shape();
+  shape.moveTo(coords[0][0], -coords[0][1]);
+  for (let i = 1; i < coords.length; i++) {
+    shape.lineTo(coords[i][0], -coords[i][1]);
+  }
+  shape.closePath();
+
+  const geo = new THREE.ShapeGeometry(shape);
+  const pos = geo.attributes.position;
+  const uv = new Float32Array(pos.count * 2);
+  for (let i = 0; i < pos.count; i++) {
+    uv[i * 2] = pos.getX(i);
+    uv[i * 2 + 1] = -pos.getY(i);
+  }
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  if (chart) assignPlanarLightmapUV1(geo, chart, true);
+
+  const mat = matLib.createCeilingMaterial();
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.rotation.x = Math.PI / 2;
+  mesh.position.y = wallH - 0.002;
+  mesh.receiveShadow = true;
+  mesh.castShadow = false;
+  return mesh;
+}
+
+// Cached soft radial warm halo texture for architectural ceiling downlight bloom
+let _downlightHaloTex = null;
+function getDownlightHaloTexture() {
+  if (_downlightHaloTex) return _downlightHaloTex;
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const grad = ctx.createRadialGradient(size / 2, size / 2, 4, size / 2, size / 2, size / 2);
+  grad.addColorStop(0.0, 'rgba(255, 222, 168, 0.72)');
+  grad.addColorStop(0.28, 'rgba(255, 206, 138, 0.34)');
+  grad.addColorStop(0.65, 'rgba(255, 190, 115, 0.08)');
+  grad.addColorStop(1.0, 'rgba(255, 180, 100, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.userData = { sharedLib: true };
+  _downlightHaloTex = tex;
+  return tex;
+}
+
+function buildRoofAndCeilingGroup(sceneData, wallH, matLib, atlasLayout, bakeableMaterials, downlightEmissiveScale = 0.6) {
+  const roofGroup = new THREE.Group();
+  const interiorLightsGroup = new THREE.Group();
+  const ceilingLightDiffusers = [];
+  const interiorPointLights = [];
+
+  // 1. Interior room matte plaster ceiling undersides (with GI lightmap uv1!)
+  for (const room of sceneData.rooms || []) {
+    if (room.is_external) continue;
+    const chartIdx = atlasLayout.ceilingChartMap.get(room.id);
+    const chart = chartIdx !== undefined ? atlasLayout.charts[chartIdx] : null;
+    const ceilMesh = buildCeilingPolygonMesh(room, wallH, matLib, chart);
+    if (ceilMesh) {
+      roofGroup.add(ceilMesh);
+      bakeableMaterials.push(ceilMesh.material);
+    }
+  }
+
+  // 2. Watertight structural roof slab capping exterior walls & interior rooms (balconies stay open!)
+  const roofPolys =
+    sceneData.roof_polygons && sceneData.roof_polygons.length > 0
+      ? sceneData.roof_polygons
+      : sceneData.boundary_coords && sceneData.boundary_coords.length >= 3
+        ? [sceneData.boundary_coords]
+        : [];
+  const roofSlabT = 0.22;
+  const roofMat = matLib.createRoofTopMaterial();
+  for (const poly of roofPolys) {
+    if (!poly || poly.length < 3) continue;
+    const shape = new THREE.Shape();
+    shape.moveTo(poly[0][0], poly[0][1]);
+    for (let i = 1; i < poly.length; i++) shape.lineTo(poly[i][0], poly[i][1]);
+    shape.closePath();
+
+    const geo = new THREE.ExtrudeGeometry(shape, { depth: roofSlabT, bevelEnabled: false });
+    geo.rotateX(-Math.PI / 2);
+    geo.translate(0, wallH + 0.002, 0);
+    const slab = new THREE.Mesh(geo, roofMat);
+    slab.castShadow = true;
+    slab.receiveShadow = true;
+    roofGroup.add(slab);
+  }
+
+  // 3. Designer recessed architectural ceiling downlights (flange + dark glare baffle + LED lens + ceiling halo + real-time PointLight)
+  const flangeMat = matLib.createBaseboardMaterial();
+  const baffleMat = new THREE.MeshStandardMaterial({ color: 0x262a31, roughness: 0.65, metalness: 0.35 });
+  const flangeGeo = new THREE.CylinderGeometry(0.115, 0.115, 0.010, 24);
+  const baffleGeo = new THREE.CylinderGeometry(0.088, 0.082, 0.014, 24);
+  const lensGeo = new THREE.CylinderGeometry(0.072, 0.072, 0.016, 24);
+  const haloGeo = new THREE.PlaneGeometry(1.15, 1.15);
+  const haloTex = getDownlightHaloTexture();
+
+  // Cap real-time non-shadow PointLights cleanly (max 14) so shader stays fast on every GPU
+  const allLights = sceneData.ceiling_lights || [];
+  const maxRealLights = 14;
+  const realLightStep = allLights.length > maxRealLights ? Math.ceil(allLights.length / maxRealLights) : 1;
+
+  for (let idx = 0; idx < allLights.length; idx++) {
+    const lt = allLights[idx];
+    const [lx, ly] = lt.pos;
+    const lz = lt.z ?? wallH - 0.012;
+    const isWarmLiving = (lt.color_temp_k || 3200) <= 3100;
+    const warmHex = isWarmLiving ? 0xffcf94 : 0xffe4bc;
+
+    const isLit = downlightEmissiveScale > 0.001;
+    const lensMat = new THREE.MeshStandardMaterial({
+      color: isLit ? 0xfffaf0 : 0xe4e2dc,
+      emissive: new THREE.Color(warmHex),
+      emissiveIntensity: isLit ? (lt.is_windowless ? 1.85 : 1.35) * downlightEmissiveScale : 0.0,
+      roughness: 0.22,
+      metalness: 0.0,
+    });
+    const haloMat = new THREE.MeshBasicMaterial({
+      map: haloTex,
+      color: new THREE.Color(warmHex),
+      transparent: true,
+      opacity: isLit ? Math.min(0.85, downlightEmissiveScale * 0.40) : 0.0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+
+    const fixture = new THREE.Group();
+    fixture.position.set(lx, lz, -ly);
+
+    const flange = new THREE.Mesh(flangeGeo, flangeMat);
+    flange.position.y = 0.006;
+    fixture.add(flange);
+
+    const baffle = new THREE.Mesh(baffleGeo, baffleMat);
+    baffle.position.y = 0.004;
+    fixture.add(baffle);
+
+    const lens = new THREE.Mesh(lensGeo, lensMat);
+    lens.position.y = 0.001;
+    fixture.add(lens);
+
+    const halo = new THREE.Mesh(haloGeo, haloMat);
+    halo.rotation.x = Math.PI / 2;
+    halo.position.y = -0.004;
+    halo.visible = isLit;
+    fixture.add(halo);
+
+    roofGroup.add(fixture);
+    ceilingLightDiffusers.push({
+      material: lensMat,
+      haloMat,
+      haloMesh: halo,
+      isWindowless: Boolean(lt.is_windowless),
+    });
+
+    // Real-time warm PBR PointLight (ON only when downlightEmissiveScale > 0, i.e. Night time!)
+    if (idx % realLightStep === 0) {
+      const baseIntensity = (lt.is_windowless ? 3.2 : 2.65) * ((lt.lumens || 750) / 750);
+      const ptLight = new THREE.PointLight(warmHex, isLit ? baseIntensity * downlightEmissiveScale : 0.0, 8.8, 1.75);
+      ptLight.position.set(lx, wallH - 0.30, -ly);
+      ptLight.castShadow = false;
+      ptLight.visible = isLit;
+      interiorLightsGroup.add(ptLight);
+      interiorPointLights.push({
+        light: ptLight,
+        baseIntensity,
+        isWindowless: Boolean(lt.is_windowless),
+      });
+    }
+  }
+
+  return { roofGroup, interiorLightsGroup, ceilingLightDiffusers, interiorPointLights };
+}
+
+function buildRailingGroup(railing, matLib) {
   const group = new THREE.Group();
   const [x0, y0] = railing.p0;
   const [x1, y1] = railing.p1;
@@ -375,18 +686,8 @@ function buildRailingGroup(railing) {
   group.position.set(x0, 0, -y0);
   group.rotation.y = Math.atan2(dy, dx);
 
-  const railMat = new THREE.MeshStandardMaterial({
-    color: 0x526072,
-    roughness: 0.4,
-    metalness: 0.45,
-  });
-  const panelMat = new THREE.MeshStandardMaterial({
-    color: 0xa5c4d4,
-    roughness: 0.2,
-    metalness: 0.1,
-    transparent: true,
-    opacity: 0.28,
-  });
+  const railMat = matLib.createBrushedMetalMaterial(0x4b5563);
+  const panelMat = matLib.createGlassMaterial(0.22);
 
   const parts = [];
   const topBar = new THREE.Mesh(new THREE.BoxGeometry(L, 0.05, 0.06), railMat);
@@ -403,7 +704,7 @@ function buildRailingGroup(railing) {
   parts.push(curb);
 
   const panel = new THREE.Mesh(
-    new THREE.BoxGeometry(Math.max(L - 0.04, 0.02), Math.max(H - 0.14, 0.1), 0.018),
+    new THREE.BoxGeometry(Math.max(L - 0.04, 0.02), Math.max(H - 0.14, 0.1), 0.016),
     panelMat
   );
   panel.position.set(0.5 * L, 0.07 + 0.5 * Math.max(H - 0.14, 0.1), 0);
@@ -421,7 +722,6 @@ function buildRailingGroup(railing) {
     group.add(post);
   }
 
-  // Easy-pick invisible volume along the railing
   const hitBox = new THREE.Mesh(
     new THREE.BoxGeometry(L, H + 0.12, 0.22),
     new THREE.MeshBasicMaterial({ visible: false })
@@ -453,7 +753,6 @@ function buildCornerGroup(corner, wallHeight) {
     roughness: 0.25,
   });
 
-  // Top disc + vertical beacon rod (visible subtly when nearby wall is active, bright on hover/select)
   const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.08, 18), capMat);
   cap.position.set(0, wallHeight + 0.05, 0);
   cap.userData = { kind: 'corner', cornerId: corner.id };
@@ -471,7 +770,6 @@ function buildCornerGroup(corner, wallHeight) {
   rod.userData = { kind: 'corner', cornerId: corner.id };
   group.add(rod);
 
-  // Compact invisible hit cylinder right on the corner axis
   const hitCyl = new THREE.Mesh(
     new THREE.CylinderGeometry(0.22, 0.22, wallHeight + 0.24, 12),
     new THREE.MeshBasicMaterial({ visible: false })
@@ -502,7 +800,6 @@ function buildOpenSeamGroup(seam) {
   group.position.set(x0, 0, -y0);
   group.rotation.y = Math.atan2(dy, dx);
 
-  // Subtle dashed floor threshold strip (non-intrusive until hovered or selected)
   const pts = [new THREE.Vector3(0.05, 0.014, 0), new THREE.Vector3(L - 0.05, 0.014, 0)];
   const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
   const lineMat = new THREE.LineDashedMaterial({
@@ -510,14 +807,13 @@ function buildOpenSeamGroup(seam) {
     dashSize: 0.16,
     gapSize: 0.12,
     transparent: true,
-    opacity: 0.65,
+    opacity: 0.55,
   });
   const line = new THREE.Line(lineGeo, lineMat);
   line.computeLineDistances();
   line.userData = { kind: 'seam', seamId: seam.id };
   group.add(line);
 
-  // Subtle glowing floor highlight ribbon (shown on hover/select)
   const ribbonMat = new THREE.MeshBasicMaterial({
     color: 0x38bdf8,
     transparent: true,
@@ -530,7 +826,6 @@ function buildOpenSeamGroup(seam) {
   ribbon.userData = { kind: 'seam', seamId: seam.id };
   group.add(ribbon);
 
-  // Easy-pick invisible floor strip
   const hitStrip = new THREE.Mesh(
     new THREE.BoxGeometry(L, 0.08, 0.28),
     new THREE.MeshBasicMaterial({ visible: false })
@@ -550,9 +845,23 @@ function buildOpenSeamGroup(seam) {
 }
 
 /**
- * Build the complete Three.js floorplan group and lookup maps from a serialized `ViewerScene`.
+ * Build the complete Three.js floorplan group, PBR materials, roof/ceiling, architectural trim,
+ * packed `uv1` lightmap atlas layout, and interactive lookup maps from a serialized `ViewerScene`.
  */
-export function buildSceneObjects(sceneData, { showLabels = true } = {}) {
+export function buildSceneObjects(
+  sceneData,
+  {
+    showLabels = true,
+    materialLibrary = null,
+    materialMode = 'realistic',
+    showRoof = false,
+    downlightEmissiveScale = 0.6,
+  } = {}
+) {
+  const matLib = materialLibrary || new MaterialLibrary();
+  const atlasLayout = buildAtlasLayoutForScene(sceneData, { atlasSize: 512, texelsPerMeter: 9.0 });
+  const bakeableMaterials = [];
+
   const root = new THREE.Group();
   const wallGroups = new Map();
   const openingGroups = new Map();
@@ -561,17 +870,21 @@ export function buildSceneObjects(sceneData, { showLabels = true } = {}) {
   const roomMeshes = new Map();
   const roomLabels = new Map();
   const seamGroups = new Map();
+  const wallEdgeLines = [];
   const labelGroup = new THREE.Group();
   labelGroup.visible = showLabels;
 
   const wallH = sceneData.config?.wall_height_m ?? 2.8;
 
-  // 1. Base structural floor slab under boundary
-  if (sceneData.boundary_coords && sceneData.boundary_coords.length >= 3) {
+  // 1. Base structural floor slab under boundary (falls back to roof_polygons[0] for boundary-free plans)
+  const baseSlabPts =
+    sceneData.boundary_coords && sceneData.boundary_coords.length >= 3
+      ? sceneData.boundary_coords
+      : sceneData.roof_polygons?.[0];
+  if (baseSlabPts && baseSlabPts.length >= 3) {
     const bndShape = new THREE.Shape();
-    const pts = sceneData.boundary_coords;
-    bndShape.moveTo(pts[0][0], pts[0][1]);
-    for (let i = 1; i < pts.length; i++) bndShape.lineTo(pts[i][0], pts[i][1]);
+    bndShape.moveTo(baseSlabPts[0][0], baseSlabPts[0][1]);
+    for (let i = 1; i < baseSlabPts.length; i++) bndShape.lineTo(baseSlabPts[i][0], baseSlabPts[i][1]);
     bndShape.closePath();
 
     const slabT = sceneData.config?.slab_thickness_m ?? 0.2;
@@ -588,13 +901,16 @@ export function buildSceneObjects(sceneData, { showLabels = true } = {}) {
     root.add(slabMesh);
   }
 
-  // 2. Room floor pads & labels
+  // 2. Room floor pads (metric PBR UV + packed GI UV1) & labels
   for (const room of sceneData.rooms || []) {
     const yPos = room.is_external ? -0.001 : 0.003;
-    const floorMesh = buildFloorPolygonMesh(room, yPos, room.is_external ? 0.92 : 0.8);
+    const chartIdx = atlasLayout.floorChartMap.get(room.id);
+    const chart = chartIdx !== undefined ? atlasLayout.charts[chartIdx] : null;
+    const floorMesh = buildFloorPolygonMesh(room, yPos, matLib, materialMode, chart);
     if (floorMesh) {
       root.add(floorMesh);
       roomMeshes.set(room.id, floorMesh);
+      bakeableMaterials.push(floorMesh.material);
     }
 
     if (room.is_external && room.coords.length >= 3) {
@@ -629,12 +945,13 @@ export function buildSceneObjects(sceneData, { showLabels = true } = {}) {
     seamGroups.set(seam.id, sg);
   }
 
-  // 4. Extruded architectural walls with true rectangular openings
+  // 4. Extruded architectural walls with true rectangular openings, baseboards & GI UV1
   const edgeLineMat = new THREE.LineBasicMaterial({
     color: 0x3a4352,
     transparent: true,
-    opacity: 0.45,
+    opacity: 0.32,
   });
+  const baseboardMat = matLib.createBaseboardMaterial();
 
   for (const wall of sceneData.walls || []) {
     const wGroup = new THREE.Group();
@@ -644,39 +961,49 @@ export function buildSceneObjects(sceneData, { showLabels = true } = {}) {
     wGroup.rotation.y = Math.atan2(uy, ux);
 
     const wallGeo = buildWallExtrusionGeometry(wall);
-    const wallMat = new THREE.MeshStandardMaterial({
-      color: wall.is_external ? 0xd9dde4 : 0xf1f3f7,
-      roughness: 0.78,
-      metalness: 0.03,
-    });
+    const wCharts = atlasLayout.wallChartMap.get(wall.id);
+    if (wCharts) {
+      assignWallLightmapUV1(
+        wallGeo,
+        atlasLayout.charts[wCharts.posIdx],
+        atlasLayout.charts[wCharts.negIdx]
+      );
+    }
+
+    const wallMat = matLib.createWallMaterial(wall);
+    bakeableMaterials.push(wallMat);
+
     const wallMesh = new THREE.Mesh(wallGeo, wallMat);
     wallMesh.castShadow = true;
     wallMesh.receiveShadow = true;
     wallMesh.userData = { kind: 'wall', wallId: wall.id };
     wGroup.add(wallMesh);
 
+    addBaseboardsToWallGroup(wGroup, wall, baseboardMat);
+
     const edges = new THREE.LineSegments(new THREE.EdgesGeometry(wallGeo, 28), edgeLineMat);
     wGroup.add(edges);
+    wallEdgeLines.push(edges);
 
     wGroup.userData = {
       kind: 'wall',
       wallId: wall.id,
       spec: wall,
       mesh: wallMesh,
-      baseColor: wall.is_external ? 0xd9dde4 : 0xf1f3f7,
+      baseColor: wall.is_external ? 0xdedfe3 : 0xf4f2ed,
     };
     root.add(wGroup);
     wallGroups.set(wall.id, wGroup);
 
     for (const op of wall.openings || []) {
-      const opGroup = buildOpeningGroup(op);
+      const opGroup = buildOpeningGroup(op, matLib);
       root.add(opGroup);
       openingGroups.set(op.id, opGroup);
     }
   }
 
   for (const op of sceneData.unhosted_openings || []) {
-    const opGroup = buildOpeningGroup(op);
+    const opGroup = buildOpeningGroup(op, matLib);
     root.add(opGroup);
     openingGroups.set(op.id, opGroup);
   }
@@ -690,10 +1017,23 @@ export function buildSceneObjects(sceneData, { showLabels = true } = {}) {
 
   // 6. Interactive balcony guardrails
   for (const r of sceneData.railings || []) {
-    const rg = buildRailingGroup(r);
+    const rg = buildRailingGroup(r, matLib);
     root.add(rg);
     railingGroups.set(r.id, rg);
   }
+
+  // 7. Mode-aware ceiling, watertight roof slab, recessed LED downlights & real-time room PointLights
+  const { roofGroup, interiorLightsGroup, ceilingLightDiffusers, interiorPointLights } = buildRoofAndCeilingGroup(
+    sceneData,
+    wallH,
+    matLib,
+    atlasLayout,
+    bakeableMaterials,
+    downlightEmissiveScale
+  );
+  roofGroup.visible = showRoof;
+  root.add(roofGroup);
+  root.add(interiorLightsGroup);
 
   return {
     root,
@@ -705,20 +1045,38 @@ export function buildSceneObjects(sceneData, { showLabels = true } = {}) {
     roomLabels,
     seamGroups,
     labelGroup,
+    roofGroup,
+    interiorLightsGroup,
+    ceilingLightDiffusers,
+    interiorPointLights,
+    wallEdgeLines,
+    atlasLayout,
+    bakeableMaterials,
   };
 }
 
 /**
- * Cleanly dispose GPU geometries, materials, and textures when replacing the scene.
+ * Cleanly dispose GPU geometries, per-mesh materials, and non-shared textures when replacing the scene.
+ * Preserves cached shared PBR textures from `MaterialLibrary` and the GI atlas owned by `GIBakerController`.
  */
 export function disposeObject3D(obj) {
   if (!obj) return;
+  const disposedMats = new Set();
+  const disposedGeos = new Set();
   obj.traverse((child) => {
-    if (child.geometry) child.geometry.dispose();
+    if (child.geometry && !disposedGeos.has(child.geometry)) {
+      disposedGeos.add(child.geometry);
+      child.geometry.dispose();
+    }
     if (child.material) {
       const mats = Array.isArray(child.material) ? child.material : [child.material];
       for (const m of mats) {
-        if (m.map) m.map.dispose();
+        if (!m || disposedMats.has(m)) continue;
+        disposedMats.add(m);
+        if (m.map && !isSharedLibraryTexture(m.map)) m.map.dispose();
+        if (m.normalMap && !isSharedLibraryTexture(m.normalMap)) m.normalMap.dispose();
+        if (m.roughnessMap && !isSharedLibraryTexture(m.roughnessMap)) m.roughnessMap.dispose();
+        // Note: m.lightMap is owned & managed by GIBakerController
         m.dispose();
       }
     }

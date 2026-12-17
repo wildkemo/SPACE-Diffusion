@@ -1,15 +1,35 @@
-import * as THREE from './vendor/three.module.min.js';
+import * as THREE from 'three';
+import { float, mix, pass, vec4 } from 'three/tsl';
 import { OrbitControls } from './vendor/OrbitControls.js';
+import { ao } from './vendor/GTAONode.js';
+import { MaterialLibrary } from './materials.js';
+import { LightingRig } from './lighting.js';
+import { GIBakerController } from './giBaker.js';
+import { UrbanScenery } from './scenery.js';
 import { buildSceneObjects, disposeObject3D } from './sceneBuilder.js';
 import { InteractionController } from './interaction.js';
+import { WalkthroughController } from './walkthrough.js';
 
 const canvas = document.getElementById('canvas3d');
 const viewport = document.getElementById('viewport');
 const fileSelect = document.getElementById('fileSelect');
 const dirtyDot = document.getElementById('dirtyDot');
-const btnCamera = document.getElementById('btnCamera');
-const btnCameraLabel = document.getElementById('btnCameraLabel');
+
+const btnMode3D = document.getElementById('btnMode3D');
+const btnMode2D = document.getElementById('btnMode2D');
+const btnModeWalk = document.getElementById('btnModeWalk');
 const btnResetCam = document.getElementById('btnResetCam');
+const btnRoof = document.getElementById('btnRoof');
+const btnScenery = document.getElementById('btnScenery');
+const btnRenderMenu = document.getElementById('btnRenderMenu');
+const renderPopover = document.getElementById('renderPopover');
+const backendBadge = document.getElementById('backendBadge');
+const lightingPills = document.getElementById('lightingPills');
+const materialPills = document.getElementById('materialPills');
+const qualityPills = document.getElementById('qualityPills');
+const giStatusBadge = document.getElementById('giStatusBadge');
+const btnBakeHQ = document.getElementById('btnBakeHQ');
+
 const btnSnap = document.getElementById('btnSnap');
 const btnLabels = document.getElementById('btnLabels');
 const btnFixed = document.getElementById('btnFixed');
@@ -18,10 +38,18 @@ const btnRedo = document.getElementById('btnRedo');
 const btnSave = document.getElementById('btnSave');
 const btnSaveAs = document.getElementById('btnSaveAs');
 const btnReload = document.getElementById('btnReload');
+
+const hudLeft = document.getElementById('hudLeft');
+const shortcutsHud = document.getElementById('shortcuts');
 const contextBar = document.getElementById('contextBar');
 const inspTitle = document.getElementById('inspTitle');
 const inspSub = document.getElementById('inspSub');
 const inspMetrics = document.getElementById('inspMetrics');
+const walkHud = document.getElementById('walkHud');
+const walkRoomLabel = document.getElementById('walkRoomLabel');
+const walkLockHint = document.getElementById('walkLockHint');
+const walkCrosshair = document.getElementById('walkCrosshair');
+const walkDoorPrompt = document.getElementById('walkDoorPrompt');
 const toastEl = document.getElementById('toast');
 
 const INTERIOR_ROOM_CLASSES = [
@@ -46,70 +74,239 @@ function showToast(msg, kind = 'info') {
   toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 2400);
 }
 
-// --- Three.js Renderer, Scene & Lighting ---
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+// --- Unified Three.js r187 WebGPURenderer (WebGPU primary, transparent WebGL 2.0 fallback) ---
+const renderer = new THREE.WebGPURenderer({
+  canvas,
+  antialias: true,
+  powerPreference: 'high-performance',
+});
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.08;
+renderer.toneMapping = THREE.AgXToneMapping;
+renderer.toneMappingExposure = 0.96;
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x181c24);
 
-const hemiLight = new THREE.HemisphereLight(0xf8fafc, 0x3b4456, 0.95);
-scene.add(hemiLight);
-
-const dirLight = new THREE.DirectionalLight(0xfff9f0, 1.05);
-dirLight.position.set(16, 26, 14);
-dirLight.castShadow = true;
-dirLight.shadow.mapSize.set(2048, 2048);
-dirLight.shadow.camera.near = 1;
-dirLight.shadow.camera.far = 90;
-dirLight.shadow.bias = -0.0005;
-scene.add(dirLight);
-
-const fillLight = new THREE.DirectionalLight(0xcbd9f5, 0.35);
-fillLight.position.set(-14, 14, -18);
-scene.add(fillLight);
-
-let gridHelper = null;
-function rebuildGrid(bounds) {
-  if (gridHelper) {
-    scene.remove(gridHelper);
-    gridHelper.geometry.dispose();
-    gridHelper.material.dispose();
-  }
-  const size = Math.max(30, Math.ceil((bounds.span + 10) / 5) * 5);
-  gridHelper = new THREE.GridHelper(size, size, 0x374151, 0x262d3a);
-  gridHelper.position.set(bounds.center_x, -0.21, -bounds.center_y);
-  scene.add(gridHelper);
-
-  const d = Math.max(14, bounds.span * 0.9);
-  dirLight.position.set(bounds.center_x + d * 0.8, 24, -bounds.center_y + d * 0.7);
-  dirLight.target.position.set(bounds.center_x, 0, -bounds.center_y);
-  scene.add(dirLight.target);
-  dirLight.shadow.camera.left = -d;
-  dirLight.shadow.camera.right = d;
-  dirLight.shadow.camera.top = d;
-  dirLight.shadow.camera.bottom = -d;
-  dirLight.shadow.camera.updateProjectionMatrix();
-}
-
-// --- Cameras & OrbitControls (3D Perspective + 2D Orthographic Top-Down) ---
-let cameraMode = '3d'; // '3d' | '2d'
-const perspCamera = new THREE.PerspectiveCamera(44, 1, 0.1, 250);
+// --- Cameras: 3D Perspective Orbit, 2D Top Orthographic, and Human-Scale First-Person Walk ---
+let cameraMode = '3d'; // '3d' | '2d' | 'walk'
+const perspCamera = new THREE.PerspectiveCamera(44, 1, 0.1, 680);
 const orthoCamera = new THREE.OrthographicCamera(-10, 10, 10, -10, 0.1, 250);
+const walkCamera = new THREE.PerspectiveCamera(68, 1, 0.06, 680);
 let activeCamera = perspCamera;
 
-const controls = new OrbitControls(activeCamera, canvas);
+const controls = new OrbitControls(perspCamera, canvas);
 controls.enableDamping = true;
 controls.dampingFactor = 0.08;
 controls.maxPolarAngle = Math.PI * 0.49;
 controls.minDistance = 2.0;
 controls.maxDistance = 85.0;
 
+// --- Rendering Subsystems (initialized cleanly after renderer.init()) ---
+const materialLibrary = new MaterialLibrary();
+let lightingRig = null;
+let giBaker = null;
+let urbanScenery = null;
+let renderPipeline = null;
+let activeScenePass = null;
+let activeAoPass = null;
+let gtaoDisabledByError = false;
+let rendererReady = false;
+let activeBackend = 'WebGL 2.0';
+
+let materialMode = 'realistic'; // 'realistic' | 'plan'
+let qualityTier = 'medium'; // 'low' | 'medium' | 'high'
+let userOrbitRoof = false; // Manual roof toggle in 3D Orbit mode (Walk always shows roof)
+let userOrbitScenery = false; // Manual 5th-floor scenery toggle in 3D Orbit mode (Walk always shows scenery)
 let lastBounds = { center_x: 7, center_y: 6, span: 15 };
+
+// --- Application State ---
+let state = {
+  file: '',
+  dirty: false,
+  can_undo: false,
+  can_redo: false,
+  respect_fixed: false,
+  scene: null,
+};
+let currentSelection = null;
+let showLabels = true;
+let snapEnabled = true;
+let planGroup = null;
+let builtRefs = null;
+let firstLoad = true;
+
+function shouldShowRoof() {
+  if (cameraMode === 'walk') return true;
+  if (cameraMode === '2d') return false;
+  return userOrbitRoof;
+}
+
+function shouldShowScenery() {
+  if (cameraMode === 'walk') return true;
+  if (cameraMode === '2d') return false;
+  return userOrbitScenery;
+}
+
+function updateRoofAndEditVisuals() {
+  const roofOn = shouldShowRoof();
+  const sceneryOn = shouldShowScenery();
+  if (builtRefs) {
+    if (builtRefs.roofGroup) builtRefs.roofGroup.visible = roofOn;
+    if (builtRefs.labelGroup) builtRefs.labelGroup.visible = showLabels && cameraMode !== 'walk';
+
+    // Hide subtle CAD wall outline lines in Walk mode for a photorealistic interior view
+    const showEdges = cameraMode !== 'walk';
+    for (const edge of builtRefs.wallEdgeLines || []) {
+      edge.visible = showEdges;
+    }
+  }
+  if (urbanScenery) urbanScenery.setVisible(sceneryOn);
+  if (lightingRig) lightingRig.setCameraAndSceneryMode(cameraMode, sceneryOn);
+
+  // Allow tilting slightly down toward the 5th-floor skyline when Scenery is active in Orbit mode
+  controls.maxPolarAngle = cameraMode === '3d' && sceneryOn ? Math.PI * 0.58 : Math.PI * 0.49;
+
+  btnRoof.classList.toggle('active', roofOn);
+  btnRoof.disabled = cameraMode !== '3d';
+  btnScenery.classList.toggle('active', sceneryOn);
+  btnScenery.disabled = cameraMode !== '3d';
+}
+
+function disposePostProcessing({ destroyPipeline = false } = {}) {
+  if (activeAoPass) {
+    try {
+      activeAoPass.dispose?.();
+    } catch (_) {}
+    activeAoPass = null;
+  }
+  if (activeScenePass) {
+    try {
+      activeScenePass.dispose?.();
+    } catch (_) {}
+    activeScenePass = null;
+  }
+  if (destroyPipeline && renderPipeline) {
+    try {
+      renderPipeline.dispose?.();
+    } catch (_) {}
+    renderPipeline = null;
+  }
+}
+
+function rebuildPostProcessing() {
+  disposePostProcessing({ destroyPipeline: false });
+  if (!rendererReady || gtaoDisabledByError) return;
+  try {
+    // Keep ONE single RenderPipeline instance across Low/Medium/High and 2D/3D/Walk
+    // (Three.js r187 warns against mixing RenderPipeline.render() and direct renderer.render()).
+    if (!renderPipeline) {
+      renderPipeline = new THREE.RenderPipeline(renderer);
+    }
+    const scenePass = pass(scene, activeCamera);
+    activeScenePass = scenePass;
+
+    // On Low quality or 2D Top orthographic view, bypass GTAO completely while staying on RenderPipeline
+    if (qualityTier === 'low' || cameraMode === '2d') {
+      renderPipeline.outputNode = scenePass;
+      renderPipeline.needsUpdate = true;
+      return;
+    }
+
+    const sceneColor = scenePass.getTextureNode('output');
+    const sceneDepth = scenePass.getTextureNode('depth');
+
+    const aoPass = ao(sceneDepth, null, activeCamera);
+    aoPass.resolutionScale = qualityTier === 'high' ? 1.0 : 0.65;
+    aoPass.radius.value = cameraMode === 'walk' ? 0.22 : 0.26;
+    aoPass.distanceExponent.value = 1.8;
+    aoPass.thickness.value = 1.0;
+    aoPass.scale.value = 1.0;
+    aoPass.samples.value = qualityTier === 'high' ? 24 : 16;
+
+    const aoTex = aoPass.getTextureNode();
+    // Clean subtle contact darkening (avoids stipple noise on close-up Walk textures; Baked GI provides soft room AO)
+    const aoStrength = qualityTier === 'high' ? 0.30 : 0.24;
+    const aoFactor = mix(float(1.0), aoTex.r, float(aoStrength));
+    activeAoPass = aoPass;
+    renderPipeline.outputNode = vec4(sceneColor.rgb.mul(aoFactor), sceneColor.a);
+    renderPipeline.needsUpdate = true;
+  } catch (err) {
+    console.warn('RenderPipeline/GTAO unavailable on this GPU/driver, falling back to direct render:', err);
+    gtaoDisabledByError = true;
+    disposePostProcessing({ destroyPipeline: true });
+  }
+}
+
+function applyQualityTier(tier, { notify = false } = {}) {
+  if (!['low', 'medium', 'high'].includes(tier)) tier = 'medium';
+  qualityTier = tier;
+  const maxDpr = tier === 'high' ? 2.0 : tier === 'medium' ? 1.5 : 1.0;
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
+  if (rendererReady) {
+    renderer.setRenderTarget(null);
+    updateRendererSize();
+  }
+  if (lightingRig) lightingRig.setQuality(tier);
+  rebuildPostProcessing();
+
+  for (const btn of qualityPills.querySelectorAll('.pill-btn')) {
+    btn.classList.toggle('active', btn.dataset.quality === tier);
+  }
+  if (notify) {
+    const note = tier === 'low' ? 'Low (SSAO off)' : tier === 'medium' ? 'Medium (GTAO 0.65×)' : 'High (GTAO Full)';
+    showToast(`Quality: ${note}`);
+  }
+}
+
+function applyLightingPreset(presetKey, { rebake = true } = {}) {
+  if (!lightingRig) return;
+  lightingRig.applyPreset(presetKey);
+  const preset = lightingRig.getPreset();
+  if (urbanScenery) urbanScenery.updateMood(preset);
+  const downScale = preset.downlightScale;
+  const lightsOn = downScale > 0.001;
+  if (builtRefs?.ceilingLightDiffusers) {
+    for (const d of builtRefs.ceilingLightDiffusers) {
+      d.material.color.setHex(lightsOn ? 0xfffaf0 : 0xe4e2dc);
+      d.material.emissiveIntensity = lightsOn ? (d.isWindowless ? 1.85 : 1.35) * downScale : 0.0;
+      if (d.haloMat) {
+        d.haloMat.opacity = lightsOn ? Math.min(0.85, downScale * 0.40) : 0.0;
+      }
+      if (d.haloMesh) {
+        d.haloMesh.visible = lightsOn;
+      }
+    }
+  }
+  if (builtRefs?.interiorPointLights) {
+    for (const pl of builtRefs.interiorPointLights) {
+      pl.light.intensity = lightsOn ? pl.baseIntensity * downScale : 0.0;
+      pl.light.visible = lightsOn;
+    }
+  }
+  for (const btn of lightingPills.querySelectorAll('.pill-btn')) {
+    btn.classList.toggle('active', btn.dataset.preset === presetKey);
+  }
+  if (rebake && giBaker && state.scene) {
+    giBaker.scheduleBake(lightingRig.getGIBakeParams(), { delayMs: 80, includeRoof: true });
+  }
+}
+
+function applyMaterialMode(mode, { notify = false } = {}) {
+  if (mode !== 'realistic' && mode !== 'plan') mode = 'realistic';
+  materialMode = mode;
+  if (builtRefs?.roomMeshes) {
+    for (const mesh of builtRefs.roomMeshes.values()) {
+      const room = mesh.userData?.spec;
+      if (room) materialLibrary.applyMaterialModeToFloor(mesh.material, room, materialMode);
+    }
+  }
+  for (const btn of materialPills.querySelectorAll('.pill-btn')) {
+    btn.classList.toggle('active', btn.dataset.mat === mode);
+  }
+  if (notify) {
+    showToast(mode === 'realistic' ? 'Materials: Realistic PBR' : 'Materials: Plan Colors');
+  }
+}
 
 function updateRendererSize() {
   const w = Math.max(1, viewport.clientWidth);
@@ -119,6 +316,9 @@ function updateRendererSize() {
 
   perspCamera.aspect = aspect;
   perspCamera.updateProjectionMatrix();
+
+  walkCamera.aspect = aspect;
+  walkCamera.updateProjectionMatrix();
 
   const halfH = Math.max(4, lastBounds.span * 0.68);
   orthoCamera.left = -halfH * aspect;
@@ -152,48 +352,91 @@ function fitCameraToBounds(bounds) {
   controls.update();
 }
 
-function setCameraMode(mode) {
+// --- Human-Scale First-Person Walkthrough Controller ---
+const walkthrough = new WalkthroughController({
+  domElement: canvas,
+  camera: walkCamera,
+  onRoomChange: (room) => {
+    walkRoomLabel.textContent = room
+      ? `${room.display_name} · ${room.area_sqm.toFixed(1)} m²`
+      : 'Exterior / Balcony';
+  },
+  onDoorPrompt: (text) => {
+    if (text && cameraMode === 'walk') {
+      walkDoorPrompt.textContent = text;
+      walkDoorPrompt.classList.remove('hidden');
+    } else {
+      walkDoorPrompt.classList.add('hidden');
+    }
+  },
+  onPointerLockChange: (locked) => {
+    walkCrosshair.classList.toggle('hidden', !locked || cameraMode !== 'walk');
+    walkLockHint.classList.toggle('hidden', locked);
+  },
+  onRequestExit: () => {
+    if (!renderPopover.classList.contains('hidden')) {
+      renderPopover.classList.add('hidden');
+      btnRenderMenu.classList.remove('active');
+      return;
+    }
+    setCameraMode('3d');
+  },
+});
+
+function setCameraMode(mode, { resetWalkSpawn = true } = {}) {
+  const prevMode = cameraMode;
+  if (prevMode === 'walk' && mode !== 'walk') {
+    walkthrough.exit();
+  }
+
   cameraMode = mode;
   const cx = controls.target.x;
   const cz = controls.target.z;
 
-  if (mode === '2d') {
-    activeCamera = orthoCamera;
-    orthoCamera.position.set(cx, 40, cz + 0.001);
-    orthoCamera.lookAt(cx, 0, cz);
-    controls.object = orthoCamera;
-    controls.enableRotate = false;
-    controls.screenSpacePanning = true;
-    btnCameraLabel.textContent = '2D Top';
-    btnCamera.classList.add('active');
+  btnMode3D.classList.toggle('active', mode === '3d');
+  btnMode2D.classList.toggle('active', mode === '2d');
+  btnModeWalk.classList.toggle('active', mode === 'walk');
+
+  if (mode === 'walk') {
+    activeCamera = walkCamera;
+    // Disable interaction FIRST so any active drag cancellation cannot re-enable OrbitControls!
+    interaction.setEnabled(false);
+    controls.enabled = false;
+    hudLeft.classList.add('hidden');
+    shortcutsHud.classList.add('hidden');
+    walkHud.classList.remove('hidden');
+    walkthrough.enter({ resetPosition: resetWalkSpawn });
   } else {
-    activeCamera = perspCamera;
-    controls.object = perspCamera;
-    controls.enableRotate = true;
-    controls.screenSpacePanning = false;
-    btnCameraLabel.textContent = '3D Orbit';
-    btnCamera.classList.remove('active');
+    walkHud.classList.add('hidden');
+    walkDoorPrompt.classList.add('hidden');
+    walkCrosshair.classList.add('hidden');
+    hudLeft.classList.remove('hidden');
+    shortcutsHud.classList.remove('hidden');
+    interaction.setEnabled(true);
+    controls.enabled = true;
+
+    if (mode === '2d') {
+      activeCamera = orthoCamera;
+      orthoCamera.position.set(cx, 40, cz + 0.001);
+      orthoCamera.lookAt(cx, 0, cz);
+      controls.object = orthoCamera;
+      controls.enableRotate = false;
+      controls.screenSpacePanning = true;
+    } else {
+      activeCamera = perspCamera;
+      controls.object = perspCamera;
+      controls.enableRotate = true;
+      controls.screenSpacePanning = false;
+    }
+    controls.update();
   }
+
+  updateRoofAndEditVisuals();
   updateRendererSize();
-  controls.update();
+  rebuildPostProcessing();
 }
 
-// --- Application State & Contextual HUD ---
-let state = {
-  file: '',
-  dirty: false,
-  can_undo: false,
-  can_redo: false,
-  respect_fixed: false,
-  scene: null,
-};
-let currentSelection = null;
-let showLabels = true;
-let snapEnabled = true;
-let planGroup = null;
-let labelGroupRef = null;
-let firstLoad = true;
-
+// --- API & Plan Mutations ---
 async function apiJson(url, options = {}) {
   const resp = await fetch(url, {
     headers: { 'Content-Type': 'application/json' },
@@ -429,7 +672,7 @@ function renderInspector(info, dragInfo = null) {
       (state.scene?.walls?.reduce((acc, w) => acc + (w.openings?.length || 0), 0) ?? 0) +
       (state.scene?.unhosted_openings?.length ?? 0);
     const rCount = state.scene?.rooms?.length ?? 0;
-    inspSub.textContent = 'Drag walls, corners, railings, or openings · Click rooms or open passages to tweak.';
+    inspSub.textContent = 'Drag walls, corners, railings, or openings · Press 1 to walk inside.';
     inspMetrics.innerHTML =
       `<span class="metric-chip">${rCount} rooms</span>` +
       `<span class="metric-chip">${wCount} walls</span>` +
@@ -447,7 +690,6 @@ function renderInspector(info, dragInfo = null) {
     inspSub.textContent = s.adjacent_rooms?.length
       ? `Rooms: ${s.adjacent_rooms.join(', ')}`
       : 'Building perimeter wall';
-
     chips.push(`<span class="metric-chip">${axisLabel}</span>`);
     chips.push(`<span class="metric-chip">len ${s.length.toFixed(2)}m</span>`);
     chips.push(`<span class="metric-chip">${s.axis === 'H' ? 'Y' : 'X'} = ${(s.coord + (dragInfo?.delta || 0)).toFixed(2)}m</span>`);
@@ -527,7 +769,7 @@ function renderInspector(info, dragInfo = null) {
   inspMetrics.innerHTML = chips.join('');
 }
 
-// --- Opening Quick Actions (used by both contextual bar and keyboard shortcuts) ---
+// --- Opening Quick Actions ---
 function centerSelectedOpening() {
   if (currentSelection?.kind !== 'opening') return;
   const op = currentSelection.spec;
@@ -586,18 +828,40 @@ const interaction = new InteractionController({
   onNotice: (msg, kind) => showToast(msg, kind),
 });
 
-function rebuildPlanVisuals() {
+function rebuildPlanVisuals({ resetWalkSpawn = false } = {}) {
   if (!state.scene) return;
   if (planGroup) {
     scene.remove(planGroup);
     disposeObject3D(planGroup);
   }
-  const built = buildSceneObjects(state.scene, { showLabels });
-  planGroup = built.root;
-  labelGroupRef = built.labelGroup;
+  const downScale = lightingRig ? lightingRig.getPreset().downlightScale : 0.6;
+  builtRefs = buildSceneObjects(state.scene, {
+    showLabels: showLabels && cameraMode !== 'walk',
+    materialLibrary,
+    materialMode,
+    showRoof: shouldShowRoof(),
+    downlightEmissiveScale: downScale,
+  });
+  planGroup = builtRefs.root;
   scene.add(planGroup);
-  rebuildGrid(state.scene.bounds);
-  interaction.attachScene(state.scene, built, scene);
+
+  if (lightingRig) {
+    lightingRig.setGIActive(false);
+    lightingRig.fitBounds(state.scene.bounds);
+  }
+  if (urbanScenery) {
+    urbanScenery.rebuildForScene(state.scene);
+    if (lightingRig) urbanScenery.updateMood(lightingRig.getPreset());
+  }
+  interaction.attachScene(state.scene, builtRefs, scene);
+  walkthrough.attachScene(state.scene, builtRefs.openingGroups, { resetPosition: resetWalkSpawn });
+  updateRoofAndEditVisuals();
+
+  // Bind packed `uv1` atlas and launch non-blocking automatic GI lightmap bake
+  if (giBaker && lightingRig) {
+    giBaker.bindScene(state.scene, builtRefs.atlasLayout, builtRefs.bakeableMaterials);
+    giBaker.scheduleBake(lightingRig.getGIBakeParams(), { delayMs: 280, includeRoof: true });
+  }
 }
 
 function syncToolbar() {
@@ -613,13 +877,14 @@ function syncToolbar() {
 }
 
 function applyPlanState(next, { refitCamera = false } = {}) {
+  const switchedFile = next.file && next.file !== state.file;
   state = { ...state, ...next };
   if (fileSelect.value !== state.file) {
     const optExists = Array.from(fileSelect.options).some((o) => o.value === state.file);
     if (optExists) fileSelect.value = state.file;
   }
   syncToolbar();
-  rebuildPlanVisuals();
+  rebuildPlanVisuals({ resetWalkSpawn: switchedFile || refitCamera });
   if (refitCamera || firstLoad) {
     fitCameraToBounds(state.scene.bounds);
     firstLoad = false;
@@ -655,7 +920,7 @@ async function loadPlan(filename = null, { refitCamera = true } = {}) {
   }
 }
 
-// --- Toolbar & Keyboard Wiring ---
+// --- Toolbar, Popover & Keyboard Wiring ---
 fileSelect.addEventListener('change', async () => {
   const nextFile = fileSelect.value;
   if (state.dirty && !window.confirm(`Discard unsaved changes to ${state.file}?`)) {
@@ -665,9 +930,68 @@ fileSelect.addEventListener('change', async () => {
   await loadPlan(nextFile, { refitCamera: true });
 });
 
-btnCamera.addEventListener('click', () => setCameraMode(cameraMode === '3d' ? '2d' : '3d'));
+btnMode3D.addEventListener('click', () => setCameraMode('3d'));
+btnMode2D.addEventListener('click', () => setCameraMode('2d'));
+btnModeWalk.addEventListener('click', () => setCameraMode('walk', { resetWalkSpawn: true }));
+
 btnResetCam.addEventListener('click', () => {
-  if (state.scene) fitCameraToBounds(state.scene.bounds);
+  if (cameraMode === 'walk') {
+    walkthrough.spawnAtDefault();
+    showToast('Respawned at apartment entrance');
+  } else if (state.scene) {
+    fitCameraToBounds(state.scene.bounds);
+  }
+});
+
+btnRoof.addEventListener('click', () => {
+  if (cameraMode !== '3d') return;
+  userOrbitRoof = !userOrbitRoof;
+  updateRoofAndEditVisuals();
+  showToast(userOrbitRoof ? 'Roof visible' : 'Dollhouse cutaway (roof hidden)');
+});
+
+btnScenery.addEventListener('click', () => {
+  if (cameraMode !== '3d') return;
+  userOrbitScenery = !userOrbitScenery;
+  updateRoofAndEditVisuals();
+  showToast(userOrbitScenery ? '5th-floor Urban Parkside scenery visible' : 'Studio editing backdrop');
+});
+
+btnRenderMenu.addEventListener('click', (ev) => {
+  ev.stopPropagation();
+  const isOpen = !renderPopover.classList.contains('hidden');
+  renderPopover.classList.toggle('hidden', isOpen);
+  btnRenderMenu.classList.toggle('active', !isOpen);
+});
+
+renderPopover.addEventListener('click', (ev) => ev.stopPropagation());
+window.addEventListener('click', () => {
+  renderPopover.classList.add('hidden');
+  btnRenderMenu.classList.remove('active');
+});
+
+lightingPills.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('.pill-btn');
+  if (!btn?.dataset?.preset) return;
+  applyLightingPreset(btn.dataset.preset, { rebake: true });
+});
+
+materialPills.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('.pill-btn');
+  if (!btn?.dataset?.mat) return;
+  applyMaterialMode(btn.dataset.mat, { notify: true });
+});
+
+qualityPills.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('.pill-btn');
+  if (!btn?.dataset?.quality) return;
+  applyQualityTier(btn.dataset.quality, { notify: true });
+});
+
+btnBakeHQ.addEventListener('click', () => {
+  if (!giBaker || !lightingRig) return;
+  giBaker.triggerHighQualityBake(lightingRig.getGIBakeParams(), true);
+  showToast('Running High-Quality GI lightmap bake…');
 });
 
 btnSnap.addEventListener('click', () => {
@@ -678,7 +1002,7 @@ btnSnap.addEventListener('click', () => {
 
 btnLabels.addEventListener('click', () => {
   showLabels = !showLabels;
-  if (labelGroupRef) labelGroupRef.visible = showLabels;
+  updateRoofAndEditVisuals();
   syncToolbar();
 });
 
@@ -760,6 +1084,37 @@ window.addEventListener('keydown', (ev) => {
 
   const mod = ev.ctrlKey || ev.metaKey;
   const keyLower = ev.key.toLowerCase();
+
+  // Global camera mode switching works from any mode (including Walk mode)
+  if (!mod && ev.key === '1') {
+    setCameraMode('walk', { resetWalkSpawn: cameraMode !== 'walk' });
+    return;
+  }
+  if (!mod && ev.key === '2') {
+    setCameraMode('2d');
+    return;
+  }
+  if (!mod && ev.key === '3') {
+    setCameraMode('3d');
+    return;
+  }
+  if (!mod && keyLower === 'm') {
+    applyMaterialMode(materialMode === 'realistic' ? 'plan' : 'realistic', { notify: true });
+    return;
+  }
+  if (!mod && keyLower === 'r') {
+    if (cameraMode === 'walk') {
+      walkthrough.spawnAtDefault();
+      showToast('Respawned inside apartment');
+    } else if (state.scene) {
+      fitCameraToBounds(state.scene.bounds);
+    }
+    return;
+  }
+
+  // In Walk mode, skip editing shortcuts so WASD/E/Shift stay clean
+  if (cameraMode === 'walk') return;
+
   if (mod && keyLower === 'z') {
     ev.preventDefault();
     if (ev.shiftKey) doRedo();
@@ -777,6 +1132,8 @@ window.addEventListener('keydown', (ev) => {
     return;
   }
   if (ev.key === 'Escape') {
+    renderPopover.classList.add('hidden');
+    btnRenderMenu.classList.remove('active');
     interaction.deselect();
   } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
     if (currentSelection?.kind === 'opening') {
@@ -793,12 +1150,10 @@ window.addEventListener('keydown', (ev) => {
       ev.preventDefault();
       centerSelectedOpening();
     }
-  } else if (ev.key === '2') {
-    setCameraMode('2d');
-  } else if (ev.key === '3') {
-    setCameraMode('3d');
-  } else if (keyLower === 'r') {
-    if (state.scene) fitCameraToBounds(state.scene.bounds);
+  } else if (keyLower === 't') {
+    btnRoof.click();
+  } else if (keyLower === 'v') {
+    btnScenery.click();
   } else if (keyLower === 'g') {
     btnSnap.click();
   } else if (keyLower === 'l') {
@@ -808,20 +1163,82 @@ window.addEventListener('keydown', (ev) => {
 
 window.addEventListener('resize', updateRendererSize);
 
-function animate() {
+function detectDefaultQuality(isWebGPU) {
+  try {
+    if (isWebGPU) return 'high';
+    const gl = renderer.backend?.gl;
+    if (gl) {
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      const rName = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '') : '';
+      if (/swiftshader|llvmpipe|software|microsoft basic/i.test(rName)) {
+        return 'low';
+      }
+    }
+  } catch (_) {
+    // Default safely to medium
+  }
+  return 'medium';
+}
+
+let lastFrameTs = performance.now();
+function animate(now) {
   requestAnimationFrame(animate);
-  controls.update();
+  if (!rendererReady) return;
+  const dt = Math.min((now - lastFrameTs) / 1000, 0.05);
+  lastFrameTs = now;
+
+  if (cameraMode === 'walk') {
+    walkthrough.update(dt);
+  } else {
+    controls.update();
+  }
+
+  if (renderPipeline) {
+    try {
+      renderPipeline.render();
+      return;
+    } catch (err) {
+      console.warn('GTAO render error, switching to direct render:', err);
+      gtaoDisabledByError = true;
+      disposePostProcessing({ destroyPipeline: true });
+    }
+  }
   renderer.render(scene, activeCamera);
 }
 
-// --- Bootstrap ---
+// --- Async Bootstrap ---
 (async function init() {
-  updateRendererSize();
-  animate();
   try {
+    await renderer.init();
+    rendererReady = true;
+
+    const isWebGPU = Boolean(renderer.backend?.isWebGPUBackend);
+    activeBackend = isWebGPU ? 'WebGPU' : 'WebGL 2.0';
+    backendBadge.textContent = activeBackend;
+    backendBadge.classList.toggle('webgpu', isWebGPU);
+
+    lightingRig = new LightingRig(renderer, scene);
+    urbanScenery = new UrbanScenery(scene);
+    giBaker = new GIBakerController({
+      onStatusChange: (status, label) => {
+        giStatusBadge.textContent = label;
+        giStatusBadge.className = `gi-status ${status === 'ready' ? 'ready' : status === 'baking' || status === 'refining' || status === 'queued' ? 'baking' : ''}`;
+      },
+      onLightmapReady: (ready) => {
+        if (lightingRig) lightingRig.setGIActive(ready);
+      },
+    });
+
+    applyQualityTier(detectDefaultQuality(isWebGPU), { notify: false });
+    applyLightingPreset('golden', { rebake: false });
+    updateRoofAndEditVisuals();
+    updateRendererSize();
+    requestAnimationFrame(animate);
+
     await refreshFileList();
     await loadPlan(null, { refitCamera: true });
   } catch (err) {
-    showToast(err.message, 'error');
+    console.error('3D Viewer initialization failed:', err);
+    showToast(err?.message || 'Failed to initialize 3D renderer', 'error');
   }
 })();

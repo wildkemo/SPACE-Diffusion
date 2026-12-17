@@ -292,11 +292,11 @@ def test_http_server_session_workflow_and_security(tmp_path: Path) -> None:
         st, ctype, body = _req("/")
         assert st == 200 and "text/html" in ctype and b"app.js" in body
 
-        st, ctype, body = _req("/static/vendor/three.module.min.js")
+        st, ctype, body = _req("/static/vendor/three.webgpu.js")
         assert st == 200 and "javascript" in ctype and len(body) > 100_000
 
         st, ctype, body = _req("/static/vendor/OrbitControls.js")
-        assert st == 200 and b"./three.module.min.js" in body
+        assert st == 200 and b"from 'three'" in body
 
         # 2. File listing ignores summary.json
         st, _, raw_b = _req("/api/files")
@@ -599,3 +599,89 @@ def test_upgraded_http_api_and_dxf_ifc_roundtrip(tmp_path: Path) -> None:
     logger = ifcopenshell.validate.json_logger()
     ifcopenshell.validate.validate(ifc_model, logger, express_rules=True)
     assert len(logger.statements) == 0, f"IFC4 validation errors: {logger.statements}"
+
+
+def test_roof_polygons_ceiling_lights_and_walk_spawn_metadata() -> None:
+    """ViewerScene synthesizes watertight roof polygons (open over balconies), interior ceiling lights, and safe walk spawn."""
+    raw = _make_synthetic_plan()
+    scene = synthesize_viewer_scene(raw)
+
+    # 1. Roof covers every interior room polygon and excludes the external balcony
+    assert len(scene.roof_polygons) >= 1
+    from shapely.ops import unary_union
+
+    roof_u = unary_union([Polygon(coords) for coords in scene.roof_polygons])
+    balc_spec = next(r for r in scene.rooms if r.is_external)
+    balc_poly = Polygon(balc_spec.coords)
+    assert roof_u.intersection(balc_poly).area < 0.25  # Balcony remains open to the sky
+
+    for r in scene.rooms:
+        if r.is_external:
+            continue
+        rp = Polygon(r.coords)
+        assert roof_u.intersection(rp).area / max(rp.area, 1e-6) > 0.99
+
+    # 2. Every interior room has at least one strictly-interior ceiling downlight
+    interior_ids = {r.id for r in scene.rooms if not r.is_external}
+    light_rooms = {lt["room_id"] for lt in scene.ceiling_lights}
+    assert interior_ids.issubset(light_rooms)
+    room_poly_map = {r.id: Polygon(r.coords) for r in scene.rooms}
+    from shapely.geometry import Point
+
+    for lt in scene.ceiling_lights:
+        pt = Point(lt["pos"][0], lt["pos"][1])
+        assert room_poly_map[lt["room_id"]].contains(pt)
+        assert lt["z"] < scene.config.wall_height_m
+
+    # 3. Walk spawn lands strictly inside an interior room (preferring foyer/living)
+    assert scene.walk_spawn is not None
+    sp_pt = Point(scene.walk_spawn["pos"][0], scene.walk_spawn["pos"][1])
+    assert scene.walk_spawn["room_id"] in interior_ids
+    assert room_poly_map[scene.walk_spawn["room_id"]].contains(sp_pt)
+    assert np.isfinite(scene.walk_spawn["yaw_rad"])
+
+
+def test_offline_webgpu_and_walkthrough_static_assets_served(tmp_path: Path) -> None:
+    """All vendored Three.js r187 WebGPU/TSL assets and new viewer modules are served 100% offline with JS MIME."""
+    plan_file = tmp_path / "static_check.json"
+    save_raw_plan(_make_synthetic_plan(), plan_file)
+
+    server = create_server(plan_file, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    required_js = [
+        "/static/vendor/three.core.js",
+        "/static/vendor/three.webgpu.js",
+        "/static/vendor/three.tsl.js",
+        "/static/vendor/OrbitControls.js",
+        "/static/vendor/GTAONode.js",
+        "/static/materials.js",
+        "/static/lighting.js",
+        "/static/giBaker.js",
+        "/static/giWorker.js",
+        "/static/scenery.js",
+        "/static/walkthrough.js",
+        "/static/sceneBuilder.js",
+        "/static/interaction.js",
+        "/static/app.js",
+    ]
+    try:
+        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+            assert resp.status == 200
+            assert 'type="importmap"' in html
+            assert "/static/vendor/three.webgpu.js" in html
+
+        for asset in required_js:
+            with urllib.request.urlopen(f"{base}{asset}", timeout=5) as resp:
+                assert resp.status == 200, f"Missing offline asset {asset}"
+                ctype = resp.headers.get("Content-Type", "")
+                assert "javascript" in ctype.lower(), f"Bad MIME for {asset}: {ctype}"
+                assert len(resp.read()) > 100
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

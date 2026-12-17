@@ -317,6 +317,9 @@ class ViewerScene:
     bounds: Dict[str, float]
     corners: List[CornerSpec] = field(default_factory=list)
     open_seams: List[OpenSeamSpec] = field(default_factory=list)
+    roof_polygons: List[List[List[float]]] = field(default_factory=list)
+    ceiling_lights: List[Dict[str, Any]] = field(default_factory=list)
+    walk_spawn: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -329,6 +332,12 @@ class ViewerScene:
             "railings": [r.to_dict() for r in self.railings],
             "corners": [c.to_dict() for c in self.corners],
             "open_seams": [s.to_dict() for s in self.open_seams],
+            "roof_polygons": [
+                [[round(float(pt[0]), 5), round(float(pt[1]), 5)] for pt in poly]
+                for poly in self.roof_polygons
+            ],
+            "ceiling_lights": self.ceiling_lights,
+            "walk_spawn": self.walk_spawn,
             "room_palette": dict(ROOM_FLOOR_COLORS),
             "bounds": {k: round(float(v), 5) for k, v in self.bounds.items()},
         }
