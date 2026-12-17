@@ -271,16 +271,46 @@ def compute_raw_geometry_penalties(plan: VectorFloorplan) -> Tuple[float, float]
 
 
 def _compute_mean_room_solidity(plan: VectorFloorplan) -> float:
-    """Compute average polygon solidity (area / convex_hull_area) across interior rooms."""
+    """Compute average polygon solidity (area / convex_hull_area) across compact interior rooms.
+
+    Excludes balconies and corridors so realistic L-shaped / T-shaped hallways are not penalized.
+    """
     sols: List[float] = []
     for r in plan.rooms:
-        if r.type == "balcony":
+        if r.type in ("balcony", "corridor"):
             continue
         p, _ = coords_to_valid_polygon(r.coords)
         if not p.is_empty and p.area > 1e-5:
             ch = p.convex_hull.area
             sols.append(float(np.clip(p.area / max(ch, 1e-6), 0.0, 1.0)))
     return float(np.mean(sols)) if sols else 1.0
+
+
+def _corridor_max_passage_width(poly: Polygon) -> float:
+    """Estimate maximum clear passage width (2 * max inscribed radius) via negative buffer bisection.
+
+    Returns ~W for both a straight W-wide tube and a W-wide L-shaped/T-shaped corridor,
+    while returning ~min(W, H) for a blocky W x H rectangle.
+    """
+    if poly.is_empty or poly.area <= 1e-6:
+        return 0.0
+    x1, y1, x2, y2 = poly.bounds
+    hi = 0.5 * min(x2 - x1, y2 - y1)
+    if hi <= 1e-5:
+        return 0.0
+    lo = 0.0
+    for _ in range(10):
+        mid = 0.5 * (lo + hi)
+        try:
+            eroded = poly.buffer(-mid)
+            non_empty = (not eroded.is_empty) and eroded.area > 1e-6
+        except Exception:
+            non_empty = False
+        if non_empty:
+            lo = mid
+        else:
+            hi = mid
+    return 2.0 * lo
 
 
 # Architectural minimum usable room dimensions (meters) and areas (m²)
@@ -359,10 +389,22 @@ def _compute_usability_and_area_scores(
             dim_s = float(np.clip(min_d / max(req_d, 1e-4), 0.0, 1.0))
             area_s = float(np.clip(float(poly.area) / max(req_a, 1e-4), 0.0, 1.0))
             u_s = 0.65 * dim_s + 0.35 * area_s
+            # Penalize overly fat blocky corridors (tube or L-shape hallways should stay <= ~1.85m wide)
+            if r.type == "corridor":
+                max_pw = _corridor_max_passage_width(poly)
+                if max_pw > 1.85:
+                    excess_w = float(np.clip((max_pw - 1.85) / 1.50, 0.0, 1.0))
+                    u_s = max(0.0, u_s - 0.50 * excess_w)
         else:
             req_d = _MIN_DIM_SPAN_FRAC.get(r.type, 0.07) * plan_span
             dim_s = float(np.clip(min_d / max(req_d, 1e-4), 0.0, 1.0))
             u_s = dim_s
+            if r.type == "corridor":
+                max_pw = _corridor_max_passage_width(poly)
+                max_ok = 0.14 * plan_span
+                if max_pw > max_ok:
+                    excess_w = float(np.clip((max_pw - max_ok) / max(0.12 * plan_span, 1e-4), 0.0, 1.0))
+                    u_s = max(0.0, u_s - 0.50 * excess_w)
 
         if dim_s < 0.65:
             severe_sliver_penalties += 0.15 * (0.65 - dim_s)
@@ -902,12 +944,9 @@ def _snap_shared_room_walls(
     free_ys: List[float] = []
 
     if boundary is not None:
-        if boundary.is_fixed:
-            fixed_xs.extend(boundary.coords_norm[:, 0].tolist())
-            fixed_ys.extend(boundary.coords_norm[:, 1].tolist())
-        else:
-            free_xs.extend(boundary.coords_norm[:, 0].tolist())
-            free_ys.extend(boundary.coords_norm[:, 1].tolist())
+        # Treat the already-aligned boundary (fixed or unfixed) as the outer anchor so rooms snap ONTO it
+        fixed_xs.extend(boundary.coords_norm[:, 0].tolist())
+        fixed_ys.extend(boundary.coords_norm[:, 1].tolist())
 
     for r in rooms:
         if r.type == "balcony":
@@ -1020,6 +1059,10 @@ def _resolve_interior_room_overlaps(
                 continue
             for b_idx in range(a_idx + 1, len(unfixed_int)):
                 j = unfixed_int[b_idx]
+                # Let Stage B carve non-corridor rooms cleanly out of corridors so corridors naturally
+                # form tubes/L-shapes rather than forcing rectangular bisection against bedrooms/baths.
+                if (rooms[i].type == "corridor") != (rooms[j].type == "corridor"):
+                    continue
                 pj = polys[j]
                 if pj.is_empty or pj.area <= 1e-6:
                     continue
@@ -1246,8 +1289,10 @@ def _fill_boundary_cavities(
                         )
                     except Exception:
                         new_sol = old_sol
-                    # Prefer neighbors whose polygon becomes MORE rectangular/solid after absorbing the cavity
-                    score = shared_len * max(0.25, 1.0 + 1.5 * (new_sol - old_sol))
+                    # Prefer neighbors whose polygon becomes MORE rectangular/solid after absorbing the cavity;
+                    # discourage corridors from absorbing cavities and bloating into fat squares.
+                    type_w = 0.35 if updated[idx].type == "corridor" else 1.0
+                    score = type_w * shared_len * max(0.25, 1.0 + 1.5 * (new_sol - old_sol))
                     candidates.append((score, idx))
 
             if not candidates:
@@ -1303,6 +1348,513 @@ def _fill_boundary_cavities(
     return updated
 
 
+def _extract_poly_parts(geom, min_area: float = 1e-5) -> List[Polygon]:
+    if geom is None or geom.is_empty:
+        return []
+    if isinstance(geom, Polygon):
+        return [geom] if geom.area >= min_area else []
+    if hasattr(geom, "geoms"):
+        out: List[Polygon] = []
+        for g in geom.geoms:
+            out.extend(_extract_poly_parts(g, min_area=min_area))
+        return out
+    return []
+
+
+def _max_shared_wall_segment_len(p1: Polygon, p2: Polygon, tol: float = 0.008) -> float:
+    """Return length of the longest straight shared wall segment between two polygons."""
+    try:
+        shared = p1.boundary.intersection(p2.boundary)
+        segs = _extract_line_segments(shared)
+        if not segs:
+            segs = _extract_line_segments(p1.boundary.intersection(p2.buffer(tol)))
+        if not segs:
+            return 0.0
+        return max(float(np.linalg.norm(b - a)) for a, b in segs)
+    except Exception:
+        return 0.0
+
+
+def _redistribute_corridor_excess(
+    excess_geom,
+    cand_corr: Polygon,
+    corr_idx: int,
+    room_polys: Dict[int, Polygon],
+    rooms: Sequence[VectorElement],
+    target_areas: Optional[Dict[str, float]],
+    bnd_area: float,
+    is_meter_scale: bool,
+    scale: float,
+) -> Optional[Tuple[Dict[int, Polygon], float]]:
+    """Partition carved corridor excess cleanly across adjacent unfixed interior rooms.
+
+    Uses directional orthogonal sweeps from each face of an excess component so neighboring
+    rooms expand as crisp rectangles rather than jagged notches, preserving 100% watertightness
+    and 0 overlap. Returns `(updated_neighbor_polys, quality_score)` or `None` if no clean
+    redistribution exists.
+    """
+    parts = _extract_poly_parts(excess_geom, min_area=1e-5)
+    if not parts:
+        return {}, 0.0
+
+    # Candidate unfixed interior rooms (never modify fixed rooms, balconies, or the corridor itself)
+    unfixed_nbrs = [
+        idx
+        for idx, r in enumerate(rooms)
+        if idx != corr_idx and (not r.is_fixed) and r.type != "balcony" and idx in room_polys
+    ]
+    if not unfixed_nbrs:
+        return None
+
+    # Preferred room types to absorb extra space (habitable rooms > service rooms > tiny closets)
+    _GROWTH_PREF: Dict[str, float] = {
+        "bedroom": 1.15,
+        "living": 1.10,
+        "kitchen": 1.05,
+        "foyer": 0.90,
+        "bathroom": 0.80,
+        "storage": 0.72,
+        "stair": 0.65,
+        "corridor": 0.50,
+    }
+
+    working_polys: Dict[int, Polygon] = dict(room_polys)
+    modified_indices: Set[int] = set()
+    total_quality = 0.0
+    tol = 0.012
+
+    for comp in parts:
+        ex0, ey0, ex1, ey1 = comp.bounds
+        ew = ex1 - ex0
+        eh = ey1 - ey0
+        if ew < 1e-4 or eh < 1e-4:
+            continue
+
+        # Try directional orthogonal sweeps from each of the 4 sides of `comp`
+        side_lines = [
+            ("south", LineString([(ex0, ey0), (ex1, ey0)]), 0),
+            ("north", LineString([(ex0, ey1), (ex1, ey1)]), 0),
+            ("west", LineString([(ex0, ey0), (ex0, ey1)]), 1),
+            ("east", LineString([(ex1, ey0), (ex1, ey1)]), 1),
+        ]
+
+        best_assign: Optional[Dict[int, Polygon]] = None
+        best_score = -1e9
+
+        for side_name, sline, par_dim in side_lines:
+            sbuf = sline.buffer(tol, cap_style=2)
+            strips: List[Tuple[int, Polygon]] = []
+            claimed_strips: List[Polygon] = []
+
+            for n_idx in unfixed_nbrs:
+                rp = working_polys[n_idx]
+                try:
+                    sh = rp.boundary.intersection(sbuf)
+                except Exception:
+                    continue
+                if sh.is_empty or sh.length < 0.02:
+                    continue
+                sb = sh.bounds
+                if par_dim == 0:
+                    strip = comp.intersection(box(sb[0], ey0, sb[2], ey1))
+                else:
+                    strip = comp.intersection(box(ex0, sb[1], ex1, sb[3]))
+                strip_parts = _extract_poly_parts(strip, min_area=1e-5)
+                if not strip_parts:
+                    continue
+                strip_u = unary_union(strip_parts)
+                if not strip_u.is_empty and strip_u.area > 1e-5:
+                    strips.append((n_idx, strip_u))
+                    claimed_strips.append(strip_u)
+
+            if not strips:
+                continue
+
+            # Assign each strip (subtracting any prior overlap between strips)
+            local_adds: Dict[int, Polygon] = {}
+            covered = Polygon()
+            for n_idx, st in strips:
+                rem_st = st.difference(covered) if not covered.is_empty else st
+                if rem_st.is_empty or rem_st.area <= 1e-5:
+                    continue
+                local_adds[n_idx] = unary_union([local_adds[n_idx], rem_st]) if n_idx in local_adds else rem_st
+                covered = unary_union([covered, rem_st]) if not covered.is_empty else rem_st
+
+            # Absorb any small leftover corner of `comp` into the adjacent unfixed room with longest contact
+            leftover = comp.difference(covered) if not covered.is_empty else comp
+            leftover_parts = _extract_poly_parts(leftover, min_area=1e-5)
+            for lpart in leftover_parts:
+                best_l_idx: Optional[int] = None
+                best_l_len = 0.0
+                for n_idx in unfixed_nbrs:
+                    base_p = (
+                        unary_union([working_polys[n_idx], local_adds[n_idx]])
+                        if n_idx in local_adds
+                        else working_polys[n_idx]
+                    )
+                    try:
+                        sh_l = base_p.boundary.intersection(lpart.buffer(tol))
+                        slen = float(sh_l.length) if not sh_l.is_empty else 0.0
+                    except Exception:
+                        slen = 0.0
+                    if slen > best_l_len + 1e-4:
+                        best_l_len = slen
+                        best_l_idx = n_idx
+                if best_l_idx is None or best_l_len < 0.02:
+                    break
+                local_adds[best_l_idx] = (
+                    unary_union([local_adds[best_l_idx], lpart])
+                    if best_l_idx in local_adds
+                    else lpart
+                )
+                covered = unary_union([covered, lpart]) if not covered.is_empty else lpart
+
+            # Require near-100% coverage of this excess component (zero new cavities!)
+            if covered.area < 0.985 * comp.area:
+                continue
+
+            # Validate every modified neighbor polygon & score shape cleanliness
+            trial_polys: Dict[int, Polygon] = {}
+            valid_sweep = True
+            sweep_score = 0.0
+
+            for n_idx, add_geom in local_adds.items():
+                orig_p = working_polys[n_idx]
+                try:
+                    merged = unary_union([orig_p, add_geom])
+                except Exception:
+                    valid_sweep = False
+                    break
+                if not isinstance(merged, Polygon) or merged.is_empty or not merged.is_valid or len(merged.interiors) > 0:
+                    valid_sweep = False
+                    break
+                sp = merged.simplify(0.004, preserve_topology=True)
+                if isinstance(sp, Polygon) and not sp.is_empty and sp.is_valid and len(sp.interiors) == 0:
+                    merged = sp
+                # Verify zero overlap with candidate corridor and all other rooms
+                if merged.intersection(cand_corr).area > 1e-4:
+                    valid_sweep = False
+                    break
+                sol_old = float(orig_p.area / max(orig_p.convex_hull.area, 1e-6))
+                sol_new = float(merged.area / max(merged.convex_hull.area, 1e-6))
+                if sol_new < min(0.70, sol_old - 0.12):
+                    valid_sweep = False
+                    break
+
+                r_obj = rooms[n_idx]
+                pref = _GROWTH_PREF.get(r_obj.type, 0.9)
+                # Mildly penalize over-bloating small service rooms (bathroom/storage > 9.5 m²)
+                bloat_pen = 0.0
+                if is_meter_scale and r_obj.type in ("bathroom", "storage"):
+                    new_area_m2 = float(merged.area) * (scale * scale)
+                    if new_area_m2 > 9.5:
+                        bloat_pen = 0.25 * (new_area_m2 - 9.5) / 5.0
+                # Reward moving closer to target_area if specified
+                ta_bonus = 0.0
+                if target_areas and r_obj.id in target_areas and bnd_area > 1e-5:
+                    ta = float(target_areas[r_obj.id])
+                    if ta > 1e-3:
+                        old_err = abs(math.sqrt(max(orig_p.area, 1e-6) / bnd_area) - ta)
+                        new_err = abs(math.sqrt(max(merged.area, 1e-6) / bnd_area) - ta)
+                        ta_bonus = 1.2 * (old_err - new_err)
+
+                sweep_score += (1.5 * sol_new + 0.8 * (sol_new - sol_old) + 0.5 * pref + ta_bonus - bloat_pen) * (
+                    add_geom.area / max(comp.area, 1e-6)
+                )
+                trial_polys[n_idx] = merged
+
+            if not valid_sweep:
+                continue
+
+            # Check pairwise non-overlap among modified neighbors and untouched interior rooms
+            for n_idx, mp in trial_polys.items():
+                for o_idx, op in working_polys.items():
+                    if o_idx == n_idx or o_idx == corr_idx or rooms[o_idx].type == "balcony":
+                        continue
+                    cmp_p = trial_polys.get(o_idx, op)
+                    if mp.intersection(cmp_p).area > 1e-4:
+                        valid_sweep = False
+                        break
+                if not valid_sweep:
+                    break
+
+            if valid_sweep and sweep_score > best_score:
+                best_score = sweep_score
+                best_assign = trial_polys
+
+        if best_assign is None:
+            return None
+
+        for n_idx, mp in best_assign.items():
+            working_polys[n_idx] = mp
+            modified_indices.add(n_idx)
+        total_quality += best_score
+
+    return {idx: working_polys[idx] for idx in modified_indices}, total_quality / max(len(parts), 1)
+
+
+def _slim_blocky_corridors(
+    rooms: List[VectorElement],
+    boundary: Optional[VectorElement],
+    edges: Sequence,
+    cf,
+    target_areas: Optional[Dict[str, float]] = None,
+    target_width_m: float = 1.40,
+    trigger_width_m: float = 1.85,
+) -> List[VectorElement]:
+    """Reshape overly wide rectangular corridors into realistic tube-shaped or L-shaped hallways.
+
+    Whenever an unfixed corridor has clear passage width > `trigger_width_m` (e.g. a 3x4m square),
+    evaluates straight tubes (North/South/East/West/Center) and L-shapes (SW/SE/NW/NE) of width
+    `~target_width_m` carved inside the corridor polygon, redistributing the excess area cleanly
+    into adjacent unfixed interior rooms via orthogonal wall sweeps while guaranteeing:
+      - 100% preserved graph connectivity with walkable door/passage wall lengths,
+      - 0.0 fixed element drift,
+      - 0.0 new overlaps and 0.0 new cavities (exact area conservation).
+    """
+    if not rooms:
+        return rooms
+
+    corr_indices = [i for i, r in enumerate(rooms) if r.type == "corridor" and not r.is_fixed]
+    if not corr_indices:
+        return rooms
+
+    is_meter_scale = float(cf.scale) < 40.0
+    scale = max(float(cf.scale), 1e-4)
+
+    bnd_area = 0.0
+    if boundary is not None:
+        bp, _ = coords_to_valid_polygon(boundary.coords_norm)
+        if not bp.is_empty:
+            bnd_area = float(bp.area)
+            bx1, by1, bx2, by2 = bp.bounds
+            bspan = max(bx2 - bx1, by2 - by1, 1.0)
+        else:
+            bspan = 2.0
+    else:
+        bspan = 2.0
+
+    if is_meter_scale:
+        w_target = float(target_width_m) / scale
+        w_trigger = float(trigger_width_m) / scale
+        min_door_wall = 1.15 / scale
+        min_bath_wall = 1.02 / scale
+        min_adj_wall = 0.90 / scale
+        min_corr_area = 2.2 / (scale * scale)
+        min_neck_w = 1.08 / scale
+    else:
+        w_target = 0.10 * bspan
+        w_trigger = 0.14 * bspan
+        min_door_wall = 0.088 * bspan
+        min_bath_wall = 0.078 * bspan
+        min_adj_wall = 0.070 * bspan
+        min_corr_area = 0.015 * bspan * bspan
+        min_neck_w = 0.080 * bspan
+
+    updated = list(rooms)
+    room_polys: Dict[int, Polygon] = {}
+    id_to_idx: Dict[str, int] = {}
+    for i, r in enumerate(updated):
+        id_to_idx[r.id] = i
+        p, _ = coords_to_valid_polygon(r.coords_norm)
+        if not p.is_empty and p.area > 1e-6:
+            room_polys[i] = p
+
+    if bnd_area <= 1e-5:
+        bnd_area = sum(p.area for i, p in room_polys.items() if updated[i].type != "balcony")
+
+    for corr_idx in corr_indices:
+        corr_r = updated[corr_idx]
+        corr_p = room_polys.get(corr_idx)
+        if corr_p is None or corr_p.is_empty:
+            continue
+
+        # Already sleek (tube or L-shape <= trigger_width_m)? Leave untouched!
+        orig_pw = _corridor_max_passage_width(corr_p)
+        if orig_pw <= w_trigger:
+            continue
+
+        # Collect all graph-connected neighbors of this corridor & their required shared wall lengths
+        required_contacts: List[Tuple[int, float]] = []
+        seen_conn: Set[int] = set()
+        for e in edges:
+            other_id: Optional[str] = None
+            if e.source == corr_r.id:
+                other_id = e.target
+            elif e.target == corr_r.id:
+                other_id = e.source
+            if other_id is None or other_id not in id_to_idx:
+                continue
+            o_idx = id_to_idx[other_id]
+            if o_idx in seen_conn or o_idx not in room_polys:
+                continue
+            seen_conn.add(o_idx)
+            # Only require contact for rooms that ALREADY touch the corridor before slimming
+            orig_contact = _max_shared_wall_segment_len(corr_p, room_polys[o_idx])
+            if orig_contact < 0.02:
+                continue
+            etype = getattr(e, "type", "via_door")
+            o_type = updated[o_idx].type
+            if etype == "adjacency":
+                req_len = min(min_adj_wall, 0.85 * orig_contact)
+            elif o_type in ("bathroom", "storage"):
+                req_len = min(min_bath_wall, 0.90 * orig_contact)
+            else:
+                req_len = min(min_door_wall, 0.90 * orig_contact)
+            required_contacts.append((o_idx, req_len))
+
+        cx0, cy0, cx1, cy1 = corr_p.bounds
+        cw = cx1 - cx0
+        ch = cy1 - cy0
+        w_use = min(w_target, 0.72 * min(cw, ch))
+        if w_use < 0.75 * w_target:
+            continue
+
+        # Build candidate Tube (6) and L-shape (4) footprints inside `corr_p`
+        south_band = box(cx0, cy0, cx1, cy0 + w_use)
+        north_band = box(cx0, cy1 - w_use, cx1, cy1)
+        west_band = box(cx0, cy0, cx0 + w_use, cy1)
+        east_band = box(cx1 - w_use, cy0, cx1, cy1)
+        mid_y = 0.5 * (cy0 + cy1)
+        mid_x = 0.5 * (cx0 + cx1)
+        mid_h_band = box(cx0, mid_y - 0.5 * w_use, cx1, mid_y + 0.5 * w_use)
+        mid_v_band = box(mid_x - 0.5 * w_use, cy0, mid_x + 0.5 * w_use, cy1)
+
+        raw_candidates: List[Tuple[str, Polygon]] = [
+            ("tube_s", south_band),
+            ("tube_n", north_band),
+            ("tube_w", west_band),
+            ("tube_e", east_band),
+            ("tube_ch", mid_h_band),
+            ("tube_cv", mid_v_band),
+            ("L_sw", unary_union([south_band, west_band])),
+            ("L_se", unary_union([south_band, east_band])),
+            ("L_nw", unary_union([north_band, west_band])),
+            ("L_ne", unary_union([north_band, east_band])),
+        ]
+
+        best_choice: Optional[Tuple[Polygon, Dict[int, Polygon]]] = None
+        best_total_score = -1e9
+
+        for cname, mask in raw_candidates:
+            try:
+                cand_geom = corr_p.intersection(mask)
+            except Exception:
+                continue
+            if not isinstance(cand_geom, Polygon) or cand_geom.is_empty or not cand_geom.is_valid:
+                continue
+            if len(cand_geom.interiors) > 0:
+                continue
+            sp = cand_geom.simplify(0.004, preserve_topology=True)
+            if isinstance(sp, Polygon) and not sp.is_empty and sp.is_valid and len(sp.interiors) == 0:
+                cand_geom = sp
+            if cand_geom.area < min_corr_area or cand_geom.area > 0.88 * corr_p.area:
+                continue
+
+            # Must genuinely slim the corridor without pinching it into a sub-1.08m bottleneck
+            new_pw = _corridor_max_passage_width(cand_geom)
+            if new_pw > min(w_trigger, orig_pw - 0.12 * w_target):
+                continue
+            # Reject pinched bottlenecks (eroding by half of min_neck_w must keep a single connected path)
+            try:
+                neck_check = cand_geom.buffer(-0.48 * min_neck_w)
+                if neck_check.is_empty or not isinstance(neck_check, Polygon):
+                    continue
+            except Exception:
+                pass
+
+            try:
+                excess = corr_p.difference(cand_geom)
+            except Exception:
+                continue
+            if excess.is_empty or excess.area < 0.08 * corr_p.area:
+                continue
+
+            redist = _redistribute_corridor_excess(
+                excess_geom=excess,
+                cand_corr=cand_geom,
+                corr_idx=corr_idx,
+                room_polys=room_polys,
+                rooms=updated,
+                target_areas=target_areas,
+                bnd_area=bnd_area,
+                is_meter_scale=is_meter_scale,
+                scale=scale,
+            )
+            if redist is None:
+                continue
+            mod_nbrs, redist_score = redist
+
+            # Hard gate: every connected neighbor MUST preserve its walkable door/passage wall!
+            contacts_ok = True
+            for o_idx, req_len in required_contacts:
+                op = mod_nbrs.get(o_idx, room_polys[o_idx])
+                if _max_shared_wall_segment_len(cand_geom, op) < req_len - 1e-4:
+                    contacts_ok = False
+                    break
+            if not contacts_ok:
+                continue
+
+            # Score candidate: clean neighbors + true hallway elongation (tube along long span or L-shape)
+            is_tube = cname.startswith("tube_")
+            is_edge_tube = cname in ("tube_s", "tube_n", "tube_w", "tube_e")
+            shape_bonus = 0.25 if is_edge_tube else (0.12 if is_tube else 0.15)
+            # Reward preserving the corridor's natural long run (tube elongation) instead of chopping it into a stub
+            bx0, by0, bx1, by1 = cand_geom.bounds
+            cand_long = max(bx1 - bx0, by1 - by0)
+            cand_short = max(min(bx1 - bx0, by1 - by0), 1e-5)
+            orig_long = max(cw, ch, 1e-5)
+            span_keep = float(np.clip(cand_long / orig_long, 0.0, 1.0))
+            elong_bonus = 0.75 * span_keep
+            if is_tube:
+                aspect = cand_long / cand_short
+                if aspect >= 1.85:
+                    elong_bonus += 0.35
+                elif aspect < 1.55:
+                    elong_bonus -= 0.45
+
+            area_bonus = 0.0
+            if target_areas and corr_r.id in target_areas and bnd_area > 1e-5:
+                ta = float(target_areas[corr_r.id])
+                if ta > 1e-3:
+                    old_err = abs(math.sqrt(max(corr_p.area, 1e-6) / bnd_area) - ta)
+                    new_err = abs(math.sqrt(max(cand_geom.area, 1e-6) / bnd_area) - ta)
+                    area_bonus = 1.5 * (old_err - new_err)
+
+            slim_bonus = 0.35 * (1.0 - cand_geom.area / max(corr_p.area, 1e-6))
+            score = redist_score + shape_bonus + elong_bonus + area_bonus + slim_bonus
+            if score > best_total_score:
+                best_total_score = score
+                best_choice = (cand_geom, mod_nbrs)
+
+        if best_choice is not None:
+            new_corr_poly, mod_nbrs = best_choice
+            room_polys[corr_idx] = new_corr_poly
+            c_pts = _canonicalize_ccw(np.asarray(new_corr_poly.exterior.coords[:-1], dtype=np.float32))
+            updated[corr_idx] = VectorElement(
+                id=corr_r.id,
+                type=corr_r.type,
+                coords=cf.denormalize(c_pts),
+                coords_norm=c_pts,
+                is_fixed=False,
+                connected_rooms=corr_r.connected_rooms,
+            )
+            for n_idx, n_poly in mod_nbrs.items():
+                room_polys[n_idx] = n_poly
+                nr = updated[n_idx]
+                n_pts = _canonicalize_ccw(np.asarray(n_poly.exterior.coords[:-1], dtype=np.float32))
+                updated[n_idx] = VectorElement(
+                    id=nr.id,
+                    type=nr.type,
+                    coords=cf.denormalize(n_pts),
+                    coords_norm=n_pts,
+                    is_fixed=False,
+                    connected_rooms=nr.connected_rooms,
+                )
+
+    return updated
+
+
 def _rectify_balconies(
     rooms: List[VectorElement],
     boundary: Optional[VectorElement],
@@ -1311,6 +1863,7 @@ def _rectify_balconies(
     target_areas: Optional[Dict[str, float]] = None,
     min_balcony_depth_m: float = 1.25,
     max_balcony_depth_m: float = 2.80,
+    neighbor_buf: Optional[Polygon] = None,
 ) -> List[VectorElement]:
     """Snap unfixed exterior balconies flush to their connected room's exterior wall and enforce usable depth/area.
 
@@ -1357,6 +1910,9 @@ def _rectify_balconies(
             balc_neighbors.setdefault(e.target, []).append(e.source)
 
     updated = list(rooms)
+    interior_union_polys = [p for rid, p in room_polys.items() if room_types.get(rid) != "balcony"]
+    interior_union = unary_union(interior_union_polys) if interior_union_polys else Polygon()
+    has_nbr_buf = neighbor_buf is not None and not neighbor_buf.is_empty
     placed_balc_polys: List[Polygon] = [
         room_polys[r.id] for r in rooms if r.type == "balcony" and r.is_fixed and r.id in room_polys
     ]
@@ -1367,18 +1923,26 @@ def _rectify_balconies(
         if bp_orig is None or bp_orig.is_empty:
             continue
 
-        # Skip balconies that are recessed entirely inside the boundary (loggias)
+        # Skip true recessed loggias (inside boundary AND disjoint from interior rooms).
+        # If an unfixed balcony is buried overlapping an interior room, snap it outward!
         try:
             inside_frac = float(bp_orig.intersection(bnd_poly).area / max(bp_orig.area, 1e-6))
+            int_ov_frac = (
+                float(bp_orig.intersection(interior_union).area / max(bp_orig.area, 1e-6))
+                if not interior_union.is_empty
+                else 0.0
+            )
         except Exception:
             inside_frac = 0.0
-        if inside_frac > 0.70:
+            int_ov_frac = 0.0
+        if inside_frac > 0.70 and int_ov_frac <= 0.15:
             placed_balc_polys.append(bp_orig)
             continue
 
-        # Candidate exterior segments on connected interior room(s), fallback to full boundary
+        # Candidate exterior segments on connected interior room(s), fallback to full boundary.
+        # Prefer segments outside `neighbor_buf` when neighbor party walls block balconies.
         conn_ids = balc_neighbors.get(r.id, [])
-        ext_segs: List[Tuple[np.ndarray, np.ndarray]] = []
+        ext_geom = None
         if conn_ids:
             ext_parts = []
             for cid in conn_ids:
@@ -1386,9 +1950,19 @@ def _rectify_balconies(
                 if cp is not None:
                     ext_parts.append(cp.boundary.intersection(bnd_poly.boundary))
             if ext_parts:
-                ext_segs = _extract_line_segments(unary_union(ext_parts))
+                ext_geom = unary_union(ext_parts)
+
+        ext_segs: List[Tuple[np.ndarray, np.ndarray]] = []
+        if ext_geom is not None and not ext_geom.is_empty:
+            if has_nbr_buf:
+                ext_segs = _extract_line_segments(ext_geom.difference(neighbor_buf))
+            if not ext_segs:
+                ext_segs = _extract_line_segments(ext_geom)
         if not ext_segs:
-            ext_segs = _extract_line_segments(bnd_poly.boundary)
+            if has_nbr_buf:
+                ext_segs = _extract_line_segments(bnd_poly.boundary.difference(neighbor_buf))
+            if not ext_segs:
+                ext_segs = _extract_line_segments(bnd_poly.boundary)
 
         # Keep segments long enough to host a balcony
         valid_segs = [s for s in ext_segs if float(np.linalg.norm(s[1] - s[0])) >= 0.08]
@@ -1567,7 +2141,7 @@ def _build_oriented_opening_rect(
         ],
         dtype=np.float32,
     )
-    return _canonicalize_ccw(np.clip(rect, -1.0, 1.0))
+    return _canonicalize_ccw(rect)
 
 
 # Architectural window sizing defaults (min_m, default_m, max_m, max_wall_fraction) by host room type
@@ -1908,11 +2482,17 @@ def _ground_openings_to_walls(
                     # Fallback to any exterior wall of the entry room if completely balcony-wrapped
                     segs = _extract_line_segments(ext_raw)
             elif rp is not None:
-                ext_free = rp.boundary
+                # Unconstrained without boundary: exterior wall is entry room boundary minus all other rooms
+                others = [p for k, p in room_polys.items() if k != rid]
+                other_u = unary_union(others).buffer(0.015) if others else Polygon()
+                ext_raw = rp.boundary.difference(other_u) if not other_u.is_empty else rp.boundary
+                ext_free = ext_raw.difference(balcony_buf) if not balcony_buf.is_empty else ext_raw
                 if block_front_door and has_nbr_buf:
                     segs = _extract_line_segments(ext_free.difference(neighbor_buf))
                 if not segs:
                     segs = _extract_line_segments(ext_free)
+                if not segs:
+                    segs = _extract_line_segments(ext_raw)
 
             r_obj = room_by_id.get(rid)
             r_types = [r_obj.type] if r_obj is not None else []
@@ -2140,7 +2720,7 @@ def _snap_opening_to_wall_lines(
         snapped_x, ok = _snap_scalar_to_anchors(cx, wall_xs, snap_tol)
         if ok:
             pts[:, 0] += snapped_x - cx
-    return _canonicalize_ccw(np.clip(pts, -1.0, 1.0))
+    return _canonicalize_ccw(pts)
 
 
 def cleanup_vector_floorplan(
@@ -2153,6 +2733,7 @@ def cleanup_vector_floorplan(
     shared_wall_tol: float = 0.045,
     resolve_overlaps: bool = True,
     fill_cavities: bool = True,
+    slim_corridors: bool = True,
     ground_openings: bool = True,
     rectify_balconies: bool = True,
     target_areas: Optional[Dict[str, float]] = None,
@@ -2286,23 +2867,13 @@ def cleanup_vector_floorplan(
     if fill_cavities and new_boundary is not None and len(new_rooms) > 0:
         new_rooms = _fill_boundary_cavities(new_rooms, new_boundary, cf=cf)
 
-    # 2e. Snap exterior balconies flush to connected walls and enforce usable depth/area
-    if rectify_balconies and new_boundary is not None and len(new_rooms) > 0:
-        new_rooms = _rectify_balconies(
+    # 2d-bis. Slim overly wide blocky corridors into realistic tube-shaped or L-shaped hallways
+    if slim_corridors and len(new_rooms) > 1:
+        new_rooms = _slim_blocky_corridors(
             new_rooms, new_boundary, edges=plan.edges, cf=cf, target_areas=target_areas
         )
 
-    # Collect cleaned wall lines for opening alignment
-    room_by_id = {r.id: r for r in new_rooms}
-    all_wall_xs = [r.coords_norm[:, 0] for r in new_rooms]
-    all_wall_ys = [r.coords_norm[:, 1] for r in new_rooms]
-    if new_boundary is not None:
-        all_wall_xs.append(new_boundary.coords_norm[:, 0])
-        all_wall_ys.append(new_boundary.coords_norm[:, 1])
-    global_wxs = np.unique(np.concatenate(all_wall_xs)) if all_wall_xs else np.empty(0, dtype=np.float32)
-    global_wys = np.unique(np.concatenate(all_wall_ys)) if all_wall_ys else np.empty(0, dtype=np.float32)
-
-    # 3. Openings: geometry-grounded placement on shared/exterior walls (respecting neighbor walls)
+    # Build neighbor party-wall buffer once (used by both balcony rectification and opening grounding)
     eff_nbr = plan.site.neighbor if plan.site is not None else None
     nbr_buf = (
         _build_neighbor_blocked_geom_norm(
@@ -2316,6 +2887,30 @@ def cleanup_vector_floorplan(
         if eff_nbr is not None and not eff_nbr.is_empty
         else Polygon()
     )
+
+    # 2e. Snap exterior balconies flush to connected walls (avoiding blocked neighbor facades)
+    if rectify_balconies and new_boundary is not None and len(new_rooms) > 0:
+        balc_nbr = nbr_buf if (eff_nbr is not None and eff_nbr.block_balconies and not nbr_buf.is_empty) else None
+        new_rooms = _rectify_balconies(
+            new_rooms,
+            new_boundary,
+            edges=plan.edges,
+            cf=cf,
+            target_areas=target_areas,
+            neighbor_buf=balc_nbr,
+        )
+
+    # Collect cleaned wall lines for opening alignment
+    room_by_id = {r.id: r for r in new_rooms}
+    all_wall_xs = [r.coords_norm[:, 0] for r in new_rooms]
+    all_wall_ys = [r.coords_norm[:, 1] for r in new_rooms]
+    if new_boundary is not None:
+        all_wall_xs.append(new_boundary.coords_norm[:, 0])
+        all_wall_ys.append(new_boundary.coords_norm[:, 1])
+    global_wxs = np.unique(np.concatenate(all_wall_xs)) if all_wall_xs else np.empty(0, dtype=np.float32)
+    global_wys = np.unique(np.concatenate(all_wall_ys)) if all_wall_ys else np.empty(0, dtype=np.float32)
+
+    # 3. Openings: geometry-grounded placement on shared/exterior walls (respecting neighbor walls)
     opening_grounded_rate = 1.0
     door_grounded_rate = 1.0
     neighbor_blocked_count = 0

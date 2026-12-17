@@ -70,21 +70,21 @@
       "id": "living_0",
       "type": "living",
       "zone": "public",
-      "area_sqm": 38.0,
+      "area_sqm": 40.4,
       "num_exterior_windows": 2
     },
     {
       "id": "living_1",
       "type": "living",
       "zone": "public",
-      "area_sqm": 26.0,
+      "area_sqm": 27.6,
       "num_exterior_windows": 2
     },
     {
       "id": "kitchen_0",
       "type": "kitchen",
       "zone": "service",
-      "area_sqm": 15.5,
+      "area_sqm": 16.4,
       "num_exterior_windows": 1
     },
     {
@@ -99,7 +99,7 @@
       "type": "bedroom",
       "zone": "private",
       "role": "master",
-      "area_sqm": 22.0,
+      "area_sqm": 23.3,
       "num_exterior_windows": 2
     },
     {
@@ -107,7 +107,7 @@
       "type": "bedroom",
       "zone": "private",
       "role": "standard",
-      "area_sqm": 16.5,
+      "area_sqm": 17.5,
       "num_exterior_windows": 1
     },
     {
@@ -115,7 +115,7 @@
       "type": "bedroom",
       "zone": "private",
       "role": "standard",
-      "area_sqm": 15.0,
+      "area_sqm": 15.9,
       "num_exterior_windows": 1
     },
     {
@@ -123,7 +123,7 @@
       "type": "bedroom",
       "zone": "private",
       "role": "standard",
-      "area_sqm": 14.0,
+      "area_sqm": 14.9,
       "num_exterior_windows": 1
     },
     {
@@ -148,20 +148,6 @@
       "zone": "service",
       "role": "powder",
       "area_sqm": 3.5,
-      "num_exterior_windows": 0
-    },
-    {
-      "id": "storage_0",
-      "type": "storage",
-      "zone": "service",
-      "area_sqm": 4.0,
-      "num_exterior_windows": 0
-    },
-    {
-      "id": "storage_1",
-      "type": "storage",
-      "zone": "private",
-      "area_sqm": 5.0,
       "num_exterior_windows": 0
     },
     {
@@ -202,12 +188,6 @@
       "source": "living_0",
       "target": "kitchen_0",
       "type": "adjacency",
-      "count": 1
-    },
-    {
-      "source": "kitchen_0",
-      "target": "storage_0",
-      "type": "via_door",
       "count": 1
     },
     {
@@ -267,12 +247,6 @@
     {
       "source": "bedroom_0",
       "target": "bathroom_0",
-      "type": "via_door",
-      "count": 1
-    },
-    {
-      "source": "bedroom_0",
-      "target": "storage_1",
       "type": "via_door",
       "count": 1
     },

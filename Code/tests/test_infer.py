@@ -198,14 +198,14 @@ def test_run_inference_end_to_end_exports_and_zero_fixed_drift(tmp_path: Path) -
         seed=7,
         device="cpu",
         formats=("json", "svg", "png", "geojson"),
-        save_grid=True,
     )
 
     assert len(results) == 1
     res = results[0]
     assert res["metrics"]["fixed_corner_drift"] == 0.0
-    for key in ("json", "svg", "png", "geojson", "grid"):
+    for key in ("json", "svg", "png", "geojson", "comparison"):
         assert Path(res["outputs"][key]).exists(), f"Missing output {key}"
+    assert not (out_dir / f"{partial_spec.stem}_candidates.png").exists()
     summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
     assert len(summary) == 1
 
@@ -779,5 +779,175 @@ def test_consistent_architectural_door_and_window_widths_across_plan_scales() ->
     assert 1.40 <= _op_span_m(ops["w_liv"]) <= 2.40
     assert 1.10 <= _op_span_m(ops["w_bed"]) <= 1.80
     assert 0.60 <= _op_span_m(ops["w_bath"]) <= 0.90
+
+
+def test_slim_blocky_corridors_to_tube_or_lshape_preserving_doors_and_fixed() -> None:
+    from shapely.geometry import Polygon
+
+    from condiffplan.postprocess import (
+        _corridor_max_passage_width,
+        cleanup_vector_floorplan,
+        compute_layout_metrics,
+    )
+    from condiffplan.schema import (
+        ConnectionEdge,
+        CoordFrame,
+        VectorElement,
+        VectorFloorplan,
+    )
+
+    cf = CoordFrame(center_x=6.0, center_y=5.0, scale=7.0)
+    bnd = np.array([[0.0, 0.0], [12.0, 0.0], [12.0, 10.0], [0.0, 10.0]], dtype=np.float32)
+
+    def _box(x0: float, y0: float, x1: float, y1: float) -> np.ndarray:
+        return np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float32)
+
+    def _mk(eid: str, etype: str, pts: np.ndarray, is_fixed: bool = False, conn=()):
+        return VectorElement(eid, etype, pts, cf.normalize(pts), is_fixed=is_fixed, connected_rooms=tuple(conn))
+
+    # Case 1: Giant blocky 4.0m x 4.0m corridor (16 m2) surrounded by living (W), bedroom_0/1 (N),
+    # bedroom_2 (E), and bathroom_0/bedroom_3 (S). Should slim to a realistic ~1.4m tube or L-shape!
+    rooms_tube = [
+        _mk("living_0", "living", _box(0.0, 0.0, 4.0, 10.0)),
+        _mk("corridor_0", "corridor", _box(4.0, 3.0, 8.0, 7.0)),
+        _mk("bedroom_0", "bedroom", _box(4.0, 7.0, 8.0, 10.0)),
+        _mk("bedroom_1", "bedroom", _box(8.0, 3.0, 12.0, 10.0)),
+        _mk("bedroom_2", "bedroom", _box(4.0, 0.0, 8.0, 3.0)),
+        _mk("bathroom_0", "bathroom", _box(8.0, 0.0, 12.0, 3.0)),
+    ]
+    openings_tube = [
+        _mk("d0", "door", _box(5.5, 6.9, 6.4, 7.1), conn=("corridor_0", "bedroom_0")),
+        _mk("d1", "door", _box(7.9, 4.5, 8.1, 5.4), conn=("corridor_0", "bedroom_1")),
+        _mk("d2", "door", _box(5.5, 2.9, 6.4, 3.1), conn=("corridor_0", "bedroom_2")),
+    ]
+    edges_tube = [
+        ConnectionEdge("living_0", "corridor_0", "adjacency"),
+        ConnectionEdge("corridor_0", "bedroom_0", "via_door"),
+        ConnectionEdge("corridor_0", "bedroom_1", "via_door"),
+        ConnectionEdge("corridor_0", "bedroom_2", "via_door"),
+    ]
+    plan_fat = VectorFloorplan(
+        rooms=rooms_tube,
+        openings=openings_tube,
+        boundary=_mk("boundary", "boundary", bnd, is_fixed=True),
+        edges=edges_tube,
+        coord_frame=cf,
+        plan_id="fat_corr",
+    )
+
+    cleaned_slim = cleanup_vector_floorplan(plan_fat, slim_corridors=True)
+    cleaned_noslim = cleanup_vector_floorplan(plan_fat, slim_corridors=False)
+
+    corr_after = next(r for r in cleaned_slim.rooms if r.id == "corridor_0")
+    corr_poly = Polygon(corr_after.coords)
+    pw_after = _corridor_max_passage_width(corr_poly)
+    assert pw_after <= 1.70, f"Expected slim corridor (<= 1.70m passage width), got {pw_after:.2f}m"
+    assert corr_poly.area < 10.0  # significantly down from 16.0 m2
+    assert cleaned_slim.metrics["occupancy_ratio"] == pytest.approx(1.0, abs=1e-3)
+    assert cleaned_slim.metrics["overlap_ratio"] < 1e-4
+    assert cleaned_slim.metrics["door_grounded_rate"] == pytest.approx(1.0)
+    assert cleaned_slim.metrics["edge_recall"] == pytest.approx(1.0)
+    # Slim corridor should score higher than blocky square corridor in MCS
+    m_slim = compute_layout_metrics(cleaned_slim)
+    m_fat = compute_layout_metrics(cleaned_noslim)
+    assert m_slim["selection_score"] > m_fat["selection_score"]
+
+    # Case 2: Fixed corridor must stay at strictly 0.0 drift
+    rooms_fixed_corr = [
+        _mk("corridor_0", "corridor", _box(4.0, 3.0, 8.0, 7.0), is_fixed=True) if r.id == "corridor_0" else r
+        for r in rooms_tube
+    ]
+    plan_fixed = VectorFloorplan(
+        rooms=rooms_fixed_corr,
+        openings=openings_tube,
+        boundary=_mk("boundary", "boundary", bnd, is_fixed=True),
+        edges=edges_tube,
+        coord_frame=cf,
+        plan_id="fixed_corr",
+    )
+    cleaned_fixed = cleanup_vector_floorplan(plan_fixed, slim_corridors=True)
+    c_fix_after = next(r for r in cleaned_fixed.rooms if r.id == "corridor_0")
+    assert np.allclose(c_fix_after.coords, _box(4.0, 3.0, 8.0, 7.0), atol=1e-5)
+
+
+def test_postprocess_edge_cases_buried_balcony_neighbor_and_unconstrained_front_door() -> None:
+    from shapely.geometry import Polygon
+
+    from condiffplan.postprocess import cleanup_vector_floorplan
+    from condiffplan.schema import (
+        ConnectionEdge,
+        CoordFrame,
+        NeighborSpec,
+        SiteSpec,
+        VectorElement,
+        VectorFloorplan,
+    )
+
+    def _box(x0: float, y0: float, x1: float, y1: float) -> np.ndarray:
+        return np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float32)
+
+    # 1. Buried unfixed balcony overlapping living_0 + west/east neighbor party walls blocking balconies
+    cf = CoordFrame(center_x=5.0, center_y=4.0, scale=5.5)
+    bnd = _box(0.0, 0.0, 10.0, 8.0)
+    liv = _box(0.0, 0.0, 6.0, 8.0)
+    bed = _box(6.0, 0.0, 10.0, 8.0)
+    # Balcony mistakenly buried inside living_0 near the blocked west wall!
+    buried_balc = _box(0.2, 2.0, 2.0, 5.5)
+    b_door = _box(0.0, 3.0, 0.2, 4.4)
+
+    plan_balc = VectorFloorplan(
+        rooms=[
+            VectorElement("living_0", "living", liv, cf.normalize(liv), is_fixed=True),
+            VectorElement("bedroom_0", "bedroom", bed, cf.normalize(bed), is_fixed=True),
+            VectorElement("balcony_0", "balcony", buried_balc, cf.normalize(buried_balc), is_fixed=False),
+        ],
+        openings=[
+            VectorElement("d_balc", "door", b_door, cf.normalize(b_door), is_fixed=False, connected_rooms=("living_0", "balcony_0")),
+        ],
+        boundary=VectorElement("boundary", "boundary", bnd, cf.normalize(bnd), is_fixed=True),
+        edges=[
+            ConnectionEdge("living_0", "bedroom_0", "via_door"),
+            ConnectionEdge("living_0", "balcony_0", "via_door"),
+        ],
+        coord_frame=cf,
+        site=SiteSpec(neighbor=NeighborSpec(sides=("west", "east"), block_balconies=True)),
+    )
+    cleaned_balc = cleanup_vector_floorplan(plan_balc)
+    balc_el = next(r for r in cleaned_balc.rooms if r.id == "balcony_0")
+    # Must no longer overlap living_0 AND must avoid blocked west/east party walls!
+    assert Polygon(balc_el.coords).intersection(Polygon(liv)).area < 1e-3
+    assert cleaned_balc.metrics["overlap_ratio"] < 1e-4
+    assert cleaned_balc.metrics["neighbor_violation_rate"] == 0.0
+
+    # 2. Unconstrained plan (boundary=None) where rooms extend beyond normalized +/-1.0:
+    #    front_door must land on an exterior wall (not interior shared wall) and never clip to [-1, 1].
+    cf_u = CoordFrame(center_x=0.0, center_y=0.0, scale=5.0)
+    foyer = _box(0.0, 0.0, 3.0, 4.0)
+    living = _box(3.0, 0.0, 9.0, 4.0)  # x=9.0 -> x_norm=+1.8 (> 1.0!)
+    # Place predicted front_door right on the INTERIOR shared wall (x=3.0) between foyer and living
+    bad_fd = _box(2.9, 1.5, 3.1, 2.5)
+    far_win = _box(8.9, 1.0, 9.1, 2.8)
+    plan_u = VectorFloorplan(
+        rooms=[
+            VectorElement("foyer_0", "foyer", foyer, cf_u.normalize(foyer), is_fixed=False),
+            VectorElement("living_0", "living", living, cf_u.normalize(living), is_fixed=False),
+        ],
+        openings=[
+            VectorElement("fd_0", "front_door", bad_fd, cf_u.normalize(bad_fd), is_fixed=False, connected_rooms=("foyer_0",)),
+            VectorElement("w_0", "window", far_win, cf_u.normalize(far_win), is_fixed=False, connected_rooms=("living_0",)),
+        ],
+        boundary=None,
+        edges=[ConnectionEdge("foyer_0", "living_0", "adjacency")],
+        coord_frame=cf_u,
+    )
+    cleaned_u = cleanup_vector_floorplan(plan_u)
+    ops_u = {o.id: o for o in cleaned_u.openings}
+    fd_cx = float(ops_u["fd_0"].coords[:, 0].mean())
+    # Front door must NOT sit on interior wall x=3.0 (should move to exterior y=0, y=4, or x=0)
+    assert abs(fd_cx - 3.0) > 0.25
+    # Window at x=9.0 (x_norm=1.8) must NOT be clipped back to x=5.0 (x_norm=1.0)!
+    assert float(ops_u["w_0"].coords[:, 0].mean()) == pytest.approx(9.0, abs=0.05)
+
+
 
 

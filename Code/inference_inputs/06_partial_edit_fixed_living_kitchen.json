@@ -177,7 +177,7 @@
       "type": "bedroom",
       "zone": "private",
       "role": "master",
-      "area_sqm": 17.0,
+      "area_sqm": 18.8,
       "num_exterior_windows": 1
     },
     {
@@ -185,7 +185,7 @@
       "type": "bedroom",
       "zone": "private",
       "role": "standard",
-      "area_sqm": 13.5,
+      "area_sqm": 15.0,
       "num_exterior_windows": 1
     },
     {
@@ -203,13 +203,6 @@
       "role": "ensuite",
       "area_sqm": 5.0,
       "num_exterior_windows": 1
-    },
-    {
-      "id": "storage_0",
-      "type": "storage",
-      "zone": "private",
-      "area_sqm": 3.3,
-      "num_exterior_windows": 0
     },
     {
       "id": "balcony_0",
@@ -253,12 +246,6 @@
     {
       "source": "bedroom_0",
       "target": "bathroom_1",
-      "type": "via_door",
-      "count": 1
-    },
-    {
-      "source": "bedroom_0",
-      "target": "storage_0",
       "type": "via_door",
       "count": 1
     },

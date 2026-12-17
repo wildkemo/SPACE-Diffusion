@@ -33,6 +33,7 @@ from condiffplan.export import (
     to_svg,
 )
 from condiffplan.pipeline import ConDiffPlanPipeline
+from condiffplan.postprocess import compute_layout_metrics
 from condiffplan.schema import (
     BoundarySpec,
     ConnectionEdge,
@@ -396,37 +397,70 @@ def load_inference_graph(
     return graph.normalized_copy()
 
 
-def plot_candidate_grid(
-    candidates: Sequence[VectorFloorplan],
+def plot_before_after_comparison(
+    raw_plan: VectorFloorplan,
+    cleaned_plan: VectorFloorplan,
     save_path: Union[str, Path],
     title: Optional[str] = None,
-    max_show: int = 4,
+    show_graph: bool = True,
     show_walls: bool = True,
 ) -> Path:
-    """Save a side-by-side PNG comparing the top generated candidates for a plan."""
-    shown = list(candidates[: max(1, int(max_show))])
-    ncols = len(shown)
-    fig, axes = plt.subplots(1, ncols, figsize=(5.2 * ncols, 5.2))
-    if ncols == 1:
-        axes = [axes]
+    """Save a side-by-side PNG comparing the winning floorplan before and after postprocessing."""
+    raw_m = raw_plan.metrics if "occupancy_ratio" in raw_plan.metrics else compute_layout_metrics(raw_plan)
+    clean_m = cleaned_plan.metrics
 
-    for idx, (ax, cand) in enumerate(zip(axes, shown)):
-        m = cand.metrics
-        sub_title = (
-            f"#{idx + 1}  OR={m.get('occupancy_ratio', 0.0):.3f}  "
-            f"OV={m.get('overlap_ratio', 0.0):.3f}  "
-            f"Val={m.get('valid_polygon_rate', 0.0):.2f}"
-        )
-        plot_vector_floorplan(
-            cand, ax=ax, show_graph=True, show_walls=show_walls, title=sub_title, save_path=None
-        )
+    fig, (ax_raw, ax_clean) = plt.subplots(1, 2, figsize=(12.2, 5.8))
+
+    raw_title = (
+        f"Before Postprocessing (Raw)\n"
+        f"OR={raw_m.get('occupancy_ratio', 0.0):.3f}  "
+        f"OV={raw_m.get('overlap_ratio', 0.0):.3f}  "
+        f"Val={raw_m.get('valid_polygon_rate', 0.0):.2f}"
+    )
+    clean_title = (
+        f"After Postprocessing (Cleaned)\n"
+        f"OR={clean_m.get('occupancy_ratio', 0.0):.3f}  "
+        f"OV={clean_m.get('overlap_ratio', 0.0):.3f}  "
+        f"DoorG={clean_m.get('door_grounded_rate', 1.0):.2f}  "
+        f"F1={clean_m.get('edge_match_f1', 0.0):.2f}"
+    )
+
+    plot_vector_floorplan(
+        raw_plan,
+        ax=ax_raw,
+        show_graph=show_graph,
+        show_walls=show_walls,
+        show_legend=False,
+        title=raw_title,
+        save_path=None,
+    )
+    plot_vector_floorplan(
+        cleaned_plan,
+        ax=ax_clean,
+        show_graph=show_graph,
+        show_walls=show_walls,
+        show_legend=True,
+        title=clean_title,
+        save_path=None,
+    )
+
+    # Synchronize axis limits across both panels for 1:1 visual comparison
+    all_pts = [el.coords for el in (raw_plan.all_elements + cleaned_plan.all_elements) if len(el.coords) > 0]
+    if all_pts:
+        cat = np.concatenate(all_pts, axis=0)
+        xmin, ymin = float(cat[:, 0].min()), float(cat[:, 1].min())
+        xmax, ymax = float(cat[:, 0].max()), float(cat[:, 1].max())
+        pad = 0.05 * max(xmax - xmin, ymax - ymin, 1.0)
+        for ax in (ax_raw, ax_clean):
+            ax.set_xlim(xmin - pad, xmax + pad)
+            ax.set_ylim(ymin - pad, ymax + pad)
 
     if title:
         fig.suptitle(title, fontsize=12, fontweight="bold", y=1.02)
     plt.tight_layout()
     out_p = Path(save_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_p, bbox_inches="tight", dpi=150)
+    fig.savefig(out_p, bbox_inches="tight", dpi=160)
     plt.close(fig)
     return out_p
 
@@ -470,6 +504,7 @@ def run_inference(
     device: str = "auto",
     use_ema: bool = True,
     formats: Sequence[str] = ("json", "svg", "png"),
+    save_comparison: bool = True,
     save_grid: bool = False,
     show_graph: bool = True,
     cleanup: bool = True,
@@ -532,21 +567,22 @@ def run_inference(
         )
 
         t0 = time.perf_counter()
-        all_candidates = pipeline.generate(
+        best_plan, raw_best_plan = pipeline.generate(
             graph=graph,
             num_candidates=eff_n_cand,
             sampler=eff_sampler,  # type: ignore[arg-type]
             num_steps=eff_steps,
             eta=eff_eta,
             seed=plan_seed,
-            return_all_candidates=True,
+            return_all_candidates=False,
+            return_raw_plans=True,
             cleanup=cleanup,
             snap_shared_walls=snap_shared_walls,
             resolve_overlaps=resolve_overlaps,
             guidance_scale=eff_guidance,
         )
-        assert isinstance(all_candidates, list)
-        best_plan = all_candidates[0]
+        assert isinstance(best_plan, VectorFloorplan)
+        assert isinstance(raw_best_plan, VectorFloorplan)
         dt = time.perf_counter() - t0
 
         gc = compute_graph_compatibility(graph, best_plan)
@@ -584,15 +620,17 @@ def run_inference(
                 save_path=png_path,
             )
             saved_files["png"] = str(png_path)
-        if save_grid and len(all_candidates) > 1:
-            grid_path = out_dir / f"{stem}_candidates.png"
-            plot_candidate_grid(
-                all_candidates,
-                save_path=grid_path,
-                title=f"{plan_name} (Top Candidates)",
+        if (save_comparison or save_grid) and cleanup and "png" in fmt_set:
+            comp_path = out_dir / f"{stem}_comparison.png"
+            plot_before_after_comparison(
+                raw_best_plan,
+                best_plan,
+                save_path=comp_path,
+                title=f"{plan_name}  ·  Before vs. After Postprocessing",
+                show_graph=show_graph,
                 show_walls=show_walls,
             )
-            saved_files["grid"] = str(grid_path)
+            saved_files["comparison"] = str(comp_path)
 
         m = best_plan.metrics
         nbr_str = f"{m['neighbor_violation_rate']:>5.2f}" if "neighbor_violation_rate" in m else "    -"
@@ -681,7 +719,16 @@ def main() -> None:
         default="json,svg,png",
         help="Comma-separated export formats: json,svg,png,geojson",
     )
-    parser.add_argument("--save-grid", action="store_true", help="Also save top-4 candidate comparison PNG")
+    parser.add_argument(
+        "--no-comparison",
+        action="store_true",
+        help="Skip saving the side-by-side before/after postprocessing comparison PNG (<plan>_comparison.png)",
+    )
+    parser.add_argument(
+        "--save-grid",
+        action="store_true",
+        help="Deprecated alias (before/after comparison PNG is now saved automatically)",
+    )
     parser.add_argument("--no-graph-overlay", action="store_true", help="Hide connectivity graph lines in PNG plots")
     parser.add_argument("--no-cleanup", action="store_true", help="Disable geometric orthogonal/opening cleanup")
     parser.add_argument("--no-walls", action="store_true", help="Disable dark architectural wall fill inside boundary")
@@ -707,6 +754,7 @@ def main() -> None:
         device=args.device,
         use_ema=not args.use_raw_weights,
         formats=args.formats.split(","),
+        save_comparison=not args.no_comparison,
         save_grid=args.save_grid,
         show_graph=not args.no_graph_overlay,
         cleanup=not args.no_cleanup,

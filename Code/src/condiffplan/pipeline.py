@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import fields as dataclass_fields
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -163,11 +163,17 @@ class ConDiffPlanPipeline:
         eta: float = 0.0,
         seed: Optional[int] = None,
         return_all_candidates: bool = False,
+        return_raw_plans: bool = False,
         cleanup: bool = True,
         snap_shared_walls: bool = True,
         resolve_overlaps: bool = True,
         guidance_scale: Optional[float] = None,
-    ) -> Union[VectorFloorplan, List[VectorFloorplan]]:
+    ) -> Union[
+        VectorFloorplan,
+        List[VectorFloorplan],
+        Tuple[VectorFloorplan, VectorFloorplan],
+        Tuple[List[VectorFloorplan], List[VectorFloorplan]],
+    ]:
         """Generate vector floorplan coordinates from a room-only connection graph.
 
         Args:
@@ -252,39 +258,47 @@ class ConDiffPlanPipeline:
             raise ValueError(f"Unknown sampler: {sampler!r}")
 
         sampled_np = sampled_coords.cpu().numpy()
-        candidates: List[VectorFloorplan] = []
+        paired_candidates: List[Tuple[VectorFloorplan, VectorFloorplan]] = []
         for i in range(n_cand):
             manifest_i = batch["manifests"][i]
             graph_i = batch["graphs"][i]
             m_i = sum(it.num_corners for it in manifest_i)
-            vplan = tokens_to_vector_floorplan(
+            raw_vplan = tokens_to_vector_floorplan(
                 coords_norm=sampled_np[i, :m_i],
                 manifest=manifest_i,
                 graph=graph_i,
                 compute_metrics=not cleanup,
             )
+            final_vplan = raw_vplan
             if cleanup:
                 target_areas_i = {
                     n.id: float(n.target_area)
                     for n in graph_i.nodes
                     if n.target_area is not None and float(n.target_area) > 0.0
                 }
-                vplan = cleanup_vector_floorplan(
-                    vplan,
+                final_vplan = cleanup_vector_floorplan(
+                    raw_vplan,
                     snap_shared_walls=snap_shared_walls,
                     resolve_overlaps=resolve_overlaps,
                     target_areas=target_areas_i or None,
                 )
-            candidates.append(vplan)
+            paired_candidates.append((final_vplan, raw_vplan))
+
+        paired_candidates.sort(
+            key=lambda pair: (
+                pair[0].metrics.get("selection_score", pair[0].metrics.get("occupancy_ratio", 0.0)),
+                pair[0].metrics.get("occupancy_ratio", 0.0),
+            ),
+            reverse=True,
+        )
 
         if return_all_candidates:
-            candidates.sort(
-                key=lambda c: (
-                    c.metrics.get("selection_score", 0.0),
-                    c.metrics.get("occupancy_ratio", 0.0),
-                ),
-                reverse=True,
-            )
-            return candidates
+            finals = [p[0] for p in paired_candidates]
+            if return_raw_plans:
+                return finals, [p[1] for p in paired_candidates]
+            return finals
 
-        return select_best_candidate(candidates)
+        best_final, best_raw = paired_candidates[0]
+        if return_raw_plans:
+            return best_final, best_raw
+        return best_final

@@ -209,6 +209,7 @@ def plot_vector_floorplan(
     ax: Optional[plt.Axes] = None,
     show_graph: bool = True,
     show_walls: bool = True,
+    show_legend: bool = True,
     title: Optional[str] = None,
     save_path: Optional[Union[str, Path]] = None,
 ) -> plt.Axes:
@@ -304,7 +305,7 @@ def plot_vector_floorplan(
         ax.set_title(title, fontsize=10)
 
     uniq_types = list(dict.fromkeys(present_types))
-    if uniq_types:
+    if show_legend and uniq_types:
         handles = [
             Patch(facecolor=CATEGORY_COLORS.get(t, "#cccccc"), edgecolor="black", label=t.replace("_", " "))
             for t in uniq_types

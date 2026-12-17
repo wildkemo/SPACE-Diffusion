@@ -1,0 +1,99 @@
+{
+  "$schema": "./schema.json",
+  "schema_version": "2.0",
+  "plan_id": "08_compact_studio_apt",
+  "units": "m",
+  "quality_score": 1.0,
+  "site": {
+    "net_area_sqm": 42.8,
+    "gross_area_sqm": 49.0,
+    "wall_depth": {
+      "exterior": 0.2,
+      "interior": 0.1
+    },
+    "neighbor": {
+      "sides": [
+        "west",
+        "north"
+      ],
+      "block_front_door": false,
+      "block_balconies": true
+    }
+  },
+  "boundary": {
+    "is_fixed": true,
+    "width": 7.5,
+    "height": 6.0
+  },
+  "nodes": [
+    {
+      "id": "foyer_0",
+      "type": "foyer",
+      "zone": "circulation",
+      "area_sqm": 3.5,
+      "has_front_door": true,
+      "num_exterior_windows": 0
+    },
+    {
+      "id": "living_0",
+      "type": "living",
+      "zone": "public",
+      "area_sqm": 26.8,
+      "num_exterior_windows": 2
+    },
+    {
+      "id": "kitchen_0",
+      "type": "kitchen",
+      "zone": "service",
+      "area_sqm": 7.5,
+      "num_exterior_windows": 1
+    },
+    {
+      "id": "bathroom_0",
+      "type": "bathroom",
+      "zone": "service",
+      "role": "shared",
+      "area_sqm": 5.0,
+      "num_exterior_windows": 0
+    },
+    {
+      "id": "balcony_0",
+      "type": "balcony",
+      "zone": "outdoor",
+      "area_sqm": 4.2,
+      "num_exterior_windows": 0
+    }
+  ],
+  "edges": [
+    {
+      "source": "foyer_0",
+      "target": "living_0",
+      "type": "adjacency",
+      "count": 1
+    },
+    {
+      "source": "foyer_0",
+      "target": "bathroom_0",
+      "type": "via_door",
+      "count": 1
+    },
+    {
+      "source": "living_0",
+      "target": "kitchen_0",
+      "type": "adjacency",
+      "count": 1
+    },
+    {
+      "source": "kitchen_0",
+      "target": "bathroom_0",
+      "type": "wet_wall",
+      "count": 1
+    },
+    {
+      "source": "living_0",
+      "target": "balcony_0",
+      "type": "via_door",
+      "count": 1
+    }
+  ]
+}

@@ -14,14 +14,14 @@ cd Code
 ```
 
 ## 3. Run Inference
-Generate a single floorplan (outputs JSON, SVG, and PNG; console table reports `OR`, post-cleanup `OV`, pre-cleanup `RawOV`, `DoorG` door grounding rate, `F1`, and `Drift`):
+Generate a single floorplan (outputs `<plan>.json`, `<plan>.svg`, `<plan>.png`, and side-by-side `<plan>_comparison.png` showing before vs. after postprocessing; console table reports `OR`, post-cleanup `OV`, pre-cleanup `RawOV`, `DoorG` door grounding rate, `F1`, and `Drift`):
 ```bash
 python infer.py --checkpoint checkpoints/best-3.pt --input inference_inputs/03_modern_3br_stepped.json --output-dir outputs/inference --num-candidates 10 --steps 50
 ```
 
-Batch-generate all specs in `Code/inference_inputs/` with top-4 candidate grids:
+Batch-generate all specs in `Code/inference_inputs/`:
 ```bash
-python infer.py --checkpoint checkpoints/best-3.pt --input inference_inputs --output-dir outputs/inference --num-candidates 10 --steps 50 --save-grid
+python infer.py --checkpoint checkpoints/best-3.pt --input inference_inputs --output-dir outputs/inference --num-candidates 10 --steps 50
 ```
 
 Reproducible generation (fixed seed) with GeoJSON output included:
@@ -40,7 +40,7 @@ python infer.py --checkpoint checkpoints/best-2.pt --input inference_inputs/01_c
 - `--num-candidates N` — number of candidates for Multi-Candidate Selection (default `10`).
 - `--seed N` — fixed random seed for reproducible outputs.
 - `--formats json,svg,png,geojson` — export formats (default `json,svg,png`).
-- `--save-grid` — save a `<plan>_candidates.png` comparing top-4 candidates.
+- `--no-comparison` — skip saving the side-by-side `<plan>_comparison.png` (before vs. after postprocessing, saved automatically by default).
 - `--no-graph-overlay` — hide connectivity graph lines in PNG plots.
 - `--no-walls` — hide dark wall fill in PNG/SVG plots.
 - `--no-cleanup` — disable orthogonal cleanup, cavity fill, and opening grounding.

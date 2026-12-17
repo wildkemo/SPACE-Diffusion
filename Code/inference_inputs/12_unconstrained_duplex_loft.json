@@ -29,14 +29,14 @@
       "id": "living_0",
       "type": "living",
       "zone": "public",
-      "area_ratio": 0.24,
+      "area_ratio": 0.249,
       "num_exterior_windows": 2
     },
     {
       "id": "kitchen_0",
       "type": "kitchen",
       "zone": "service",
-      "area_ratio": 0.095,
+      "area_ratio": 0.098,
       "num_exterior_windows": 1
     },
     {
@@ -58,7 +58,7 @@
       "type": "bedroom",
       "zone": "private",
       "role": "master",
-      "area_ratio": 0.135,
+      "area_ratio": 0.14,
       "num_exterior_windows": 2
     },
     {
@@ -66,7 +66,7 @@
       "type": "bedroom",
       "zone": "private",
       "role": "standard",
-      "area_ratio": 0.11,
+      "area_ratio": 0.114,
       "num_exterior_windows": 1
     },
     {
@@ -74,7 +74,7 @@
       "type": "bedroom",
       "zone": "private",
       "role": "standard",
-      "area_ratio": 0.1,
+      "area_ratio": 0.104,
       "num_exterior_windows": 1
     },
     {
@@ -91,13 +91,6 @@
       "zone": "service",
       "role": "shared",
       "area_ratio": 0.04,
-      "num_exterior_windows": 0
-    },
-    {
-      "id": "storage_0",
-      "type": "storage",
-      "zone": "service",
-      "area_ratio": 0.025,
       "num_exterior_windows": 0
     },
     {
@@ -119,12 +112,6 @@
       "source": "foyer_0",
       "target": "stair_0",
       "type": "adjacency",
-      "count": 1
-    },
-    {
-      "source": "foyer_0",
-      "target": "storage_0",
-      "type": "via_door",
       "count": 1
     },
     {

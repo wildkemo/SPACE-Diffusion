@@ -39,7 +39,7 @@ from viewer_3d.geometry import _wall_footprint
 CODE_DIR = Path(__file__).resolve().parents[1]
 INFER_DIR = CODE_DIR / "outputs" / "inference"
 SAMPLE_STEPPED = INFER_DIR / "03_modern_3br_stepped.json"
-SAMPLE_DUALKEY = INFER_DIR / "08_dual_key_multigen_suite.json"
+SAMPLE_STUDIO = INFER_DIR / "08_compact_studio_apt.json"
 
 
 def _make_synthetic_plan() -> dict:
@@ -244,7 +244,7 @@ def test_move_opening_slide_transfer_and_collision_rejection() -> None:
     assert op_dict["connected_rooms"] == ["bedroom_0"]
 
 
-@pytest.mark.parametrize("sample_path", [SAMPLE_STEPPED, SAMPLE_DUALKEY])
+@pytest.mark.parametrize("sample_path", [SAMPLE_STEPPED, SAMPLE_STUDIO])
 def test_real_inference_plans_all_wall_bounds_succeed(sample_path: Path) -> None:
     """Every precomputed wall drag bound on real ConDiffPlan inference JSONs is accepted by `move_wall`."""
     if not sample_path.exists():
