@@ -21,22 +21,22 @@ cd Code
 ## 3. Convert Floorplans to IFC4
 Convert a single floorplan JSON to a 3D IFC4 model (default `2.80 m` walls, `0.20 m` slab, SI meters):
 ```bash
-python export_ifc.py --input outputs/inference_v3/03_modern_3br_stepped.json --output outputs/ifc/03_modern_3br_stepped.ifc
+python export_ifc.py --input outputs/inference/03_modern_3br_stepped.json --output outputs/ifc/03_modern_3br_stepped.ifc
 ```
 
 Include a top ceiling/roof slab (enclosed 3D model):
 ```bash
-python export_ifc.py --input outputs/inference_v3/03_modern_3br_stepped.json --output outputs/ifc/03_modern_3br_stepped_enclosed.ifc --include-ceiling
+python export_ifc.py --input outputs/inference/03_modern_3br_stepped.json --output outputs/ifc/03_modern_3br_stepped_enclosed.ifc --include-ceiling
 ```
 
 Batch-convert an entire inference directory in millimeters (automatically skips `summary.json`):
 ```bash
-python export_ifc.py --input outputs/inference_v3 --output-dir outputs/ifc --units mm
+python export_ifc.py --input outputs/inference --output-dir outputs/ifc --units mm
 ```
 
 Export an upper floor level at `3.00 m` elevation with taller ceilings (`3.00 m` walls, `2.20 m` doors):
 ```bash
-python export_ifc.py --input outputs/inference_v3/03_modern_3br_stepped.json --output outputs/ifc/upper_floor.ifc --storey-name "First Floor" --elevation 3.0 --wall-height 3.0 --door-height 2.2
+python export_ifc.py --input outputs/inference/03_modern_3br_stepped.json --output outputs/ifc/upper_floor.ifc --storey-name "First Floor" --elevation 3.0 --wall-height 3.0 --door-height 2.2
 ```
 
 Run standalone IFC exporter & strict EXPRESS schema validation tests:

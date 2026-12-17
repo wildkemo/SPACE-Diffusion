@@ -1,0 +1,29 @@
+# Lightweight runtime dependencies for:
+#   - Inference    (MANUAL_INFERENCE.md)
+#   - 3D Viewer    (MANUAL_VIEWER.md)
+#   - CAD DXF      (MANUAL_DXF.md)
+#   - BIM IFC4     (MANUAL_IFC.md)
+#
+# Excludes training/dev-only packages (e.g. pytest) and lets you avoid the
+# multi-GB CUDA PyTorch download when running on a laptop / CPU-only machine.
+#
+# Recommended lightweight CPU-only install (Windows / Linux, ~200 MB PyTorch):
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements-inference.txt
+#
+# macOS or NVIDIA GPU install:
+#   pip install -r requirements-inference.txt
+
+# --- Inference (infer.py) & 3D Viewer (view_3d.py) ---
+torch>=2.0.0
+numpy>=1.24.0
+shapely>=2.0.0
+networkx>=3.0
+matplotlib>=3.7.0
+tqdm>=4.65.0
+
+# --- CAD DXF Export (export_dxf.py) ---
+ezdxf>=1.3.0
+
+# --- BIM IFC4 Export (export_ifc.py) ---
+ifcopenshell>=0.8.0

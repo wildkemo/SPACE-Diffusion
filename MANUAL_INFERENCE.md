@@ -16,22 +16,22 @@ cd Code
 ## 3. Run Inference
 Generate a single floorplan (outputs `<plan>.json`, `<plan>.svg`, `<plan>.png`, and side-by-side `<plan>_comparison.png` showing before vs. after postprocessing; console table reports `OR`, post-cleanup `OV`, pre-cleanup `RawOV`, `DoorG` door grounding rate, `F1`, and `Drift`):
 ```bash
-python infer.py --checkpoint checkpoints/best-3.pt --input inference_inputs/03_modern_3br_stepped.json --output-dir outputs/inference --num-candidates 10 --steps 50
+python infer.py --checkpoint checkpoints/best-4.pt --input inference_inputs/03_modern_3br_stepped.json --output-dir outputs/inference --num-candidates 30 --steps 100
 ```
 
 Batch-generate all specs in `Code/inference_inputs/`:
 ```bash
-python infer.py --checkpoint checkpoints/best-3.pt --input inference_inputs --output-dir outputs/inference --num-candidates 10 --steps 50
+python infer.py --checkpoint checkpoints/best-4.pt --input inference_inputs --output-dir outputs/inference --num-candidates 30 --steps 100
 ```
 
 Reproducible generation (fixed seed) with GeoJSON output included:
 ```bash
-python infer.py --checkpoint checkpoints/best-2.pt --input inference_inputs/06_partial_edit_fixed_living_kitchen.json --output-dir outputs/inference --formats json,svg,png,geojson --seed 42
+python infer.py --checkpoint checkpoints/best-4.pt --input inference_inputs/06_partial_edit_fixed_living_kitchen.json --output-dir outputs/inference --formats json,svg,png,geojson --seed 42
 ```
 
 Run on CPU explicitly:
 ```bash
-python infer.py --checkpoint checkpoints/best-2.pt --input inference_inputs/01_compact_1br_rect.json --output-dir outputs/inference --device cpu --num-candidates 10 --steps 50
+python infer.py --checkpoint checkpoints/best-4.pt --input inference_inputs/01_compact_1br_rect.json --output-dir outputs/inference --device cpu --num-candidates 30 --steps 100
 ```
 
 ## 4. Common Flags
