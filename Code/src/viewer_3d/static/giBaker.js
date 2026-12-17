@@ -290,8 +290,17 @@ export class GIBakerController {
     this.lastLayout = null;
     this.lastLightingParams = null;
     this.lastIncludeRoof = true;
+    this._activeCacheKey = null;
+    this._bakeCache = new Map(); // cacheKey -> { atlasSize, rgba: Uint8ClampedArray, lightMapScale, isHQ }
+    this._maxCacheEntries = 6;
 
     this._initWorker();
+  }
+
+  _makeCacheKey(lightingParams, includeRoof, highQuality) {
+    const pk = lightingParams?.presetKey || 'custom';
+    const dl = Math.round((lightingParams?.downlightScale ?? 0) * 100);
+    return `${pk}|r${includeRoof ? 1 : 0}|hq${highQuality ? 1 : 0}|dl${dl}`;
   }
 
   _createAtlasTexture(atlasSize) {
@@ -341,6 +350,22 @@ export class GIBakerController {
     if (msg.type === 'progress') {
       this.onStatusChange('refining', `Baking GI (pass ${pass}/2)…`);
     } else if (msg.type === 'complete') {
+      if (this._activeCacheKey) {
+        // Store a copy in the per-topology LRU cache so preset revisits are instant (0 ms)
+        if (this._bakeCache.has(this._activeCacheKey)) {
+          this._bakeCache.delete(this._activeCacheKey);
+        }
+        this._bakeCache.set(this._activeCacheKey, {
+          atlasSize,
+          rgba: new Uint8ClampedArray(rgba),
+          lightMapScale,
+          isHQ: Boolean(this._isHQJob),
+        });
+        while (this._bakeCache.size > this._maxCacheEntries) {
+          const oldestKey = this._bakeCache.keys().next().value;
+          this._bakeCache.delete(oldestKey);
+        }
+      }
       this.onStatusChange('ready', this._isHQJob ? 'GI Baked (HQ) ✓' : 'GI Baked ✓');
       this.onLightmapReady(true);
     }
@@ -374,9 +399,11 @@ export class GIBakerController {
    * Bind the list of scene materials that share the packed `uv1` atlas.
    */
   bindScene(sceneData, atlasLayout, materials) {
-    // Invalidate any in-flight bake from an older floorplan topology immediately
+    // Invalidate any in-flight bake and clear per-topology preset cache immediately
     this.jobId += 1;
     clearTimeout(this.debounceTimer);
+    this._bakeCache.clear();
+    this._activeCacheKey = null;
     this.lastSceneData = sceneData;
     this.lastLayout = atlasLayout;
     this.attachedMaterials = materials || [];
@@ -416,6 +443,21 @@ export class GIBakerController {
     this.lastIncludeRoof = includeRoof;
     if (!this.worker || !this.lastSceneData || !this.lastLayout) return;
 
+    // Instant 0ms cache hit if we already baked this preset (or HQ version of it) for the current floorplan!
+    const exactKey = this._makeCacheKey(lightingParams, includeRoof, highQuality);
+    const hqKey = !highQuality ? this._makeCacheKey(lightingParams, includeRoof, true) : null;
+    const hitKey = this._bakeCache.has(exactKey) ? exactKey : hqKey && this._bakeCache.has(hqKey) ? hqKey : null;
+    if (hitKey) {
+      const cached = this._bakeCache.get(hitKey);
+      // Refresh LRU recency
+      this._bakeCache.delete(hitKey);
+      this._bakeCache.set(hitKey, cached);
+      this._applyBakedTexture(cached.atlasSize, cached.rgba, cached.lightMapScale);
+      this.onStatusChange('ready', cached.isHQ ? 'GI Baked (HQ) ✓' : 'GI Baked ✓');
+      this.onLightmapReady(true);
+      return;
+    }
+
     this.onStatusChange('queued', highQuality ? 'HQ Baking GI…' : 'Baking GI…');
     this.debounceTimer = setTimeout(() => {
       this._startBake(lightingParams, { highQuality, includeRoof });
@@ -433,6 +475,7 @@ export class GIBakerController {
     if (!this.worker || !this.lastSceneData || !this.lastLayout) return;
     this.jobId += 1;
     this._isHQJob = Boolean(highQuality);
+    this._activeCacheKey = this._makeCacheKey(lightingParams, includeRoof, highQuality);
 
     // Note: atlasSize matches the UV1 packing size already baked into the current geometries.
     // High-Quality mode boosts hemisphere ray count 3x (48 rays/texel + 32 bounce rays/texel)

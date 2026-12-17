@@ -81,6 +81,8 @@ const renderer = new THREE.WebGPURenderer({
   powerPreference: 'high-performance',
 });
 renderer.shadowMap.enabled = true;
+renderer.shadowMap.autoUpdate = false;
+renderer.shadowMap.needsUpdate = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.AgXToneMapping;
 renderer.toneMappingExposure = 0.96;
@@ -106,12 +108,35 @@ const materialLibrary = new MaterialLibrary();
 let lightingRig = null;
 let giBaker = null;
 let urbanScenery = null;
+let sceneryNeedsRebuild = false;
 let renderPipeline = null;
 let activeScenePass = null;
 let activeAoPass = null;
 let gtaoDisabledByError = false;
 let rendererReady = false;
 let activeBackend = 'WebGL 2.0';
+
+// Demand-driven rendering state (0% idle GPU when stationary or hidden)
+let renderFramesRemaining = 0;
+let rafId = null;
+
+function markRenderDirty(frames = 4, { invalidateShadows = false } = {}) {
+  if (invalidateShadows && lightingRig) {
+    lightingRig.invalidateShadows();
+  }
+  if (frames > renderFramesRemaining) {
+    renderFramesRemaining = frames;
+  }
+  if (rendererReady && rafId === null && !document.hidden) {
+    lastFrameTs = performance.now();
+    rafId = requestAnimationFrame(animate);
+  }
+}
+
+controls.addEventListener('change', () => markRenderDirty(4));
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) markRenderDirty(4);
+});
 
 let materialMode = 'realistic'; // 'realistic' | 'plan'
 let qualityTier = 'medium'; // 'low' | 'medium' | 'high'
@@ -147,6 +172,19 @@ function shouldShowScenery() {
   return userOrbitScenery;
 }
 
+function ensureUrbanScenery() {
+  if (!urbanScenery) {
+    urbanScenery = new UrbanScenery(scene);
+    sceneryNeedsRebuild = true;
+  }
+  if (sceneryNeedsRebuild && state.scene) {
+    urbanScenery.rebuildForScene(state.scene);
+    if (lightingRig) urbanScenery.updateMood(lightingRig.getPreset());
+    sceneryNeedsRebuild = false;
+  }
+  return urbanScenery;
+}
+
 function updateRoofAndEditVisuals() {
   const roofOn = shouldShowRoof();
   const sceneryOn = shouldShowScenery();
@@ -160,7 +198,11 @@ function updateRoofAndEditVisuals() {
       edge.visible = showEdges;
     }
   }
-  if (urbanScenery) urbanScenery.setVisible(sceneryOn);
+  if (sceneryOn) {
+    ensureUrbanScenery().setVisible(true);
+  } else if (urbanScenery) {
+    urbanScenery.setVisible(false);
+  }
   if (lightingRig) lightingRig.setCameraAndSceneryMode(cameraMode, sceneryOn);
 
   // Allow tilting slightly down toward the 5th-floor skyline when Scenery is active in Orbit mode
@@ -170,6 +212,7 @@ function updateRoofAndEditVisuals() {
   btnRoof.disabled = cameraMode !== '3d';
   btnScenery.classList.toggle('active', sceneryOn);
   btnScenery.disabled = cameraMode !== '3d';
+  markRenderDirty(4, { invalidateShadows: true });
 }
 
 function disposePostProcessing({ destroyPipeline = false } = {}) {
@@ -256,6 +299,7 @@ function applyQualityTier(tier, { notify = false } = {}) {
     const note = tier === 'low' ? 'Low (SSAO off)' : tier === 'medium' ? 'Medium (GTAO 0.65×)' : 'High (GTAO Full)';
     showToast(`Quality: ${note}`);
   }
+  markRenderDirty(4, { invalidateShadows: true });
 }
 
 function applyLightingPreset(presetKey, { rebake = true } = {}) {
@@ -289,6 +333,7 @@ function applyLightingPreset(presetKey, { rebake = true } = {}) {
   if (rebake && giBaker && state.scene) {
     giBaker.scheduleBake(lightingRig.getGIBakeParams(), { delayMs: 80, includeRoof: true });
   }
+  markRenderDirty(4, { invalidateShadows: true });
 }
 
 function applyMaterialMode(mode, { notify = false } = {}) {
@@ -306,6 +351,7 @@ function applyMaterialMode(mode, { notify = false } = {}) {
   if (notify) {
     showToast(mode === 'realistic' ? 'Materials: Realistic PBR' : 'Materials: Plan Colors');
   }
+  markRenderDirty(4);
 }
 
 function updateRendererSize() {
@@ -326,6 +372,7 @@ function updateRendererSize() {
   orthoCamera.top = halfH;
   orthoCamera.bottom = -halfH;
   orthoCamera.updateProjectionMatrix();
+  markRenderDirty(4);
 }
 
 function fitCameraToBounds(bounds) {
@@ -350,6 +397,7 @@ function fitCameraToBounds(bounds) {
 
   controls.target.set(cx, 0, cz);
   controls.update();
+  markRenderDirty(4);
 }
 
 // --- Human-Scale First-Person Walkthrough Controller ---
@@ -381,6 +429,7 @@ const walkthrough = new WalkthroughController({
     }
     setCameraMode('3d');
   },
+  onVisualDirty: (shadowDirty) => markRenderDirty(4, { invalidateShadows: Boolean(shadowDirty) }),
 });
 
 function setCameraMode(mode, { resetWalkSpawn = true } = {}) {
@@ -434,6 +483,7 @@ function setCameraMode(mode, { resetWalkSpawn = true } = {}) {
   updateRoofAndEditVisuals();
   updateRendererSize();
   rebuildPostProcessing();
+  markRenderDirty(6, { invalidateShadows: true });
 }
 
 // --- API & Plan Mutations ---
@@ -805,8 +855,15 @@ const interaction = new InteractionController({
   domElement: canvas,
   getCamera: () => activeCamera,
   getControls: () => controls,
-  onSelectionChange: (sel) => renderInspector(sel, null),
-  onDragPreview: (preview) => renderInspector(preview, preview),
+  onSelectionChange: (sel) => {
+    renderInspector(sel, null);
+    markRenderDirty(3);
+  },
+  onDragPreview: (preview) => {
+    renderInspector(preview, preview);
+    markRenderDirty(4, { invalidateShadows: true });
+  },
+  onVisualDirty: (shadowDirty) => markRenderDirty(3, { invalidateShadows: Boolean(shadowDirty) }),
   onCommitWallMove: (wallId, delta) =>
     runMutation('/api/plan/move-wall', { wall_id: wallId, delta }),
   onCommitCornerMove: (cornerId, dx, dy) =>
@@ -849,9 +906,11 @@ function rebuildPlanVisuals({ resetWalkSpawn = false } = {}) {
     lightingRig.setGIActive(false);
     lightingRig.fitBounds(state.scene.bounds);
   }
-  if (urbanScenery) {
+  sceneryNeedsRebuild = true;
+  if (urbanScenery && shouldShowScenery()) {
     urbanScenery.rebuildForScene(state.scene);
     if (lightingRig) urbanScenery.updateMood(lightingRig.getPreset());
+    sceneryNeedsRebuild = false;
   }
   interaction.attachScene(state.scene, builtRefs, scene);
   walkthrough.attachScene(state.scene, builtRefs.openingGroups, { resetPosition: resetWalkSpawn });
@@ -862,6 +921,7 @@ function rebuildPlanVisuals({ resetWalkSpawn = false } = {}) {
     giBaker.bindScene(state.scene, builtRefs.atlasLayout, builtRefs.bakeableMaterials);
     giBaker.scheduleBake(lightingRig.getGIBakeParams(), { delayMs: 280, includeRoof: true });
   }
+  markRenderDirty(6, { invalidateShadows: true });
 }
 
 function syncToolbar() {
@@ -1181,18 +1241,7 @@ function detectDefaultQuality(isWebGPU) {
 }
 
 let lastFrameTs = performance.now();
-function animate(now) {
-  requestAnimationFrame(animate);
-  if (!rendererReady) return;
-  const dt = Math.min((now - lastFrameTs) / 1000, 0.05);
-  lastFrameTs = now;
-
-  if (cameraMode === 'walk') {
-    walkthrough.update(dt);
-  } else {
-    controls.update();
-  }
-
+function renderOneFrame() {
   if (renderPipeline) {
     try {
       renderPipeline.render();
@@ -1206,9 +1255,42 @@ function animate(now) {
   renderer.render(scene, activeCamera);
 }
 
+function animate(now) {
+  rafId = null;
+  if (!rendererReady || document.hidden) return;
+  const dt = Math.min((now - lastFrameTs) / 1000, 0.05);
+  lastFrameTs = now;
+
+  let keepAnimating = false;
+  if (cameraMode === 'walk') {
+    const res = walkthrough.update(dt);
+    if (res.doorsMoving && lightingRig) {
+      lightingRig.invalidateShadows();
+    }
+    if (res.moved || res.doorsMoving || walkthrough.keys.size > 0 || walkthrough.dragLooking) {
+      keepAnimating = true;
+      renderFramesRemaining = Math.max(renderFramesRemaining, 3);
+    }
+  } else {
+    controls.update();
+  }
+
+  if (renderFramesRemaining > 0) {
+    renderFramesRemaining -= 1;
+    renderOneFrame();
+  }
+
+  if (keepAnimating || renderFramesRemaining > 0) {
+    rafId = requestAnimationFrame(animate);
+  }
+}
+
 // --- Async Bootstrap ---
 (async function init() {
   try {
+    // Launch off-thread procedural PBR synthesis IN PARALLEL with WebGPU/WebGL init and file list fetch!
+    const texturesReady = materialLibrary.prepareAsync();
+    const filesReady = refreshFileList();
     await renderer.init();
     rendererReady = true;
 
@@ -1218,14 +1300,18 @@ function animate(now) {
     backendBadge.classList.toggle('webgpu', isWebGPU);
 
     lightingRig = new LightingRig(renderer, scene);
-    urbanScenery = new UrbanScenery(scene);
+    // UrbanScenery is lazily constructed on first Walk mode or Scenery toggle (`V`)
     giBaker = new GIBakerController({
       onStatusChange: (status, label) => {
         giStatusBadge.textContent = label;
         giStatusBadge.className = `gi-status ${status === 'ready' ? 'ready' : status === 'baking' || status === 'refining' || status === 'queued' ? 'baking' : ''}`;
+        if (status === 'refining' || status === 'ready') {
+          markRenderDirty(3);
+        }
       },
       onLightmapReady: (ready) => {
         if (lightingRig) lightingRig.setGIActive(ready);
+        markRenderDirty(4);
       },
     });
 
@@ -1233,9 +1319,9 @@ function animate(now) {
     applyLightingPreset('golden', { rebake: false });
     updateRoofAndEditVisuals();
     updateRendererSize();
-    requestAnimationFrame(animate);
+    markRenderDirty(4, { invalidateShadows: true });
 
-    await refreshFileList();
+    await Promise.all([texturesReady, filesReady]);
     await loadPlan(null, { refitCamera: true });
   } catch (err) {
     console.error('3D Viewer initialization failed:', err);

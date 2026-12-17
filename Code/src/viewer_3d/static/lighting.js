@@ -161,49 +161,37 @@ function sunVisualDirectionFromPreset(preset) {
   return new THREE.Vector3(cosE * Math.sin(azim), Math.sin(elev), cosE * Math.cos(azim)).normalize();
 }
 
-// Fast 3D hash value noise for seamless spherical procedural cloudscapes
-function hash3(ix, iy, iz) {
-  let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(iz, 2147483647);
+// Fast 2D hash value noise for seamless planar cloud layers projected onto the sky dome
+function hash2(ix, iz) {
+  let n = Math.imul(ix, 374761393) + Math.imul(iz, 668265263);
   n = (n ^ (n >>> 13)) >>> 0;
   n = Math.imul(n, 1274126177) >>> 0;
   return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
 }
 
-function noise3(x, y, z) {
+function noise2(x, z) {
   const ix = Math.floor(x);
-  const iy = Math.floor(y);
   const iz = Math.floor(z);
   const fx = x - ix;
-  const fy = y - iy;
   const fz = z - iz;
   const ux = fx * fx * (3 - 2 * fx);
-  const uy = fy * fy * (3 - 2 * fy);
   const uz = fz * fz * (3 - 2 * fz);
 
-  const n000 = hash3(ix, iy, iz);
-  const n100 = hash3(ix + 1, iy, iz);
-  const n010 = hash3(ix, iy + 1, iz);
-  const n110 = hash3(ix + 1, iy + 1, iz);
-  const n001 = hash3(ix, iy, iz + 1);
-  const n101 = hash3(ix + 1, iy, iz + 1);
-  const n011 = hash3(ix, iy + 1, iz + 1);
-  const n111 = hash3(ix + 1, iy + 1, iz + 1);
-
-  const nx00 = n000 + (n100 - n000) * ux;
-  const nx10 = n010 + (n110 - n010) * ux;
-  const nx01 = n001 + (n101 - n001) * ux;
-  const nx11 = n011 + (n111 - n011) * ux;
-  const nxy0 = nx00 + (nx10 - nx00) * uy;
-  const nxy1 = nx01 + (nx11 - nx01) * uy;
-  return nxy0 + (nxy1 - nxy0) * uz;
+  const n00 = hash2(ix, iz);
+  const n10 = hash2(ix + 1, iz);
+  const n01 = hash2(ix, iz + 1);
+  const n11 = hash2(ix + 1, iz + 1);
+  const nx0 = n00 + (n10 - n00) * ux;
+  const nx1 = n01 + (n11 - n01) * ux;
+  return nx0 + (nx1 - nx0) * uz;
 }
 
-function fbm3(x, y, z) {
+function fbm2(x, z, octaves = 4) {
   let sum = 0;
   let amp = 0.52;
   let freq = 1.0;
-  for (let i = 0; i < 4; i++) {
-    sum += amp * noise3(x * freq, y * freq, z * freq);
+  for (let i = 0; i < octaves; i++) {
+    sum += amp * noise2(x * freq, z * freq);
     freq *= 2.08;
     amp *= 0.48;
   }
@@ -211,12 +199,12 @@ function fbm3(x, y, z) {
 }
 
 /**
- * Generates an analytical 1024x512 equirectangular HDR Float32 cloudscape sky texture
- * for PMREM IBL reflections and the visible 5th-floor sky dome.
+ * Generates an analytical 512x256 equirectangular HDR Float32 cloudscape sky texture
+ * for PMREM IBL reflections and the visible 5th-floor sky dome (~8x faster than 3D fbm3 @ 1024x512).
  */
 function generateHDRSkyTexture(preset, sunVisDir) {
-  const width = 1024;
-  const height = 512;
+  const width = 512;
+  const height = 256;
   const data = new Float32Array(width * height * 4);
 
   const [zr, zg, zb] = preset.skyZenith;
@@ -267,14 +255,14 @@ function generateHDRSkyTexture(preset, sunVisDir) {
           b += sb * sunContrib;
         }
 
-        // Layered procedural fBM clouds projected onto sky dome above horizon
+        // Layered procedural 2D planar fBM clouds projected onto sky dome above horizon
         if (dy > 0.025 && cloudDens > 0.05) {
           const invY = 1.0 / (dy + 0.16);
           const cx = dx * invY * 0.72 + 1.3;
           const cz = dz * invY * 0.72 - 0.8;
-          const nMain = fbm3(cx * 1.45, dy * 1.2, cz * 1.45);
-          const nDetail = fbm3(cx * 3.1 + 4.2, dy * 2.0, cz * 3.1 - 2.7);
-          const rawCloud = nMain * 0.72 + nDetail * 0.28;
+          const nMain = fbm2(cx * 1.45, cz * 1.45, 4);
+          const nDetail = fbm2(cx * 3.1 + 4.2, cz * 3.1 - 2.7, 2);
+          const rawCloud = nMain * 0.74 + nDetail * 0.26;
           const thresh = 1.0 - cloudDens;
           if (rawCloud > thresh) {
             const horizFade = Math.min(1.0, (dy - 0.025) / 0.14);
@@ -294,9 +282,9 @@ function generateHDRSkyTexture(preset, sunVisDir) {
 
         // Pinpoint stars during Blue Hour & Night
         if (starsAmt > 0.05 && dy > 0.12) {
-          const sHash = hash3(x * 3 + 17, y * 3 + 31, 91);
-          if (sHash > 0.9972) {
-            const tw = ((sHash - 0.9972) / 0.0028) * starsAmt * Math.min(1, (dy - 0.12) * 3.0) * 1.8;
+          const sHash = hash2(x * 3 + 17, y * 3 + 31);
+          if (sHash > 0.9962) {
+            const tw = ((sHash - 0.9962) / 0.0038) * starsAmt * Math.min(1, (dy - 0.12) * 3.0) * 1.8;
             r += tw * 0.92;
             g += tw * 0.95;
             b += tw * 1.05;
@@ -378,6 +366,13 @@ export class LightingRig {
     // Do NOT mutate shadow.mapSize at runtime (Three.js r187 ShadowNode's DepthTexture does not auto-resize
     // with shadowMap.setSize, which breaks framebuffers on High -> Low transitions).
     this.sunLight.shadow.radius = quality === 'high' ? 2.8 : quality === 'medium' ? 2.2 : 1.5;
+    this.invalidateShadows();
+  }
+
+  invalidateShadows() {
+    if (this.renderer?.shadowMap) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
   }
 
   setGIActive(active) {
@@ -420,6 +415,7 @@ export class LightingRig {
     this._syncIntensities();
     this.fitBounds(this.bounds);
     this._syncBackdrop();
+    this.invalidateShadows();
   }
 
   setCameraAndSceneryMode(mode, sceneryVisible) {
@@ -471,6 +467,7 @@ export class LightingRig {
     cam.near = 1;
     cam.far = dist * 2.6 + 30;
     cam.updateProjectionMatrix();
+    this.invalidateShadows();
 
     if (this.gridHelper) {
       this.scene.remove(this.gridHelper);
@@ -488,6 +485,7 @@ export class LightingRig {
     const p = this.getPreset();
     const s = this.getSunDirection();
     return {
+      presetKey: this.presetKey,
       sunDir: [s.x, s.y, s.z],
       sunColor: p.sunColor,
       sunIntensity: p.sunIntensity,

@@ -11,6 +11,29 @@
 const TWO_PI = Math.PI * 2;
 const INV_PI = 1 / Math.PI;
 
+// Precomputed linear -> sRGB byte LUT (avoids ~786K Math.pow calls per pass)
+const SRGB_LUT_SIZE = 2048;
+const SRGB_LUT = new Uint8Array(SRGB_LUT_SIZE + 1);
+for (let i = 0; i <= SRGB_LUT_SIZE; i++) {
+  const lin = i / SRGB_LUT_SIZE;
+  const comp = lin / (1 + 0.18 * lin);
+  SRGB_LUT[i] = Math.min(255, Math.max(0, Math.round(Math.pow(comp, 1 / 2.2) * 255)));
+}
+
+function encodeLinearToSRGBByte(v) {
+  if (v <= 0) return 0;
+  // Above 1.0, fall back to exact soft-shoulder formula so bright values stay smooth
+  if (v >= 1.0) {
+    const comp = v / (1 + 0.18 * v);
+    return Math.min(255, Math.max(0, Math.round(Math.pow(comp, 1 / 2.2) * 255)));
+  }
+  return SRGB_LUT[(v * SRGB_LUT_SIZE + 0.5) | 0];
+}
+
+// Reusable zero-allocation outputs for inner ray-tracing hot loops
+const _hitOut = { t: 0, chartIdx: -1, u: 0, v: 0 };
+const _skyOut = new Float32Array(3);
+
 function pointInPolygon2D(px, py, poly) {
   let inside = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
@@ -42,7 +65,7 @@ function makeHashRand(seed) {
 }
 
 /**
- * Sample analytical sky radiance for a ray escaping outdoors (matches lighting.js HDR sky).
+ * Sample analytical sky radiance into reusable `_skyOut` (zero allocations per ray).
  */
 function sampleSky(dx, dy, dz, sky) {
   const [zr, zg, zb] = sky.skyZenith;
@@ -59,9 +82,15 @@ function sampleSky(dx, dy, dz, sky) {
     r += sr * halo;
     g += sg * halo;
     b += sb * halo;
-    return [r * 1.15, g * 1.15, b * 1.15];
+    _skyOut[0] = r * 1.15;
+    _skyOut[1] = g * 1.15;
+    _skyOut[2] = b * 1.15;
+    return _skyOut;
   }
-  return [hr * 0.28, hg * 0.28, hb * 0.26];
+  _skyOut[0] = hr * 0.28;
+  _skyOut[1] = hg * 0.28;
+  _skyOut[2] = hb * 0.26;
+  return _skyOut;
 }
 
 /**
@@ -150,8 +179,30 @@ function buildTraceScene(payload) {
     };
   });
 
+  // Flat contiguous Float32Arrays for cache-friendly wall AABB ray-slab scans
+  const nWalls = walls.length;
+  const wallMinX = new Float32Array(nWalls);
+  const wallMaxX = new Float32Array(nWalls);
+  const wallHeight = new Float32Array(nWalls);
+  const wallMinZ = new Float32Array(nWalls);
+  const wallMaxZ = new Float32Array(nWalls);
+  for (let i = 0; i < nWalls; i++) {
+    const w = walls[i];
+    wallMinX[i] = w.minX;
+    wallMaxX[i] = w.maxX;
+    wallHeight[i] = w.height;
+    wallMinZ[i] = w.minZ;
+    wallMaxZ[i] = w.maxZ;
+  }
+
   return {
     walls,
+    nWalls,
+    wallMinX,
+    wallMaxX,
+    wallHeight,
+    wallMinZ,
+    wallMaxZ,
     roofs,
     floors,
     ceilings,
@@ -229,11 +280,42 @@ function isOccluded(sc, ox, oy, oz, dx, dy, dz, maxDist) {
     }
   }
 
-  // 2. Walls (respecting window & doorway cutouts)
-  for (let i = 0; i < sc.walls.length; i++) {
-    const w = sc.walls[i];
-    const t = intersectBox(ox, oy, oz, invDx, invDy, invDz, w.minX, w.maxX, 0, w.height, w.minZ, w.maxZ, maxDist);
+  // Precompute shared Y-slab [tyMin, tyMax] ONCE for all walls (all walls span [0, wallH])
+  let ty1 = -oy * invDy;
+  let ty2 = (sc.wallH - oy) * invDy;
+  const tyMin = ty1 < ty2 ? ty1 : ty2;
+  const tyMax = ty1 > ty2 ? ty1 : ty2;
+  if (tyMax < 0.004 || tyMin > maxDist) return false;
+
+  // 2. Walls (inlined flat Float32Array AABB scan with shared Y-slab)
+  const nWalls = sc.nWalls;
+  const wMinX = sc.wallMinX;
+  const wMaxX = sc.wallMaxX;
+  const wMinZ = sc.wallMinZ;
+  const wMaxZ = sc.wallMaxZ;
+  const walls = sc.walls;
+  for (let i = 0; i < nWalls; i++) {
+    let t1 = (wMinX[i] - ox) * invDx;
+    let t2 = (wMaxX[i] - ox) * invDx;
+    let tmin = t1 < t2 ? t1 : t2;
+    let tmax = t1 > t2 ? t1 : t2;
+    if (tmin > tyMax || tyMin > tmax) continue;
+    if (tyMin > tmin) tmin = tyMin;
+    if (tyMax < tmax) tmax = tyMax;
+
+    t1 = (wMinZ[i] - oz) * invDz;
+    t2 = (wMaxZ[i] - oz) * invDz;
+    const tzMin = t1 < t2 ? t1 : t2;
+    const tzMax = t1 > t2 ? t1 : t2;
+    if (tmin > tzMax || tzMin > tmax) continue;
+    if (tzMin > tmin) tmin = tzMin;
+    if (tzMax < tmax) tmax = tzMax;
+    if (tmax < 0.004 || tmin > maxDist) continue;
+
+    const t = tmin > 0.004 ? tmin : tmax < maxDist ? tmax : -1;
     if (t > 0.004 && t < maxDist) {
+      const w = walls[i];
+      if (w.openings.length === 0) return true;
       const hx = ox + dx * t;
       const hy = oy + dy * t;
       const hz = oz + dz * t;
@@ -247,7 +329,7 @@ function isOccluded(sc, ox, oy, oz, dx, dy, dz, maxDist) {
 }
 
 /**
- * Closest-hit ray query returning { t, chartIdx, u, v } or null (escaped to sky).
+ * Zero-allocation closest-hit ray query populating `_hitOut` and returning true if hit, false if sky.
  */
 function traceClosestHit(sc, ox, oy, oz, dx, dy, dz) {
   let bestT = 1e6;
@@ -265,8 +347,9 @@ function traceClosestHit(sc, ox, oy, oz, dx, dy, dz) {
     if (tFloor > 0.005 && tFloor < bestT) {
       const hx = ox + dx * tFloor;
       const hyFp = -(oz + dz * tFloor);
-      for (let i = 0; i < sc.floors.length; i++) {
-        const f = sc.floors[i];
+      const floors = sc.floors;
+      for (let i = 0; i < floors.length; i++) {
+        const f = floors[i];
         if (hx >= f.minX && hx <= f.maxX && hyFp >= f.minY && hyFp <= f.maxY) {
           if (pointInPolygon2D(hx, hyFp, f.coords)) {
             bestT = tFloor;
@@ -287,8 +370,9 @@ function traceClosestHit(sc, ox, oy, oz, dx, dy, dz) {
       const hx = ox + dx * tCeil;
       const hyFp = -(oz + dz * tCeil);
       let matchedCeiling = false;
-      for (let i = 0; i < sc.ceilings.length; i++) {
-        const c = sc.ceilings[i];
+      const ceilings = sc.ceilings;
+      for (let i = 0; i < ceilings.length; i++) {
+        const c = ceilings[i];
         if (hx >= c.minX && hx <= c.maxX && hyFp >= c.minY && hyFp <= c.maxY) {
           if (pointInPolygon2D(hx, hyFp, c.coords)) {
             bestT = tCeil;
@@ -301,9 +385,9 @@ function traceClosestHit(sc, ox, oy, oz, dx, dy, dz) {
         }
       }
       if (!matchedCeiling) {
-        // Still block sky if hitting roof overhang over exterior walls
-        for (let i = 0; i < sc.roofs.length; i++) {
-          const rp = sc.roofs[i];
+        const roofs = sc.roofs;
+        for (let i = 0; i < roofs.length; i++) {
+          const rp = roofs[i];
           if (hx >= rp.minX && hx <= rp.maxX && hyFp >= rp.minY && hyFp <= rp.maxY) {
             if (pointInPolygon2D(hx, hyFp, rp.coords)) {
               bestT = tCeil;
@@ -316,28 +400,61 @@ function traceClosestHit(sc, ox, oy, oz, dx, dy, dz) {
     }
   }
 
-  // 3. Walls (with opening cutouts)
-  for (let i = 0; i < sc.walls.length; i++) {
-    const w = sc.walls[i];
-    const t = intersectBox(ox, oy, oz, invDx, invDy, invDz, w.minX, w.maxX, 0, w.height, w.minZ, w.maxZ, bestT);
-    if (t > 0.005 && t < bestT) {
-      const hx = ox + dx * t;
-      const hy = oy + dy * t;
-      const hz = oz + dz * t;
-      if (!hitInsideWallOpening(w, hx, hy, hz)) {
-        bestT = t;
-        const lx = (hx - w.x0) * w.ux + (hz - w.z0) * -w.uy;
-        // Determine which wall face normal opposes the incoming ray
-        const dotPos = dx * w.uy + dz * w.ux;
-        bestChart = dotPos < 0 ? w.chartPos : w.chartNeg;
-        bestU = Math.max(0, Math.min(1, lx / Math.max(w.length, 1e-4)));
-        bestV = Math.max(0, Math.min(1, hy / Math.max(w.height, 1e-4)));
+  // 3. Walls (inlined flat Float32Array AABB scan with shared Y-slab & opening cutouts)
+  const ty1 = -oy * invDy;
+  const ty2 = (sc.wallH - oy) * invDy;
+  const tyMin = ty1 < ty2 ? ty1 : ty2;
+  const tyMax = ty1 > ty2 ? ty1 : ty2;
+  if (tyMax >= 0.005 && tyMin <= bestT) {
+    const nWalls = sc.nWalls;
+    const wMinX = sc.wallMinX;
+    const wMaxX = sc.wallMaxX;
+    const wMinZ = sc.wallMinZ;
+    const wMaxZ = sc.wallMaxZ;
+    const walls = sc.walls;
+    for (let i = 0; i < nWalls; i++) {
+      let t1 = (wMinX[i] - ox) * invDx;
+      let t2 = (wMaxX[i] - ox) * invDx;
+      let tmin = t1 < t2 ? t1 : t2;
+      let tmax = t1 > t2 ? t1 : t2;
+      if (tmin > tyMax || tyMin > tmax) continue;
+      if (tyMin > tmin) tmin = tyMin;
+      if (tyMax < tmax) tmax = tyMax;
+      if (tmin > bestT) continue;
+
+      t1 = (wMinZ[i] - oz) * invDz;
+      t2 = (wMaxZ[i] - oz) * invDz;
+      const tzMin = t1 < t2 ? t1 : t2;
+      const tzMax = t1 > t2 ? t1 : t2;
+      if (tmin > tzMax || tzMin > tmax) continue;
+      if (tzMin > tmin) tmin = tzMin;
+      if (tzMax < tmax) tmax = tzMax;
+      if (tmax < 0.005 || tmin > bestT) continue;
+
+      const t = tmin > 0.005 ? tmin : tmax < bestT ? tmax : -1;
+      if (t > 0.005 && t < bestT) {
+        const w = walls[i];
+        const hx = ox + dx * t;
+        const hy = oy + dy * t;
+        const hz = oz + dz * t;
+        if (w.openings.length === 0 || !hitInsideWallOpening(w, hx, hy, hz)) {
+          bestT = t;
+          const lx = (hx - w.x0) * w.ux + (hz - w.z0) * -w.uy;
+          const dotPos = dx * w.uy + dz * w.ux;
+          bestChart = dotPos < 0 ? w.chartPos : w.chartNeg;
+          bestU = Math.max(0, Math.min(1, lx / Math.max(w.length, 1e-4)));
+          bestV = Math.max(0, Math.min(1, hy / Math.max(w.height, 1e-4)));
+        }
       }
     }
   }
 
-  if (bestT >= 1e5) return null;
-  return { t: bestT, chartIdx: bestChart, u: bestU, v: bestV };
+  if (bestT >= 1e5) return false;
+  _hitOut.t = bestT;
+  _hitOut.chartIdx = bestChart;
+  _hitOut.u = bestU;
+  _hitOut.v = bestV;
+  return true;
 }
 
 /**
@@ -364,52 +481,103 @@ function buildTangentFrame(nx, ny, nz) {
 }
 
 /**
- * Compute world 3D sample point & normal for a texel inside a chart.
+ * Build per-chart constant normal, tangent frame, and conservative polygon validity mask
+ * (so concave/L-shaped floor & ceiling bounding-box empty texels skip ray tracing safely).
  */
-function texelWorldPoint(chart, u, v) {
-  if (chart.kind === 'floor') {
-    const x = chart.minX + u * chart.spanX;
-    const yFp = chart.minY + v * chart.spanY;
-    return [x, 0.02, -yFp, 0, 1, 0];
+function buildChartPrecomp(charts, sc) {
+  const polyByChart = new Map();
+  for (let i = 0; i < sc.floors.length; i++) {
+    polyByChart.set(sc.floors[i].chartIdx, sc.floors[i].coords);
   }
-  if (chart.kind === 'ceiling') {
-    const x = chart.minX + u * chart.spanX;
-    const yFp = chart.minY + v * chart.spanY;
-    return [x, chart.wallH - 0.02, -yFp, 0, -1, 0];
+  for (let i = 0; i < sc.ceilings.length; i++) {
+    polyByChart.set(sc.ceilings[i].chartIdx, sc.ceilings[i].coords);
   }
-  // Wall face (+1 or -1 along local Z)
-  const lx = u * chart.length;
-  const ly = Math.max(0.02, Math.min(chart.height - 0.02, v * chart.height));
-  const lz = chart.side * (chart.halfT + 0.018);
-  const wx = chart.x0 + lx * chart.ux + lz * chart.uy;
-  const wz = chart.z0 - lx * chart.uy + lz * chart.ux;
-  const nx = chart.side * chart.uy;
-  const nz = chart.side * chart.ux;
-  return [wx, ly, wz, nx, 0, nz];
+
+  return charts.map((ch, cIdx) => {
+    let nx, ny, nz;
+    if (ch.kind === 'floor') {
+      nx = 0;
+      ny = 1;
+      nz = 0;
+    } else if (ch.kind === 'ceiling') {
+      nx = 0;
+      ny = -1;
+      nz = 0;
+    } else {
+      nx = ch.side * ch.uy;
+      ny = 0;
+      nz = ch.side * ch.ux;
+    }
+    const frame = buildTangentFrame(nx, ny, nz);
+
+    // Conservative polygon mask for floor & ceiling charts (checks center + 4 corners so edges never clip)
+    let mask = null;
+    const coords = polyByChart.get(cIdx);
+    if (coords && coords.length >= 5) {
+      // Only needed for non-rectangular / L-shaped rooms (> 4 vertices); rectangles fill 100% of bbox!
+      const w = ch.w;
+      const h = ch.h;
+      const m = new Uint8Array(w * h);
+      const halfDu = 0.5 / w;
+      const halfDv = 0.5 / h;
+      let anySkipped = false;
+      for (let ly = 0; ly < h; ly++) {
+        const vc = (ly + 0.5) / h;
+        const yC = ch.minY + vc * ch.spanY;
+        const y0 = ch.minY + Math.max(0, vc - halfDv) * ch.spanY;
+        const y1 = ch.minY + Math.min(1, vc + halfDv) * ch.spanY;
+        for (let lx = 0; lx < w; lx++) {
+          const uc = (lx + 0.5) / w;
+          const xC = ch.minX + uc * ch.spanX;
+          let inside = pointInPolygon2D(xC, yC, coords);
+          if (!inside) {
+            const x0 = ch.minX + Math.max(0, uc - halfDu) * ch.spanX;
+            const x1 = ch.minX + Math.min(1, uc + halfDu) * ch.spanX;
+            inside =
+              pointInPolygon2D(x0, y0, coords) ||
+              pointInPolygon2D(x1, y0, coords) ||
+              pointInPolygon2D(x0, y1, coords) ||
+              pointInPolygon2D(x1, y1, coords);
+          }
+          if (inside) m[ly * w + lx] = 1;
+          else anySkipped = true;
+        }
+      }
+      if (anySkipped) mask = m;
+    }
+
+    return {
+      nx,
+      ny,
+      nz,
+      tx: frame[0],
+      ty: frame[1],
+      tz: frame[2],
+      bx: frame[3],
+      by: frame[4],
+      bz: frame[5],
+      mask,
+    };
+  });
 }
 
 /**
- * Sample RGB irradiance from a Float32Array atlas buffer at chart (u, v).
+ * Edge-preserving 3x3 spatial blur strictly within each chart rectangle + 1-texel gutter dilation.
  */
-function sampleChartRGB(buf, atlasSize, chart, u, v) {
-  const tx = Math.max(0, Math.min(chart.w - 1, Math.floor(u * chart.w)));
-  const ty = Math.max(0, Math.min(chart.h - 1, Math.floor(v * chart.h)));
-  const idx = ((chart.y + ty) * atlasSize + (chart.x + tx)) * 3;
-  return [buf[idx], buf[idx + 1], buf[idx + 2]];
-}
-
-/**
- * Edge-preserving 3x3 spatial blur strictly within each chart rectangle + 2-texel gutter dilation.
- */
-function smoothAndPackAtlas(srcRGB, charts, atlasSize, lightMapScale) {
+function smoothAndPackAtlas(srcRGB, charts, chartPrecomp, atlasSize, lightMapScale) {
   const tmp = new Float32Array(srcRGB.length);
 
   // 1. Mild intra-chart Gaussian/bilateral filter so Monte Carlo noise disappears while corners stay crisp
   for (let c = 0; c < charts.length; c++) {
     const ch = charts[c];
-    for (let ly = 0; ly < ch.h; ly++) {
+    const mask = chartPrecomp[c]?.mask || null;
+    const cw = ch.w;
+    const chH = ch.h;
+
+    for (let ly = 0; ly < chH; ly++) {
       const ay = ch.y + ly;
-      for (let lx = 0; lx < ch.w; lx++) {
+      for (let lx = 0; lx < cw; lx++) {
+        if (mask && mask[ly * cw + lx] === 0) continue;
         const ax = ch.x + lx;
         const cIdx = (ay * atlasSize + ax) * 3;
         const cr = srcRGB[cIdx];
@@ -420,10 +588,11 @@ function smoothAndPackAtlas(srcRGB, charts, atlasSize, lightMapScale) {
         let sr = 0, sg = 0, sb = 0, sw = 0;
         for (let dy = -1; dy <= 1; dy++) {
           const ny = ly + dy;
-          if (ny < 0 || ny >= ch.h) continue;
+          if (ny < 0 || ny >= chH) continue;
           for (let dx = -1; dx <= 1; dx++) {
             const nx = lx + dx;
-            if (nx < 0 || nx >= ch.w) continue;
+            if (nx < 0 || nx >= cw) continue;
+            if (mask && mask[ny * cw + nx] === 0) continue;
             const nIdx = ((ch.y + ny) * atlasSize + (ch.x + nx)) * 3;
             const nr = srcRGB[nIdx];
             const ng = srcRGB[nIdx + 1];
@@ -441,6 +610,35 @@ function smoothAndPackAtlas(srcRGB, charts, atlasSize, lightMapScale) {
         tmp[cIdx] = sr / sw;
         tmp[cIdx + 1] = sg / sw;
         tmp[cIdx + 2] = sb / sw;
+      }
+    }
+
+    // Fill 1-texel seam around masked-out concave polygon edges so bilinear sampling never bleeds black
+    if (mask) {
+      for (let ly = 0; ly < chH; ly++) {
+        for (let lx = 0; lx < cw; lx++) {
+          if (mask[ly * cw + lx] !== 0) continue;
+          let sr = 0, sg = 0, sb = 0, cnt = 0;
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = ly + dy;
+            if (ny < 0 || ny >= chH) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = lx + dx;
+              if (nx < 0 || nx >= cw || mask[ny * cw + nx] === 0) continue;
+              const nIdx = ((ch.y + ny) * atlasSize + (ch.x + nx)) * 3;
+              sr += tmp[nIdx];
+              sg += tmp[nIdx + 1];
+              sb += tmp[nIdx + 2];
+              cnt += 1;
+            }
+          }
+          if (cnt > 0) {
+            const dstIdx = ((ch.y + ly) * atlasSize + (ch.x + lx)) * 3;
+            tmp[dstIdx] = sr / cnt;
+            tmp[dstIdx + 1] = sg / cnt;
+            tmp[dstIdx + 2] = sb / cnt;
+          }
+        }
       }
     }
   }
@@ -467,20 +665,13 @@ function smoothAndPackAtlas(srcRGB, charts, atlasSize, lightMapScale) {
     }
   }
 
-  // 3. Encode linear irradiance into RGBA Uint8ClampedArray (divided by lightMapScale, sRGB-encoded)
+  // 3. Encode linear irradiance into RGBA Uint8ClampedArray using fast sRGB LUT
   const out = new Uint8ClampedArray(atlasSize * atlasSize * 4);
   const invScale = 1 / Math.max(lightMapScale, 0.25);
   for (let i = 0, p = 0; i < tmp.length; i += 3, p += 4) {
-    // Soft shoulder compression above 1.0 prevents harsh clipping on bright sun patches
-    let r = tmp[i] * invScale;
-    let g = tmp[i + 1] * invScale;
-    let b = tmp[i + 2] * invScale;
-    r = r / (1 + 0.18 * r);
-    g = g / (1 + 0.18 * g);
-    b = b / (1 + 0.18 * b);
-    out[p] = Math.min(255, Math.max(0, Math.round(Math.pow(Math.max(0, r), 1 / 2.2) * 255)));
-    out[p + 1] = Math.min(255, Math.max(0, Math.round(Math.pow(Math.max(0, g), 1 / 2.2) * 255)));
-    out[p + 2] = Math.min(255, Math.max(0, Math.round(Math.pow(Math.max(0, b), 1 / 2.2) * 255)));
+    out[p] = encodeLinearToSRGBByte(tmp[i] * invScale);
+    out[p + 1] = encodeLinearToSRGBByte(tmp[i + 1] * invScale);
+    out[p + 2] = encodeLinearToSRGBByte(tmp[i + 2] * invScale);
     out[p + 3] = 255;
   }
   return out;
@@ -492,6 +683,8 @@ function smoothAndPackAtlas(srcRGB, charts, atlasSize, lightMapScale) {
 export function bakeGlobalIllumination(payload, onProgress = null) {
   const { jobId, charts, atlasSize, lighting, samplesPerTexel = 16 } = payload;
   const sc = buildTraceScene(payload);
+  const chartPrecomp = buildChartPrecomp(charts, sc);
+
   // pass1 = full direct irradiance (Sun + Sky + Downlights) used ONLY to source realistic bounce energy
   const pass1 = new Float32Array(atlasSize * atlasSize * 3);
   // skyAndDown = Sky + Downlights WITHOUT direct sun (since real-time sunLight renders direct sun!)
@@ -503,6 +696,9 @@ export function bakeGlobalIllumination(payload, onProgress = null) {
   const sunStrength = lighting.sunIntensity * 0.85;
   const downScale = lighting.downlightScale ?? 0.65;
   const lightMapScale = 1.45;
+  const baseFillR = lighting.skyHorizon[0] * 0.6 + 0.35;
+  const baseFillG = lighting.skyHorizon[1] * 0.6 + 0.35;
+  const baseFillB = lighting.skyHorizon[2] * 0.6 + 0.35;
 
   // Stratified hemisphere ray layout (nU * nV = samplesPerTexel)
   const nU = samplesPerTexel >= 36 ? 8 : 4;
@@ -513,36 +709,61 @@ export function bakeGlobalIllumination(payload, onProgress = null) {
   // --- PASS 1: Direct Sun + Sky Visibility + Ceiling Downlights + Corner AO ---
   for (let c = 0; c < charts.length; c++) {
     const ch = charts[c];
-    const [albR, albG, albB] = ch.albedo || [0.75, 0.74, 0.72];
+    const pc = chartPrecomp[c];
+    const { nx, ny, nz, tx, ty, tz, bx, by, bz, mask } = pc;
+    const cw = ch.w;
+    const chH = ch.h;
+    const isFloor = ch.kind === 'floor';
+    const isCeiling = ch.kind === 'ceiling';
+    const sunNdotL = nx * sdx + ny * sdy + nz * sdz;
+    const checkSun = sunNdotL > 0.01 && sunStrength > 0.02;
+    const dSun = sunNdotL * sunStrength;
+    const lzWall = isFloor || isCeiling ? 0 : ch.side * (ch.halfT + 0.018);
 
-    for (let ly = 0; ly < ch.h; ly++) {
-      const v = (ly + 0.5) / ch.h;
+    for (let ly = 0; ly < chH; ly++) {
+      const v = (ly + 0.5) / chH;
       const ay = ch.y + ly;
-      for (let lx = 0; lx < ch.w; lx++) {
-        const u = (lx + 0.5) / ch.w;
+      const yFp = isFloor || isCeiling ? ch.minY + v * ch.spanY : 0;
+      const wyConst = isFloor
+        ? 0.02
+        : isCeiling
+          ? ch.wallH - 0.02
+          : Math.max(0.02, Math.min(ch.height - 0.02, v * ch.height));
+
+      for (let lx = 0; lx < cw; lx++) {
+        if (mask && mask[ly * cw + lx] === 0) continue;
+        const u = (lx + 0.5) / cw;
         const ax = ch.x + lx;
-        const [wx, wy, wz, nx, ny, nz] = texelWorldPoint(ch, u, v);
-        const [tx, ty, tz, bx, by, bz] = buildTangentFrame(nx, ny, nz);
+
+        let wx, wy, wz;
+        if (isFloor || isCeiling) {
+          wx = ch.minX + u * ch.spanX;
+          wy = wyConst;
+          wz = -yFp;
+        } else {
+          const lPos = u * ch.length;
+          wx = ch.x0 + lPos * ch.ux + lzWall * ch.uy;
+          wy = wyConst;
+          wz = ch.z0 - lPos * ch.uy + lzWall * ch.ux;
+        }
+
         const rand = makeHashRand(c * 19349663 + ly * 83492791 + lx * 73856093);
 
         let sunR = 0, sunG = 0, sunB = 0;
         let dlR = 0, dlG = 0, dlB = 0;
 
         // A. Direct Sunlight (kept separate to drive rich warm oak/wall bounce without double-exposing direct sun)
-        const sunNdotL = nx * sdx + ny * sdy + nz * sdz;
-        if (sunNdotL > 0.01 && sunStrength > 0.02) {
-          if (!isOccluded(sc, wx, wy, wz, sdx, sdy, sdz, 45.0)) {
-            const dSun = sunNdotL * sunStrength;
-            sunR = sr * dSun;
-            sunG = sg * dSun;
-            sunB = sb * dSun;
-          }
+        if (checkSun && !isOccluded(sc, wx, wy, wz, sdx, sdy, sdz, 45.0)) {
+          sunR = sr * dSun;
+          sunG = sg * dSun;
+          sunB = sb * dSun;
         }
 
         // B. Recessed Ceiling Downlights (baked into GI ONLY when ceiling lights are ON at Night!)
         if (downScale > 0.001) {
-          for (let k = 0; k < sc.lights.length; k++) {
-            const lt = sc.lights[k];
+          const lights = sc.lights;
+          for (let k = 0; k < lights.length; k++) {
+            const lt = lights[k];
             const vx = lt.x - wx;
             const vy = lt.y - wy;
             const vz = lt.z - wz;
@@ -550,9 +771,20 @@ export function bakeGlobalIllumination(payload, onProgress = null) {
             if (distSq > 42.0) continue;
             const dist = Math.sqrt(distSq);
 
-            // Soft warm ceiling-wash halo near each fixture so ceilings glow warmly at Night
-            if (ch.kind === 'ceiling') {
-              if (dist < 2.6 && !isOccluded(sc, wx, wy - 0.04, wz, vx / Math.max(dist, 0.05), 0, vz / Math.max(dist, 0.05), Math.max(0.01, dist - 0.08))) {
+            if (isCeiling) {
+              if (
+                dist < 2.6 &&
+                !isOccluded(
+                  sc,
+                  wx,
+                  wy - 0.04,
+                  wz,
+                  vx / Math.max(dist, 0.05),
+                  0,
+                  vz / Math.max(dist, 0.05),
+                  Math.max(0.01, dist - 0.08)
+                )
+              ) {
                 const halo = Math.exp(-distSq * 0.55) * 0.42 * downScale;
                 dlR += lt.r * halo;
                 dlG += lt.g * halo;
@@ -593,52 +825,44 @@ export function bakeGlobalIllumination(payload, onProgress = null) {
             const dy = ty * sxL + by * syL + ny * cosTheta;
             const dz = tz * sxL + bz * syL + nz * cosTheta;
 
-            const hit = traceClosestHit(sc, wx, wy, wz, dx, dy, dz);
-            if (!hit) {
+            if (!traceClosestHit(sc, wx, wy, wz, dx, dy, dz)) {
               const sk = sampleSky(dx, dy, dz, lighting);
               skyR += sk[0];
               skyG += sk[1];
               skyB += sk[2];
               aoAccum += 1.0;
             } else {
-              // Crisp architectural corner/crevice AO for nearby junctions (< 1.25m)
-              aoAccum += Math.min(1.0, 0.16 + (hit.t / 1.25) * 0.84);
+              aoAccum += Math.min(1.0, 0.16 + (_hitOut.t / 1.25) * 0.84);
             }
           }
         }
 
         const ao = aoAccum * invRays;
         const baseFill = 0.065 * ao;
-        const sdR = dlR + skyR * invRays * 0.72 + baseFill * (lighting.skyHorizon[0] * 0.6 + 0.35);
-        const sdG = dlG + skyG * invRays * 0.72 + baseFill * (lighting.skyHorizon[1] * 0.6 + 0.35);
-        const sdB = dlB + skyB * invRays * 0.72 + baseFill * (lighting.skyHorizon[2] * 0.6 + 0.35);
+        const sdR = dlR + skyR * invRays * 0.72 + baseFill * baseFillR;
+        const sdG = dlG + skyG * invRays * 0.72 + baseFill * baseFillG;
+        const sdB = dlB + skyB * invRays * 0.72 + baseFill * baseFillB;
 
         const idx = (ay * atlasSize + ax) * 3;
-        // Full direct energy (includes sun) for bounce gather
         pass1[idx] = sdR + sunR;
         pass1[idx + 1] = sdG + sunG;
         pass1[idx + 2] = sdB + sunB;
 
-        // Non-sun direct energy (sky + downlights) for final lightMap composition
         skyAndDown[idx] = sdR;
         skyAndDown[idx + 1] = sdG;
         skyAndDown[idx + 2] = sdB;
 
-        // Progressive Pass 1 display (sculpted by corner AO, zero sun blowout)
         const p1AO = 0.42 + 0.58 * ao;
         pass2[idx] = sdR * p1AO;
         pass2[idx + 1] = sdG * p1AO;
         pass2[idx + 2] = sdB * p1AO;
-        void albR;
-        void albG;
-        void albB;
       }
     }
   }
 
   // Emit progressive Pass 1 preview right away!
   if (onProgress) {
-    const rgba1 = smoothAndPackAtlas(pass2, charts, atlasSize, lightMapScale);
+    const rgba1 = smoothAndPackAtlas(pass2, charts, chartPrecomp, atlasSize, lightMapScale);
     onProgress({ jobId, pass: 1, atlasSize, lightMapScale, rgba: rgba1 });
   }
 
@@ -650,14 +874,42 @@ export function bakeGlobalIllumination(payload, onProgress = null) {
 
   for (let c = 0; c < charts.length; c++) {
     const ch = charts[c];
-    for (let ly = 0; ly < ch.h; ly++) {
-      const v = (ly + 0.5) / ch.h;
+    const pc = chartPrecomp[c];
+    const { nx, ny, nz, tx, ty, tz, bx, by, bz, mask } = pc;
+    const cw = ch.w;
+    const chH = ch.h;
+    const isFloor = ch.kind === 'floor';
+    const isCeiling = ch.kind === 'ceiling';
+    const directKeep = isCeiling ? 0.58 : 0.68;
+    const lzWall = isFloor || isCeiling ? 0 : ch.side * (ch.halfT + 0.018);
+
+    for (let ly = 0; ly < chH; ly++) {
+      const v = (ly + 0.5) / chH;
       const ay = ch.y + ly;
-      for (let lx = 0; lx < ch.w; lx++) {
-        const u = (lx + 0.5) / ch.w;
+      const yFp = isFloor || isCeiling ? ch.minY + v * ch.spanY : 0;
+      const wyConst = isFloor
+        ? 0.02
+        : isCeiling
+          ? ch.wallH - 0.02
+          : Math.max(0.02, Math.min(ch.height - 0.02, v * ch.height));
+
+      for (let lx = 0; lx < cw; lx++) {
+        if (mask && mask[ly * cw + lx] === 0) continue;
+        const u = (lx + 0.5) / cw;
         const ax = ch.x + lx;
-        const [wx, wy, wz, nx, ny, nz] = texelWorldPoint(ch, u, v);
-        const [tx, ty, tz, bx, by, bz] = buildTangentFrame(nx, ny, nz);
+
+        let wx, wy, wz;
+        if (isFloor || isCeiling) {
+          wx = ch.minX + u * ch.spanX;
+          wy = wyConst;
+          wz = -yFp;
+        } else {
+          const lPos = u * ch.length;
+          wx = ch.x0 + lPos * ch.ux + lzWall * ch.uy;
+          wy = wyConst;
+          wz = ch.z0 - lPos * ch.uy + lzWall * ch.ux;
+        }
+
         const rand = makeHashRand(c * 49979687 + ly * 15485863 + lx * 32452843);
 
         let indR = 0, indG = 0, indB = 0;
@@ -675,19 +927,22 @@ export function bakeGlobalIllumination(payload, onProgress = null) {
             const dy = ty * sxL + by * syL + ny * cosTheta;
             const dz = tz * sxL + bz * syL + nz * cosTheta;
 
-            const hit = traceClosestHit(sc, wx, wy, wz, dx, dy, dz);
-            if (!hit) {
+            if (!traceClosestHit(sc, wx, wy, wz, dx, dy, dz)) {
               aoSum += 1.0;
             } else {
-              aoSum += Math.min(1.0, 0.25 + (hit.t / 1.1) * 0.75);
-              if (hit.chartIdx >= 0) {
-                const hChart = charts[hit.chartIdx];
-                const hRGB = sampleChartRGB(pass1, atlasSize, hChart, hit.u, hit.v);
-                const hAlb = hChart.albedo || [0.75, 0.74, 0.72];
-                // Lambertian bounce: irradiance * hit_albedo * energy_boost (approximates 2nd+3rd bounce tail)
-                indR += hRGB[0] * hAlb[0];
-                indG += hRGB[1] * hAlb[1];
-                indB += hRGB[2] * hAlb[2];
+              aoSum += Math.min(1.0, 0.25 + (_hitOut.t / 1.1) * 0.75);
+              if (_hitOut.chartIdx >= 0) {
+                const hChart = charts[_hitOut.chartIdx];
+                const txIdx = Math.max(0, Math.min(hChart.w - 1, (_hitOut.u * hChart.w) | 0));
+                const tyIdx = Math.max(0, Math.min(hChart.h - 1, (_hitOut.v * hChart.h) | 0));
+                const pIdx = ((hChart.y + tyIdx) * atlasSize + (hChart.x + txIdx)) * 3;
+                const hAlb = hChart.albedo;
+                const aR = hAlb ? hAlb[0] : 0.75;
+                const aG = hAlb ? hAlb[1] : 0.74;
+                const aB = hAlb ? hAlb[2] : 0.72;
+                indR += pass1[pIdx] * aR;
+                indG += pass1[pIdx + 1] * aG;
+                indB += pass1[pIdx + 2] * aB;
               }
             }
           }
@@ -695,9 +950,6 @@ export function bakeGlobalIllumination(payload, onProgress = null) {
 
         const ao = aoSum * invB;
         const idx = (ay * atlasSize + ax) * 3;
-        // Real-time sunLight renders direct sunlight & crisp shadows; lightMap carries
-        // Sky visibility + Recessed Ceiling Downlights + Rich Multi-Bounce Indirect GI + Sculpted Corner AO!
-        const directKeep = ch.kind === 'ceiling' ? 0.58 : 0.68;
         const bounceGain = 1.22;
         const aoMod = 0.34 + 0.66 * ao;
         pass2[idx] = (skyAndDown[idx] * directKeep + indR * invB * bounceGain) * aoMod;
@@ -707,7 +959,7 @@ export function bakeGlobalIllumination(payload, onProgress = null) {
     }
   }
 
-  const rgbaFinal = smoothAndPackAtlas(pass2, charts, atlasSize, lightMapScale);
+  const rgbaFinal = smoothAndPackAtlas(pass2, charts, chartPrecomp, atlasSize, lightMapScale);
   return { jobId, pass: 2, atlasSize, lightMapScale, rgba: rgbaFinal };
 }
 

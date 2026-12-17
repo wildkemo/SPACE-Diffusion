@@ -659,6 +659,7 @@ def test_offline_webgpu_and_walkthrough_static_assets_served(tmp_path: Path) -> 
         "/static/vendor/OrbitControls.js",
         "/static/vendor/GTAONode.js",
         "/static/materials.js",
+        "/static/textureWorker.js",
         "/static/lighting.js",
         "/static/giBaker.js",
         "/static/giWorker.js",
@@ -681,6 +682,88 @@ def test_offline_webgpu_and_walkthrough_static_assets_served(tmp_path: Path) -> 
                 ctype = resp.headers.get("Content-Type", "")
                 assert "javascript" in ctype.lower(), f"Bad MIME for {asset}: {ctype}"
                 assert len(resp.read()) > 100
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_http_gzip_etag_304_and_session_scene_cache(tmp_path: Path) -> None:
+    """Server serves gzipped static & API payloads, honors ETag/304, and caches EditorSession scenes safely."""
+    import gzip
+    import urllib.error
+
+    plan_file = tmp_path / "perf_check.json"
+    save_raw_plan(_make_synthetic_plan(), plan_file)
+
+    server = create_server(plan_file, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    try:
+        # 1. Vendor JS: gzipped, strong ETag, immutable public cache header, and 304 on If-None-Match
+        req_vendor = urllib.request.Request(
+            f"{base}/static/vendor/OrbitControls.js",
+            headers={"Accept-Encoding": "gzip"},
+        )
+        with urllib.request.urlopen(req_vendor, timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Encoding") == "gzip"
+            etag = resp.headers.get("ETag")
+            assert etag
+            assert "max-age=" in (resp.headers.get("Cache-Control") or "")
+            raw_js = gzip.decompress(resp.read()).decode("utf-8")
+            assert "OrbitControls" in raw_js
+
+        req_304 = urllib.request.Request(
+            f"{base}/static/vendor/OrbitControls.js",
+            headers={"Accept-Encoding": "gzip", "If-None-Match": etag},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req_304, timeout=5)
+        assert exc_info.value.code == 304
+
+        # 2. App JS: no-cache + ETag + 304
+        req_app = urllib.request.Request(
+            f"{base}/static/app.js",
+            headers={"Accept-Encoding": "gzip"},
+        )
+        with urllib.request.urlopen(req_app, timeout=5) as resp:
+            assert resp.headers.get("Content-Encoding") == "gzip"
+            assert resp.headers.get("Cache-Control") == "no-cache"
+            app_etag = resp.headers.get("ETag")
+            assert app_etag
+
+        req_app_304 = urllib.request.Request(
+            f"{base}/static/app.js",
+            headers={"If-None-Match": app_etag},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info2:
+            urllib.request.urlopen(req_app_304, timeout=5)
+        assert exc_info2.value.code == 304
+
+        # 3. API JSON: gzipped when >= 1 KB
+        req_api = urllib.request.Request(
+            f"{base}/api/plan",
+            headers={"Accept-Encoding": "gzip"},
+        )
+        with urllib.request.urlopen(req_api, timeout=5) as resp:
+            assert resp.headers.get("Content-Encoding") == "gzip"
+            data = json.loads(gzip.decompress(resp.read()).decode("utf-8"))
+            assert len(data["scene"]["walls"]) > 0
+
+        # 4. Session scene cache hit on unchanged get_plan/save and proper invalidation on edit
+        sess = server.session
+        first_scene = sess._cached_scene
+        assert first_scene is not None
+        _ = sess.get_plan()
+        assert sess._cached_scene is first_scene  # cache hit
+        _ = sess.save()
+        assert sess._cached_scene is first_scene  # save keeps valid scene cache
+        sess.apply_update_room("bedroom_1", "storage")
+        assert sess._cached_scene is not first_scene  # invalidated & rebuilt on mutation
     finally:
         server.shutdown()
         server.server_close()

@@ -93,6 +93,7 @@ export class InteractionController {
     onCommitOpeningMove,
     onCommitOpeningResize,
     onNotice,
+    onVisualDirty,
   }) {
     this.domElement = domElement;
     this.getCamera = getCamera;
@@ -105,6 +106,7 @@ export class InteractionController {
     this.onCommitOpeningMove = onCommitOpeningMove;
     this.onCommitOpeningResize = onCommitOpeningResize;
     this.onNotice = onNotice;
+    this.onVisualDirty = onVisualDirty || (() => {});
 
     this.sceneData = null;
     this.wallGroups = new Map();
@@ -132,17 +134,66 @@ export class InteractionController {
     this.guideGroup = new THREE.Group();
     this.dynamicGuideGroup = new THREE.Group();
 
+    // Cached flat pick-target lists & viewport rect (eliminates per-event allocations and layout queries)
+    this._pickOpenings = [];
+    this._pickCorners = [];
+    this._pickWalls = [];
+    this._pickRailings = [];
+    this._pickSeams = [];
+    this._pickRooms = [];
+    this._cachedRect = null;
+    this._pendingMove = null;
+    this._moveRafId = null;
+
     this._onPointerMove = this._onPointerMove.bind(this);
     this._onPointerDown = this._onPointerDown.bind(this);
     this._onPointerUp = this._onPointerUp.bind(this);
+    this._invalidateRect = () => {
+      this._cachedRect = null;
+    };
 
     domElement.addEventListener('pointermove', this._onPointerMove);
     domElement.addEventListener('pointerdown', this._onPointerDown);
     window.addEventListener('pointerup', this._onPointerUp);
+    window.addEventListener('resize', this._invalidateRect);
+  }
+
+  _cancelPendingMove() {
+    if (this._moveRafId !== null) {
+      cancelAnimationFrame(this._moveRafId);
+      this._moveRafId = null;
+    }
+    this._pendingMove = null;
+  }
+
+  _rebuildPickLists() {
+    this._pickOpenings = [];
+    for (const og of this.openingGroups.values()) {
+      this._pickOpenings.push(og.userData?.pickTarget || og);
+    }
+    this._pickCorners = [];
+    for (const cg of this.cornerGroups.values()) {
+      this._pickCorners.push(cg.userData?.pickTarget || cg);
+    }
+    this._pickWalls = [];
+    for (const wg of this.wallGroups.values()) {
+      this._pickWalls.push(wg.userData?.mesh || wg);
+    }
+    this._pickRailings = [];
+    for (const rg of this.railingGroups.values()) {
+      this._pickRailings.push(rg.userData?.pickTarget || rg);
+    }
+    this._pickSeams = [];
+    for (const sg of this.seamGroups.values()) {
+      this._pickSeams.push(sg.userData?.pickTarget || sg);
+    }
+    this._pickRooms = Array.from(this.roomMeshes.values());
   }
 
   attachScene(sceneData, built, sceneRoot) {
     this.cancelDrag();
+    this._cancelPendingMove();
+    this._cachedRect = null;
     this.sceneData = sceneData;
     this.wallGroups = built.wallGroups || new Map();
     this.openingGroups = built.openingGroups || new Map();
@@ -151,6 +202,7 @@ export class InteractionController {
     this.roomMeshes = built.roomMeshes || new Map();
     this.roomLabels = built.roomLabels || new Map();
     this.seamGroups = built.seamGroups || new Map();
+    this._rebuildPickLists();
 
     this.hovered = null;
     this.snapHighlightWallId = null;
@@ -212,6 +264,7 @@ export class InteractionController {
   setEnabled(flag) {
     this.enabled = Boolean(flag);
     if (!this.enabled) {
+      this._cancelPendingMove();
       this.cancelDrag();
       this.hovered = null;
       this.selected = null;
@@ -254,9 +307,12 @@ export class InteractionController {
   }
 
   _updatePointer(ev) {
-    const rect = this.domElement.getBoundingClientRect();
-    this.pointerNdc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
-    this.pointerNdc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+    if (!this._cachedRect) {
+      this._cachedRect = this.domElement.getBoundingClientRect();
+    }
+    const rect = this._cachedRect;
+    this.pointerNdc.x = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+    this.pointerNdc.y = -((ev.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
   }
 
   _pickInteractive(ev) {
@@ -282,40 +338,40 @@ export class InteractionController {
       }
     }
 
-    // 2. Openings (doors / windows)
-    const opHits = this.raycaster.intersectObjects(Array.from(this.openingGroups.values()), true);
+    // 2. Openings (single flat pick volume per door/window)
+    const opHits = this.raycaster.intersectObjects(this._pickOpenings, false);
     for (const h of opHits) {
       if (h.object?.userData?.kind === 'opening') {
         return { kind: 'opening', id: h.object.userData.openingId, point: h.point };
       }
     }
 
-    // 3. Wall corners (2-axis handles at wall intersections)
-    const cornerHits = this.raycaster.intersectObjects(Array.from(this.cornerGroups.values()), true);
+    // 3. Wall corners (single flat cylinder pick volume per corner)
+    const cornerHits = this.raycaster.intersectObjects(this._pickCorners, false);
     for (const h of cornerHits) {
       if (h.object?.userData?.kind === 'corner') {
         return { kind: 'corner', id: h.object.userData.cornerId, point: h.point };
       }
     }
 
-    // 4. Walls
-    const wallHits = this.raycaster.intersectObjects(Array.from(this.wallGroups.values()), true);
+    // 4. Walls (single wall extrusion mesh per wall)
+    const wallHits = this.raycaster.intersectObjects(this._pickWalls, false);
     for (const h of wallHits) {
       if (h.object?.userData?.kind === 'wall') {
         return { kind: 'wall', id: h.object.userData.wallId, point: h.point };
       }
     }
 
-    // 5. Balcony railings
-    const railHits = this.raycaster.intersectObjects(Array.from(this.railingGroups.values()), true);
+    // 5. Balcony railings (single flat pick volume per railing)
+    const railHits = this.raycaster.intersectObjects(this._pickRailings, false);
     for (const h of railHits) {
       if (h.object?.userData?.kind === 'railing') {
         return { kind: 'railing', id: h.object.userData.railingId, point: h.point };
       }
     }
 
-    // 6. Open-plan seams
-    const seamHits = this.raycaster.intersectObjects(Array.from(this.seamGroups.values()), true);
+    // 6. Open-plan seams (single flat pick strip per seam)
+    const seamHits = this.raycaster.intersectObjects(this._pickSeams, false);
     for (const h of seamHits) {
       if (h.object?.userData?.kind === 'seam') {
         return { kind: 'seam', id: h.object.userData.seamId, point: h.point };
@@ -323,7 +379,7 @@ export class InteractionController {
     }
 
     // 7. Room floors (click-only selection)
-    const roomHits = this.raycaster.intersectObjects(Array.from(this.roomMeshes.values()), false);
+    const roomHits = this.raycaster.intersectObjects(this._pickRooms, false);
     for (const h of roomHits) {
       if (h.object?.userData?.kind === 'room') {
         return { kind: 'room', id: h.object.userData.roomId, point: h.point };
@@ -461,6 +517,8 @@ export class InteractionController {
           capMat.opacity = 0.0;
           rodMat.opacity = 0.0;
         }
+        cg.userData.cap.visible = capMat.opacity > 0.005;
+        cg.userData.rod.visible = rodMat.opacity > 0.005;
       }
     }
 
@@ -495,6 +553,7 @@ export class InteractionController {
           lineMat.color.setHex(0x64748b);
           lineMat.opacity = 0.55;
         }
+        sg.userData.ribbon.visible = ribMat.opacity > 0.005;
       }
     }
 
@@ -506,6 +565,7 @@ export class InteractionController {
         this._setEmissiveList([rm], COLOR_ZERO, 0.0);
       }
     }
+    this.onVisualDirty(false);
   }
 
   // --- Guide & Laser Helpers ---
@@ -749,6 +809,7 @@ export class InteractionController {
 
   _onPointerDown(ev) {
     if (!this.enabled || this.busy || ev.button !== 0) return;
+    this._cachedRect = this.domElement.getBoundingClientRect();
     const hit = this._pickInteractive(ev);
 
     // Click-only targets (room floor, open-plan seam, empty background) MUST NOT hijack OrbitControls!
@@ -1216,6 +1277,23 @@ export class InteractionController {
 
   _onPointerMove(ev) {
     if (!this.enabled || this.busy) return;
+    this._pendingMove = {
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      altKey: Boolean(ev.altKey),
+    };
+    if (this._moveRafId === null) {
+      this._moveRafId = requestAnimationFrame(() => {
+        this._moveRafId = null;
+        const latest = this._pendingMove;
+        this._pendingMove = null;
+        if (latest) this._processPointerMove(latest);
+      });
+    }
+  }
+
+  _processPointerMove(ev) {
+    if (!this.enabled || this.busy) return;
     const bypassSnap = Boolean(ev.altKey);
 
     if (this.drag) {
@@ -1408,6 +1486,13 @@ export class InteractionController {
 
   _onPointerUp(ev) {
     if (!this.enabled) return;
+    if (this.drag && this._pendingMove) {
+      const latest = this._pendingMove;
+      this._cancelPendingMove();
+      this._processPointerMove(latest);
+    } else {
+      this._cancelPendingMove();
+    }
     // Handle click-only selection (room / open-plan seam / background deselect)
     if (this.pendingClick) {
       const pc = this.pendingClick;

@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 from shapely.geometry import Point, Polygon
+from shapely.prepared import prep
 
 from viewer_3d.geometry import _to_valid_polygon, compute_opening_axis, synthesize_viewer_scene
 from viewer_3d.model import (
@@ -473,18 +474,22 @@ def move_wall(
     delta: float,
     config: Optional[ViewerConfig] = None,
     respect_fixed: bool = False,
+    orig_scene: Optional[ViewerScene] = None,
+    out_scene: Optional[List[ViewerScene]] = None,
 ) -> Dict[str, Any]:
     """Slide a wall perpendicularly by `delta` meters and return a new validated VectorFloorplan dict."""
     cfg = config or ViewerConfig()
     s = float(cfg.scale_factor)
-    orig_scene = synthesize_viewer_scene(raw_plan, config=cfg)
+    base_scene = orig_scene if orig_scene is not None else synthesize_viewer_scene(raw_plan, config=cfg)
 
-    target_wall: Optional[WallSpec] = next((w for w in orig_scene.walls if w.id == wall_id), None)
+    target_wall: Optional[WallSpec] = next((w for w in base_scene.walls if w.id == wall_id), None)
     if target_wall is None:
         raise EditRejectedError(f"Wall {wall_id!r} not found.")
     if respect_fixed and target_wall.is_fixed:
         raise EditRejectedError(f"Wall {wall_id!r} is locked (is_fixed=true).")
     if abs(float(delta)) < 1e-6:
+        if out_scene is not None:
+            out_scene.append(base_scene)
         return copy.deepcopy(raw_plan)
 
     new_plan = copy.deepcopy(raw_plan)
@@ -524,7 +529,7 @@ def move_wall(
     yield_shifts = _compute_yielding_shifts_for_wall(
         target_wall,
         delta_m,
-        orig_scene.walls,
+        base_scene.walls,
         respect_fixed=respect_fixed,
     )
     slide_vec = (
@@ -546,7 +551,9 @@ def move_wall(
             o_m = np.asarray(o["coords"], dtype=np.float64) * s + yield_shifts[oid] * yield_unit
             update_element_coords(o, o_m / s, coord_frame)
 
-    _validate_plan_geometry(new_plan, orig_scene, config=cfg, orig_plan=raw_plan)
+    validated_scene = _validate_plan_geometry(new_plan, base_scene, config=cfg, orig_plan=raw_plan)
+    if out_scene is not None:
+        out_scene.append(validated_scene)
     return new_plan
 
 
@@ -651,21 +658,30 @@ def synthesize_scene_with_bounds(
     raw_plan: Dict[str, Any],
     config: Optional[ViewerConfig] = None,
     respect_fixed: bool = False,
+    precomputed_scene: Optional[ViewerScene] = None,
 ) -> ViewerScene:
-    """Synthesize the 3D scene and rapidly compute safe `drag_bounds` for every wall (<30ms total)."""
+    """Synthesize the 3D scene and rapidly compute safe `drag_bounds` for every wall."""
     cfg = config or ViewerConfig()
     s = float(cfg.scale_factor)
-    scene = synthesize_viewer_scene(raw_plan, config=cfg)
+    scene = precomputed_scene if precomputed_scene is not None else synthesize_viewer_scene(raw_plan, config=cfg)
 
-    # Pre-parse NumPy arrays & Shapely polygons ONCE for all walls
+    # Pre-parse NumPy arrays, Shapely polygons, and prepared boundary buffers ONCE for all walls/railings
     bnd_raw = raw_plan.get("boundary")
     bnd_arr: Optional[np.ndarray] = None
     bnd_poly_orig: Optional[Polygon] = None
+    bnd_buf_02_orig: Optional[Polygon] = None
+    bnd_buf_02_orig_prep = None
+    bnd_buf_06_orig: Optional[Polygon] = None
+    bnd_bounds_orig: Optional[Tuple[float, float, float, float]] = None
     if isinstance(bnd_raw, dict) and bnd_raw.get("coords"):
         bnd_arr = np.asarray(bnd_raw["coords"], dtype=np.float64) * s
         bnd_poly_orig = _to_valid_polygon(bnd_arr)
+        bnd_buf_02_orig = bnd_poly_orig.buffer(0.02)
+        bnd_buf_02_orig_prep = prep(bnd_buf_02_orig)
+        bnd_buf_06_orig = bnd_poly_orig.buffer(0.06)
+        bnd_bounds_orig = bnd_poly_orig.bounds
 
-    rooms_data: List[Tuple[str, bool, np.ndarray, Polygon, float]] = []
+    rooms_data: List[Tuple[str, bool, np.ndarray, Polygon, float, Tuple[float, float, float, float]]] = []
     total_int_area_orig = 0.0
     for r in raw_plan.get("rooms", []):
         rid = str(r["id"])
@@ -673,7 +689,7 @@ def synthesize_scene_with_bounds(
         arr = np.asarray(r["coords"], dtype=np.float64) * s
         poly = _to_valid_polygon(arr)
         area = float(poly.area)
-        rooms_data.append((rid, is_balc, arr, poly, area))
+        rooms_data.append((rid, is_balc, arr, poly, area, poly.bounds))
         if not is_balc:
             total_int_area_orig += area
 
@@ -696,7 +712,7 @@ def synthesize_scene_with_bounds(
         )
         affected_indices: List[int] = [
             idx
-            for idx, (_, _, arr, _, _) in enumerate(rooms_data)
+            for idx, (_, _, arr, _, _, _) in enumerate(rooms_data)
             if _polygon_matches_wall(arr, wall.axis, wall.coord, wall.raw_span)
         ]
         if not affected_indices and not bnd_matches:
@@ -705,36 +721,44 @@ def synthesize_scene_with_bounds(
 
         affected_set = set(affected_indices)
         unaffected_int_area = sum(
-            area for idx, (_, is_balc, _, _, area) in enumerate(rooms_data) if (not is_balc and idx not in affected_set)
+            area
+            for idx, (_, is_balc, _, _, area, _) in enumerate(rooms_data)
+            if (not is_balc and idx not in affected_set)
         )
 
         def _fast_probe(delta_m: float) -> bool:
             # 1. Shift boundary if external
             bnd_p = bnd_poly_orig
+            bnd_bounds = bnd_bounds_orig
+            bnd_buf = bnd_buf_02_orig
+            bnd_buf_prep = bnd_buf_02_orig_prep
             if bnd_matches and bnd_arr is not None:
                 nb_arr, _ = _shift_polygon_edges(bnd_arr, wall.axis, wall.coord, wall.raw_span, delta_m)
                 if len(nb_arr) < 3:
                     return False
                 bp = Polygon(nb_arr)
-                if not bp.is_valid or bp.is_empty or not bp.is_simple or bp.area < MIN_ROOM_AREA_M2:
+                if bp.is_empty or not bp.is_valid or bp.area < MIN_ROOM_AREA_M2:
                     return False
                 bnd_p = bp
+                bnd_bounds = bp.bounds
+                bnd_buf = None
+                bnd_buf_prep = None
 
             # 2. Shift affected rooms
-            new_affected: Dict[int, Polygon] = {}
+            new_affected: Dict[int, Tuple[Polygon, Tuple[float, float, float, float]]] = {}
             new_int_area = unaffected_int_area
             for idx in affected_indices:
-                _, is_balc, arr, _, _ = rooms_data[idx]
+                _, is_balc, arr, _, _, _ = rooms_data[idx]
                 nr_arr, _ = _shift_polygon_edges(arr, wall.axis, wall.coord, wall.raw_span, delta_m)
                 if len(nr_arr) < 3:
                     return False
                 rp = Polygon(nr_arr)
-                if not rp.is_valid or rp.is_empty or not rp.is_simple:
+                if rp.is_empty or not rp.is_valid:
                     return False
-                minx, miny, maxx, maxy = rp.bounds
-                if rp.area < MIN_ROOM_AREA_M2 or (maxx - minx) < MIN_ROOM_DIM_M or (maxy - miny) < MIN_ROOM_DIM_M:
+                rb = rp.bounds
+                if rp.area < MIN_ROOM_AREA_M2 or (rb[2] - rb[0]) < MIN_ROOM_DIM_M or (rb[3] - rb[1]) < MIN_ROOM_DIM_M:
                     return False
-                new_affected[idx] = rp
+                new_affected[idx] = (rp, rb)
                 if not is_balc:
                     new_int_area += rp.area
 
@@ -742,43 +766,49 @@ def synthesize_scene_with_bounds(
             if bnd_p is not None and abs(bnd_p.area - new_int_area) > max_allowed_gap:
                 return False
 
+            # Lazily compute modified boundary buffer ONCE per probe if needed
+            if bnd_p is not None and bnd_buf is None:
+                bnd_buf = bnd_p.buffer(0.02)
+                bnd_buf_prep = prep(bnd_buf)
+
             # 4. Pairwise overlap check involving affected interior rooms
-            for idx, rp in new_affected.items():
+            for idx, (rp, r_bounds) in new_affected.items():
                 is_balc = rooms_data[idx][1]
-                r_bounds = rp.bounds
                 if is_balc:
-                    if bnd_p is not None and _bboxes_overlap(r_bounds, bnd_p.bounds):
+                    if bnd_p is not None and bnd_bounds is not None and _bboxes_overlap(r_bounds, bnd_bounds):
                         if rp.intersection(bnd_p).area > 1e-2:
                             return False
                     continue
 
-                if bnd_p is not None:
-                    if rp.difference(bnd_p.buffer(0.02)).area > 1e-2:
+                if bnd_buf is not None and bnd_buf_prep is not None:
+                    if not bnd_buf_prep.covers(rp) and rp.difference(bnd_buf).area > 1e-2:
                         return False
 
-                for j, (_, other_balc, _, other_poly_orig, _) in enumerate(rooms_data):
+                for j, (_, other_balc, _, other_poly_orig, _, other_bounds_orig) in enumerate(rooms_data):
                     if j == idx or other_balc:
                         continue
                     if j in new_affected and j < idx:
                         continue
-                    op = new_affected[j] if j in new_affected else other_poly_orig
-                    if not _bboxes_overlap(r_bounds, op.bounds):
+                    if j in new_affected:
+                        op, ob = new_affected[j]
+                    else:
+                        op, ob = other_poly_orig, other_bounds_orig
+                    if not _bboxes_overlap(r_bounds, ob):
                         continue
                     if rp.intersects(op) and rp.intersection(op).area > 1e-3:
                         return False
 
             # 5. If boundary moved, check unaffected interior rooms still stay inside & balconies outside
-            if bnd_matches and bnd_p is not None:
-                bnd_buf = bnd_p.buffer(0.02)
-                for j, (_, other_balc, _, other_poly_orig, _) in enumerate(rooms_data):
+            if bnd_matches and bnd_p is not None and bnd_buf is not None and bnd_buf_prep is not None and bnd_bounds is not None:
+                for j, (_, other_balc, _, other_poly_orig, _, other_bounds_orig) in enumerate(rooms_data):
                     if j in affected_set:
                         continue
                     if other_balc:
-                        if _bboxes_overlap(other_poly_orig.bounds, bnd_p.bounds):
+                        if _bboxes_overlap(other_bounds_orig, bnd_bounds):
                             if other_poly_orig.intersection(bnd_p).area > 1e-2:
                                 return False
                     else:
-                        if other_poly_orig.difference(bnd_buf).area > 1e-2:
+                        if not bnd_buf_prep.covers(other_poly_orig) and other_poly_orig.difference(bnd_buf).area > 1e-2:
                             return False
 
             return True
@@ -825,7 +855,7 @@ def synthesize_scene_with_bounds(
             corner.drag_bounds_y = wh.drag_bounds if wh is not None else (0.0, 0.0)
 
     # Populate balcony outer railing drag bounds
-    balc_map = {rid: (arr, poly) for rid, is_balc, arr, poly, _ in rooms_data if is_balc}
+    balc_map = {rid: (arr, poly, bnds) for rid, is_balc, arr, poly, _, bnds in rooms_data if is_balc}
     for rail in scene.railings:
         if respect_fixed and rail.is_fixed:
             rail.drag_bounds = (0.0, 0.0)
@@ -834,27 +864,27 @@ def synthesize_scene_with_bounds(
         if entry is None:
             rail.drag_bounds = (0.0, 0.0)
             continue
-        b_arr, _ = entry
+        b_arr, _, _ = entry
 
         def _probe_rail(delta_m: float) -> bool:
             nb_arr, mod = _shift_polygon_edges(b_arr, rail.axis, rail.coord, rail.raw_span, delta_m)
             if not mod or len(nb_arr) < 3:
                 return False
             bp = Polygon(nb_arr)
-            if not bp.is_valid or bp.is_empty or not bp.is_simple:
+            if bp.is_empty or not bp.is_valid:
                 return False
-            minx, miny, maxx, maxy = bp.bounds
-            if bp.area < MIN_BALCONY_DIM_M or (maxx - minx) < MIN_BALCONY_DIM_M or (maxy - miny) < MIN_BALCONY_DIM_M:
+            bb = bp.bounds
+            if bp.area < MIN_BALCONY_DIM_M or (bb[2] - bb[0]) < MIN_BALCONY_DIM_M or (bb[3] - bb[1]) < MIN_BALCONY_DIM_M:
                 return False
-            if bnd_poly_orig is not None:
-                if _bboxes_overlap(bp.bounds, bnd_poly_orig.bounds) and bp.intersection(bnd_poly_orig).area > 1e-2:
+            if bnd_poly_orig is not None and bnd_bounds_orig is not None and bnd_buf_06_orig is not None:
+                if _bboxes_overlap(bb, bnd_bounds_orig) and bp.intersection(bnd_poly_orig).area > 1e-2:
                     return False
-                if bp.boundary.intersection(bnd_poly_orig.buffer(0.06)).length < 0.25:
+                if bp.boundary.intersection(bnd_buf_06_orig).length < 0.25:
                     return False
-            for other_id, (_, other_poly) in balc_map.items():
+            for other_id, (_, other_poly, other_bnds) in balc_map.items():
                 if other_id == rail.balcony_id:
                     continue
-                if _bboxes_overlap(bp.bounds, other_poly.bounds) and bp.intersection(other_poly).area > 1e-2:
+                if _bboxes_overlap(bb, other_bnds) and bp.intersection(other_poly).area > 1e-2:
                     return False
             return True
 
@@ -919,11 +949,12 @@ def move_opening(
     local_offset: float,
     config: Optional[ViewerConfig] = None,
     respect_fixed: bool = False,
+    orig_scene: Optional[ViewerScene] = None,
 ) -> Dict[str, Any]:
     """Slide an opening along its host wall or transfer it onto `target_wall_id`."""
     cfg = config or ViewerConfig()
     s = float(cfg.scale_factor)
-    orig_scene = synthesize_viewer_scene(raw_plan, config=cfg)
+    orig_scene = orig_scene if orig_scene is not None else synthesize_viewer_scene(raw_plan, config=cfg)
 
     target_wall: Optional[WallSpec] = next((w for w in orig_scene.walls if w.id == target_wall_id), None)
     if target_wall is None:
@@ -1008,10 +1039,12 @@ def move_corner(
     dy: float,
     config: Optional[ViewerConfig] = None,
     respect_fixed: bool = False,
+    orig_scene: Optional[ViewerScene] = None,
+    out_scene: Optional[List[ViewerScene]] = None,
 ) -> Dict[str, Any]:
     """Move a 2-axis wall corner by `(dx, dy)` meters by shifting its V and H walls atomically."""
     cfg = config or ViewerConfig()
-    orig_scene = synthesize_viewer_scene(raw_plan, config=cfg)
+    orig_scene = orig_scene if orig_scene is not None else synthesize_viewer_scene(raw_plan, config=cfg)
 
     corner = next((c for c in orig_scene.corners if c.id == corner_id), None)
     if corner is None:
@@ -1042,34 +1075,49 @@ def move_corner(
         r0, r1 = ref.raw_span
         return max(candidates, key=lambda w: min(w.raw_span[1], r1) - max(w.raw_span[0], r0))
 
-    def _apply_order(first_v: bool) -> Dict[str, Any]:
+    def _apply_order(first_v: bool) -> Tuple[Dict[str, Any], Optional[ViewerScene]]:
         plan = copy.deepcopy(raw_plan)
+        cur_scene: Optional[ViewerScene] = orig_scene
         if first_v:
             if abs(dx_f) >= 1e-6:
-                plan = move_wall(plan, wall_v.id, dx_f, config=cfg, respect_fixed=respect_fixed)
+                sc_box: List[ViewerScene] = []
+                plan = move_wall(plan, wall_v.id, dx_f, config=cfg, respect_fixed=respect_fixed, orig_scene=cur_scene, out_scene=sc_box)
+                cur_scene = sc_box[-1] if sc_box else None
             if abs(dy_f) >= 1e-6:
-                mid_scene = synthesize_viewer_scene(plan, config=cfg)
+                mid_scene = cur_scene if cur_scene is not None else synthesize_viewer_scene(plan, config=cfg)
                 h_now = _find_matching_wall(mid_scene, wall_h)
                 if h_now is None:
                     raise EditRejectedError("Horizontal corner wall disappeared during move.")
-                plan = move_wall(plan, h_now.id, dy_f, config=cfg, respect_fixed=respect_fixed)
+                sc_box = []
+                plan = move_wall(plan, h_now.id, dy_f, config=cfg, respect_fixed=respect_fixed, orig_scene=mid_scene, out_scene=sc_box)
+                cur_scene = sc_box[-1] if sc_box else None
         else:
             if abs(dy_f) >= 1e-6:
-                plan = move_wall(plan, wall_h.id, dy_f, config=cfg, respect_fixed=respect_fixed)
+                sc_box = []
+                plan = move_wall(plan, wall_h.id, dy_f, config=cfg, respect_fixed=respect_fixed, orig_scene=cur_scene, out_scene=sc_box)
+                cur_scene = sc_box[-1] if sc_box else None
             if abs(dx_f) >= 1e-6:
-                mid_scene = synthesize_viewer_scene(plan, config=cfg)
+                mid_scene = cur_scene if cur_scene is not None else synthesize_viewer_scene(plan, config=cfg)
                 v_now = _find_matching_wall(mid_scene, wall_v)
                 if v_now is None:
                     raise EditRejectedError("Vertical corner wall disappeared during move.")
-                plan = move_wall(plan, v_now.id, dx_f, config=cfg, respect_fixed=respect_fixed)
-        return plan
+                sc_box = []
+                plan = move_wall(plan, v_now.id, dx_f, config=cfg, respect_fixed=respect_fixed, orig_scene=mid_scene, out_scene=sc_box)
+                cur_scene = sc_box[-1] if sc_box else None
+        return plan, cur_scene
 
     try:
-        return _apply_order(first_v=True)
+        plan_out, scene_out = _apply_order(first_v=True)
+        if out_scene is not None and scene_out is not None:
+            out_scene.append(scene_out)
+        return plan_out
     except EditRejectedError as err_vh:
         if abs(dx_f) >= 1e-6 and abs(dy_f) >= 1e-6:
             try:
-                return _apply_order(first_v=False)
+                plan_out, scene_out = _apply_order(first_v=False)
+                if out_scene is not None and scene_out is not None:
+                    out_scene.append(scene_out)
+                return plan_out
             except EditRejectedError:
                 raise err_vh
         raise
@@ -1081,11 +1129,13 @@ def resize_balcony(
     delta: float,
     config: Optional[ViewerConfig] = None,
     respect_fixed: bool = False,
+    orig_scene: Optional[ViewerScene] = None,
+    out_scene: Optional[List[ViewerScene]] = None,
 ) -> Dict[str, Any]:
     """Expand or shrink a balcony by sliding one of its free outer guardrail edges."""
     cfg = config or ViewerConfig()
     s = float(cfg.scale_factor)
-    orig_scene = synthesize_viewer_scene(raw_plan, config=cfg)
+    orig_scene = orig_scene if orig_scene is not None else synthesize_viewer_scene(raw_plan, config=cfg)
 
     railing: Optional[RailingSpec] = next((r for r in orig_scene.railings if r.id == railing_id), None)
     if railing is None:
@@ -1134,6 +1184,8 @@ def resize_balcony(
     new_scene = synthesize_viewer_scene(new_plan, config=cfg)
     if len(new_scene.unhosted_openings) > len(orig_scene.unhosted_openings):
         raise EditRejectedError("Balcony resize would detach an opening.")
+    if out_scene is not None:
+        out_scene.append(new_scene)
     return new_plan
 
 
@@ -1235,6 +1287,7 @@ def add_opening(
     width: Optional[float] = None,
     config: Optional[ViewerConfig] = None,
     respect_fixed: bool = False,
+    orig_scene: Optional[ViewerScene] = None,
 ) -> Dict[str, Any]:
     """Add a new door, front_door, or window onto `wall_id` using architectural defaults."""
     cfg = config or ViewerConfig()
@@ -1243,7 +1296,7 @@ def add_opening(
     if otype not in OPENING_TYPES:
         raise EditRejectedError(f"Unsupported opening type: {otype!r}. Expected one of {sorted(OPENING_TYPES)}.")
 
-    orig_scene = synthesize_viewer_scene(raw_plan, config=cfg)
+    orig_scene = orig_scene if orig_scene is not None else synthesize_viewer_scene(raw_plan, config=cfg)
     target_wall = next((w for w in orig_scene.walls if w.id == wall_id), None)
     if target_wall is None:
         raise EditRejectedError(f"Wall {wall_id!r} not found.")
@@ -1348,6 +1401,7 @@ def resize_opening(
     anchor: str = "center",
     config: Optional[ViewerConfig] = None,
     respect_fixed: bool = False,
+    orig_scene: Optional[ViewerScene] = None,
 ) -> Dict[str, Any]:
     """Resize an existing opening on its host wall (`anchor` in {'center', 'left', 'right'})."""
     cfg = config or ViewerConfig()
@@ -1355,7 +1409,7 @@ def resize_opening(
     if anchor not in ("center", "left", "right"):
         raise EditRejectedError(f"Invalid resize anchor {anchor!r}; expected 'center', 'left', or 'right'.")
 
-    orig_scene = synthesize_viewer_scene(raw_plan, config=cfg)
+    orig_scene = orig_scene if orig_scene is not None else synthesize_viewer_scene(raw_plan, config=cfg)
 
     raw_op_idx: Optional[int] = None
     for i, o in enumerate(raw_plan.get("openings", [])):
@@ -1488,10 +1542,11 @@ def flip_opening(
     opening_id: str,
     config: Optional[ViewerConfig] = None,
     respect_fixed: bool = False,
+    orig_scene: Optional[ViewerScene] = None,
 ) -> Dict[str, Any]:
     """Toggle a door or front_door's swing direction (`+1` <-> `-1`) and persist it in JSON."""
     cfg = config or ViewerConfig()
-    orig_scene = synthesize_viewer_scene(raw_plan, config=cfg)
+    orig_scene = orig_scene if orig_scene is not None else synthesize_viewer_scene(raw_plan, config=cfg)
 
     raw_op_idx: Optional[int] = None
     for i, o in enumerate(raw_plan.get("openings", [])):
@@ -1524,10 +1579,11 @@ def toggle_wall_open_plan(
     add_door: bool = False,
     config: Optional[ViewerConfig] = None,
     respect_fixed: bool = False,
+    orig_scene: Optional[ViewerScene] = None,
 ) -> Dict[str, Any]:
     """Convert an interior partition wall to open-plan (`wall_id`) or close an open-plan seam (`seam_id`)."""
     cfg = config or ViewerConfig()
-    orig_scene = synthesize_viewer_scene(raw_plan, config=cfg)
+    orig_scene = orig_scene if orig_scene is not None else synthesize_viewer_scene(raw_plan, config=cfg)
     new_plan = copy.deepcopy(raw_plan)
     edges = new_plan.setdefault("edges", [])
 

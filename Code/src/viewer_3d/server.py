@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import gzip
+import hashlib
 import json
 import mimetypes
 import threading
@@ -28,6 +30,7 @@ from viewer_3d.editor import (
 from viewer_3d.model import (
     EditRejectedError,
     ViewerConfig,
+    ViewerScene,
     list_floorplan_files,
     load_raw_plan,
     save_raw_plan,
@@ -45,6 +48,39 @@ _EXTRA_MIME_TYPES = {
     ".txt": "text/plain; charset=utf-8",
     ".svg": "image/svg+xml",
 }
+
+_COMPRESSIBLE_SUFFIXES = frozenset(_EXTRA_MIME_TYPES.keys())
+_STATIC_CACHE_LOCK = threading.Lock()
+# Cache maps resolved_path -> (mtime_ns, size, raw_bytes, gz_bytes_or_None, etag, content_type)
+_STATIC_CACHE: Dict[Path, Tuple[int, int, bytes, Optional[bytes], str, str]] = {}
+
+
+def _get_cached_static_asset(resolved: Path) -> Tuple[bytes, Optional[bytes], str, str]:
+    """Load and cache static file bytes, precompressed gzip bytes, strong ETag, and Content-Type."""
+    st = resolved.stat()
+    mtime_ns = st.st_mtime_ns
+    size = st.st_size
+    with _STATIC_CACHE_LOCK:
+        cached = _STATIC_CACHE.get(resolved)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2], cached[3], cached[4], cached[5]
+
+    raw = resolved.read_bytes()
+    suffix = resolved.suffix.lower()
+    ctype = _EXTRA_MIME_TYPES.get(suffix)
+    if not ctype:
+        guessed, _ = mimetypes.guess_type(str(resolved))
+        ctype = guessed or "application/octet-stream"
+    gz_bytes: Optional[bytes] = None
+    if suffix in _COMPRESSIBLE_SUFFIXES and len(raw) >= 512:
+        compressed = gzip.compress(raw, compresslevel=6)
+        if len(compressed) < len(raw):
+            gz_bytes = compressed
+    etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+
+    with _STATIC_CACHE_LOCK:
+        _STATIC_CACHE[resolved] = (mtime_ns, size, raw, gz_bytes, etag, ctype)
+    return raw, gz_bytes, etag, ctype
 
 
 class PathSecurityError(PermissionError):
@@ -82,6 +118,10 @@ class EditorSession:
         self._undo_stack: List[Dict[str, Any]] = []
         self._redo_stack: List[Dict[str, Any]] = []
         self._dirty: bool = False
+        self._plan_revision: int = 0
+        self._cached_scene_key: Optional[Tuple[int, bool]] = None
+        self._cached_scene: Optional[ViewerScene] = None
+        self._cached_scene_dict: Optional[Dict[str, Any]] = None
 
     def _resolve_safe_filename(self, filename: str, allow_new: bool = False) -> Path:
         name = str(filename or "").strip()
@@ -99,12 +139,32 @@ class EditorSession:
             raise FileNotFoundError(f"Floorplan file not found: {name}")
         return resolved
 
-    def _build_state_payload(self) -> Dict[str, Any]:
-        scene = synthesize_scene_with_bounds(
-            self._current_plan,
-            config=self.config,
-            respect_fixed=self.respect_fixed,
-        )
+    def _invalidate_scene_cache(self) -> None:
+        self._plan_revision += 1
+        self._cached_scene_key = None
+        self._cached_scene = None
+        self._cached_scene_dict = None
+
+    def _get_current_scene(self) -> Optional[ViewerScene]:
+        if self._cached_scene_key == (self._plan_revision, self.respect_fixed):
+            return self._cached_scene
+        return None
+
+    def _build_state_payload(self, precomputed_scene: Optional[ViewerScene] = None) -> Dict[str, Any]:
+        cache_key = (self._plan_revision, bool(self.respect_fixed))
+        if precomputed_scene is None and self._cached_scene_key == cache_key and self._cached_scene_dict is not None:
+            scene_dict = self._cached_scene_dict
+        else:
+            scene = synthesize_scene_with_bounds(
+                self._current_plan,
+                config=self.config,
+                respect_fixed=self.respect_fixed,
+                precomputed_scene=precomputed_scene,
+            )
+            scene_dict = scene.to_dict()
+            self._cached_scene = scene
+            self._cached_scene_dict = scene_dict
+            self._cached_scene_key = cache_key
         return {
             "file": self.active_path.name,
             "file_path": str(self.active_path),
@@ -112,7 +172,7 @@ class EditorSession:
             "can_undo": len(self._undo_stack) > 0,
             "can_redo": len(self._redo_stack) > 0,
             "respect_fixed": bool(self.respect_fixed),
-            "scene": scene.to_dict(),
+            "scene": scene_dict,
         }
 
     def list_files(self) -> Dict[str, Any]:
@@ -140,6 +200,7 @@ class EditorSession:
                     self._undo_stack.clear()
                     self._redo_stack.clear()
                     self._dirty = False
+                    self._invalidate_scene_cache()
             return self._build_state_payload()
 
     def _push_undo(self) -> None:
@@ -148,12 +209,18 @@ class EditorSession:
             self._undo_stack.pop(0)
         self._redo_stack.clear()
 
-    def _commit_update(self, updated: Dict[str, Any], extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def _commit_update(
+        self,
+        updated: Dict[str, Any],
+        extra: Optional[Dict[str, Any]] = None,
+        precomputed_scene: Optional[ViewerScene] = None,
+    ) -> Dict[str, Any]:
         if updated != self._current_plan:
             self._push_undo()
             self._current_plan = updated
             self._dirty = self._current_plan != self._disk_plan
-        payload = self._build_state_payload()
+            self._invalidate_scene_cache()
+        payload = self._build_state_payload(precomputed_scene=precomputed_scene)
         if extra:
             payload.update(extra)
         return payload
@@ -167,14 +234,17 @@ class EditorSession:
         with self._lock:
             rf = self.respect_fixed if respect_fixed is None else bool(respect_fixed)
             self.respect_fixed = rf
+            sc_box: List[ViewerScene] = []
             updated = move_wall(
                 self._current_plan,
                 wall_id=str(wall_id),
                 delta=float(delta),
                 config=self.config,
                 respect_fixed=rf,
+                orig_scene=self._get_current_scene(),
+                out_scene=sc_box,
             )
-            return self._commit_update(updated)
+            return self._commit_update(updated, precomputed_scene=sc_box[-1] if sc_box else None)
 
     def apply_move_corner(
         self,
@@ -186,6 +256,7 @@ class EditorSession:
         with self._lock:
             rf = self.respect_fixed if respect_fixed is None else bool(respect_fixed)
             self.respect_fixed = rf
+            sc_box: List[ViewerScene] = []
             updated = move_corner(
                 self._current_plan,
                 corner_id=str(corner_id),
@@ -193,8 +264,10 @@ class EditorSession:
                 dy=float(dy),
                 config=self.config,
                 respect_fixed=rf,
+                orig_scene=self._get_current_scene(),
+                out_scene=sc_box,
             )
-            return self._commit_update(updated)
+            return self._commit_update(updated, precomputed_scene=sc_box[-1] if sc_box else None)
 
     def apply_resize_balcony(
         self,
@@ -205,14 +278,17 @@ class EditorSession:
         with self._lock:
             rf = self.respect_fixed if respect_fixed is None else bool(respect_fixed)
             self.respect_fixed = rf
+            sc_box: List[ViewerScene] = []
             updated = resize_balcony(
                 self._current_plan,
                 railing_id=str(railing_id),
                 delta=float(delta),
                 config=self.config,
                 respect_fixed=rf,
+                orig_scene=self._get_current_scene(),
+                out_scene=sc_box,
             )
-            return self._commit_update(updated)
+            return self._commit_update(updated, precomputed_scene=sc_box[-1] if sc_box else None)
 
     def apply_move_opening(
         self,
@@ -231,6 +307,7 @@ class EditorSession:
                 local_offset=float(local_offset),
                 config=self.config,
                 respect_fixed=rf,
+                orig_scene=self._get_current_scene(),
             )
             return self._commit_update(updated)
 
@@ -254,6 +331,7 @@ class EditorSession:
                 width=None if width is None else float(width),
                 config=self.config,
                 respect_fixed=rf,
+                orig_scene=self._get_current_scene(),
             )
             created_id = next(
                 (str(o["id"]) for o in updated.get("openings", []) if str(o["id"]) not in prev_ids),
@@ -278,6 +356,7 @@ class EditorSession:
                 anchor=str(anchor),
                 config=self.config,
                 respect_fixed=rf,
+                orig_scene=self._get_current_scene(),
             )
             return self._commit_update(updated)
 
@@ -310,6 +389,7 @@ class EditorSession:
                 opening_id=str(opening_id),
                 config=self.config,
                 respect_fixed=rf,
+                orig_scene=self._get_current_scene(),
             )
             return self._commit_update(updated)
 
@@ -330,6 +410,7 @@ class EditorSession:
                 add_door=bool(add_door),
                 config=self.config,
                 respect_fixed=rf,
+                orig_scene=self._get_current_scene(),
             )
             return self._commit_update(updated)
 
@@ -358,6 +439,7 @@ class EditorSession:
             self._redo_stack.append(copy.deepcopy(self._current_plan))
             self._current_plan = self._undo_stack.pop()
             self._dirty = self._current_plan != self._disk_plan
+            self._invalidate_scene_cache()
             return self._build_state_payload()
 
     def redo(self) -> Dict[str, Any]:
@@ -367,6 +449,7 @@ class EditorSession:
             self._undo_stack.append(copy.deepcopy(self._current_plan))
             self._current_plan = self._redo_stack.pop()
             self._dirty = self._current_plan != self._disk_plan
+            self._invalidate_scene_cache()
             return self._build_state_payload()
 
     def save(self, filename: Optional[str] = None) -> Dict[str, Any]:
@@ -390,6 +473,7 @@ class EditorSession:
             self._undo_stack.clear()
             self._redo_stack.clear()
             self._dirty = False
+            self._invalidate_scene_cache()
             return self._build_state_payload()
 
 
@@ -417,10 +501,19 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
         if self.server.verbose:
             super().log_message(format, *args)
 
+    def _accepts_gzip(self) -> bool:
+        ae = str(self.headers.get("Accept-Encoding", "") or "")
+        return "gzip" in ae.lower()
+
     def _send_json(self, status: int, data: Dict[str, Any]) -> None:
-        body = json.dumps(data).encode("utf-8")
+        raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        use_gzip = len(raw) >= 1024 and self._accepts_gzip()
+        body = gzip.compress(raw, compresslevel=5) if use_gzip else raw
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -435,17 +528,31 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
         if not resolved.is_file():
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Static file not found: {file_path.name}"})
             return
-        data = resolved.read_bytes()
-        ctype = _EXTRA_MIME_TYPES.get(resolved.suffix.lower())
-        if not ctype:
-            guessed, _ = mimetypes.guess_type(str(resolved))
-            ctype = guessed or "application/octet-stream"
+
+        raw, gz_bytes, etag, ctype = _get_cached_static_asset(resolved)
+        is_vendor = (static_root / "vendor") in resolved.parents
+        cache_ctrl = "public, max-age=86400" if is_vendor else "no-cache"
+
+        inm = str(self.headers.get("If-None-Match", "") or "").strip()
+        if inm and (inm == etag or etag in [tok.strip() for tok in inm.split(",")]):
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_ctrl)
+            self.end_headers()
+            return
+
+        use_gzip = gz_bytes is not None and self._accepts_gzip()
+        body = gz_bytes if use_gzip and gz_bytes is not None else raw
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache_ctrl)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(body)
 
     def _read_json_body(self) -> Dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or "0")

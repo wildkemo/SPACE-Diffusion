@@ -160,7 +160,7 @@ export function resolveWalkCollision(px, py, radius, colliders) {
 }
 
 export class WalkthroughController {
-  constructor({ domElement, camera, onRoomChange, onDoorPrompt, onPointerLockChange, onRequestExit }) {
+  constructor({ domElement, camera, onRoomChange, onDoorPrompt, onPointerLockChange, onRequestExit, onVisualDirty }) {
     this.domElement = domElement;
     this.camera = camera;
     this.camera.rotation.order = 'YXZ';
@@ -169,6 +169,7 @@ export class WalkthroughController {
     this.onDoorPrompt = onDoorPrompt || (() => {});
     this.onPointerLockChange = onPointerLockChange || (() => {});
     this.onRequestExit = onRequestExit || (() => {});
+    this.onVisualDirty = onVisualDirty || (() => {});
 
     this.active = false;
     this.pointerLocked = false;
@@ -271,6 +272,7 @@ export class WalkthroughController {
     this.posY = resolved[1];
     this._syncCamera();
     this._updateCurrentRoom();
+    this.onVisualDirty(true);
   }
 
   enter({ resetPosition = true } = {}) {
@@ -375,6 +377,7 @@ export class WalkthroughController {
     this.yaw -= dx * sensitivity;
     this.pitch = Math.max(-1.38, Math.min(1.38, this.pitch - dy * sensitivity));
     this._syncCamera();
+    if (dx !== 0 || dy !== 0) this.onVisualDirty(false);
   }
 
   _onKeyDown(ev) {
@@ -396,12 +399,14 @@ export class WalkthroughController {
       ].includes(code)
     ) {
       this.keys.add(code);
+      this.onVisualDirty(false);
       if (code.startsWith('Arrow')) ev.preventDefault();
       return;
     }
     if (code === 'KeyE') {
       ev.preventDefault();
       this._toggleNearestDoor();
+      this.onVisualDirty(true);
     } else if (code === 'Escape' && !this.pointerLocked) {
       this.onRequestExit();
     }
@@ -463,7 +468,7 @@ export class WalkthroughController {
   }
 
   update(dtSeconds) {
-    if (!this.active) return;
+    if (!this.active) return { moved: false, doorsMoving: false };
     const dt = Math.min(Math.max(dtSeconds, 0.001), 0.05);
 
     // 1. Movement input in horizontal floorplan (x, y) plane
@@ -494,19 +499,27 @@ export class WalkthroughController {
     this.velX += (targetVx - this.velX) * damping;
     this.velY += (targetVy - this.velY) * damping;
 
+    let moved = false;
     if (Math.hypot(this.velX, this.velY) > 1e-4) {
       const nextX = this.posX + this.velX * dt;
       const nextY = this.posY + this.velY * dt;
       const resolved = resolveWalkCollision(nextX, nextY, COLLISION_RADIUS_M, this.colliders);
+      if (Math.abs(resolved[0] - this.posX) > 1e-5 || Math.abs(resolved[1] - this.posY) > 1e-5) {
+        moved = true;
+      }
       this.posX = resolved[0];
       this.posY = resolved[1];
       this._syncCamera();
       this._updateCurrentRoom();
+    } else {
+      this.velX = 0;
+      this.velY = 0;
     }
 
     // 2. Smooth auto-opening doors & nearest interactive door prompt
     let closest = null;
     let closestDist = DOOR_INTERACT_DIST;
+    let doorsMoving = false;
     const doorEase = 1 - Math.exp(-7.5 * dt);
 
     for (const [id, og] of this.openingGroups) {
@@ -548,8 +561,16 @@ export class WalkthroughController {
         targetAngle = ud.ajarAngle;
       }
 
-      st.angle += (targetAngle - st.angle) * doorEase;
-      ud.doorPivot.rotation.y = st.angle;
+      const deltaAngle = targetAngle - st.angle;
+      if (Math.abs(deltaAngle) > 1e-3) {
+        st.angle += deltaAngle * doorEase;
+        ud.doorPivot.rotation.y = st.angle;
+        doorsMoving = true;
+      } else if (st.angle !== targetAngle) {
+        st.angle = targetAngle;
+        ud.doorPivot.rotation.y = st.angle;
+        doorsMoving = true;
+      }
     }
 
     const prevId = this.nearestDoor?.id || null;
@@ -558,6 +579,7 @@ export class WalkthroughController {
     if (prevId !== nextId || closest) {
       this._refreshDoorPrompt();
     }
+    return { moved, doorsMoving };
   }
 
   dispose() {

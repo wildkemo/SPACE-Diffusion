@@ -204,7 +204,54 @@ function buildWallExtrusionGeometry(wall) {
 }
 
 /**
- * Add subtle architectural skirting/baseboards along solid floor-level segments of a wall.
+ * Merge multiple BufferGeometries (Box/Cylinder primitives) sharing one material into a single
+ * non-indexed BufferGeometry, disposing the temporary inputs. Zero external dependencies.
+ */
+function mergeBufferGeometries(geos) {
+  if (!geos || geos.length === 0) return null;
+  if (geos.length === 1) return geos[0];
+
+  const nonIndexed = geos.map((g) => (g.index ? g.toNonIndexed() : g));
+  let totalVerts = 0;
+  let hasNormal = true;
+  let hasUV = true;
+  for (const g of nonIndexed) {
+    const pos = g.attributes.position;
+    if (!pos) continue;
+    totalVerts += pos.count;
+    if (!g.attributes.normal) hasNormal = false;
+    if (!g.attributes.uv) hasUV = false;
+  }
+
+  const posArr = new Float32Array(totalVerts * 3);
+  const normArr = hasNormal ? new Float32Array(totalVerts * 3) : null;
+  const uvArr = hasUV ? new Float32Array(totalVerts * 2) : null;
+
+  let vOffset = 0;
+  for (const g of nonIndexed) {
+    const pos = g.attributes.position;
+    if (!pos) continue;
+    posArr.set(pos.array, vOffset * 3);
+    if (normArr) normArr.set(g.attributes.normal.array, vOffset * 3);
+    if (uvArr) uvArr.set(g.attributes.uv.array, vOffset * 2);
+    vOffset += pos.count;
+  }
+
+  for (let i = 0; i < geos.length; i++) {
+    if (nonIndexed[i] !== geos[i]) nonIndexed[i].dispose();
+    geos[i].dispose();
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  if (normArr) merged.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
+  if (uvArr) merged.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+  return merged;
+}
+
+/**
+ * Add subtle architectural skirting/baseboards along solid floor-level segments of a wall,
+ * merged into a single draw call per wall while preserving elastic drag scaling.
  */
 function addBaseboardsToWallGroup(wGroup, wall, baseboardMat) {
   const L = wall.length;
@@ -224,18 +271,19 @@ function addBaseboardsToWallGroup(wGroup, wall, baseboardMat) {
     cursor = Math.max(cursor, op.local_offset + op.width + 0.01);
   }
   if (L - 0.02 - cursor >= 0.08) spans.push([cursor, L - 0.02]);
+  if (spans.length === 0) return;
 
-  for (const [s0, s1] of spans) {
-    const segLen = s1 - s0;
-    const midX = 0.5 * (s0 + s1);
-    const geo = new THREE.BoxGeometry(segLen, baseH, T + baseProj * 2);
-    const mesh = new THREE.Mesh(geo, baseboardMat);
-    mesh.position.set(midX, 0.5 * baseH + 0.002, 0);
-    mesh.castShadow = false;
-    mesh.receiveShadow = true;
-    mesh.userData = { kind: 'wall', wallId: wall.id };
-    wGroup.add(mesh);
-  }
+  const geos = spans.map(([s0, s1]) => {
+    const g = new THREE.BoxGeometry(s1 - s0, baseH, T + baseProj * 2);
+    g.translate(0.5 * (s0 + s1), 0.5 * baseH + 0.002, 0);
+    return g;
+  });
+  const mergedGeo = mergeBufferGeometries(geos);
+  const mesh = new THREE.Mesh(mergedGeo, baseboardMat);
+  mesh.castShadow = false;
+  mesh.receiveShadow = true;
+  mesh.userData = { kind: 'wall', wallId: wall.id };
+  wGroup.add(mesh);
 }
 
 function buildOpeningGroup(op, matLib) {
@@ -256,24 +304,20 @@ function buildOpeningGroup(op, matLib) {
   const isFront = op.type === 'front_door';
 
   const frameMat = matLib.createOpeningFrameMaterial(op.type);
-  const metalMat = matLib.createBrushedMetalMaterial(0xd4dbe3);
-
   const parts = [];
-  const addBox = (w, h, d, x, y, z, mat, { castShadow = !isWindow, targetGroup = group } = {}) => {
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
-    mesh.position.set(x, y, z);
-    mesh.castShadow = castShadow;
-    mesh.receiveShadow = true;
-    mesh.userData = { kind: 'opening', openingId: op.id };
-    targetGroup.add(mesh);
-    parts.push(mesh);
-    return mesh;
+
+  const makeBoxGeo = (w, h, d, x, y, z) => {
+    const g = new THREE.BoxGeometry(w, h, d);
+    g.translate(x, y, z);
+    return g;
   };
 
-  // Left jamb, right jamb, head lintel
-  addBox(frameThick, H, frameDepth, -0.5 * W + 0.5 * frameThick, sill + 0.5 * H, 0, frameMat);
-  addBox(frameThick, H, frameDepth, +0.5 * W - 0.5 * frameThick, sill + 0.5 * H, 0, frameMat);
-  addBox(W, frameThick, frameDepth, 0, sill + H - 0.5 * frameThick, 0, frameMat);
+  // Left jamb, right jamb, head lintel (batched into 1 frame mesh per opening)
+  const frameGeos = [
+    makeBoxGeo(frameThick, H, frameDepth, -0.5 * W + 0.5 * frameThick, sill + 0.5 * H, 0),
+    makeBoxGeo(frameThick, H, frameDepth, +0.5 * W - 0.5 * frameThick, sill + 0.5 * H, 0),
+    makeBoxGeo(W, frameThick, frameDepth, 0, sill + H - 0.5 * frameThick, 0),
+  ];
 
   let doorPivot = null;
   let swingArcLine = null;
@@ -281,93 +325,110 @@ function buildOpeningGroup(op, matLib) {
   if (swingZSign === 0) swingZSign = -1;
 
   if (isWindow) {
-    // Deeper architectural window sill board
-    const sillMat = matLib.createBaseboardMaterial();
-    addBox(W + 0.07, 0.038, frameDepth + 0.075, 0, sill + 0.019, 0, sillMat, { castShadow: true });
-    // Bottom sash rail
-    addBox(Math.max(W - frameThick, 0.1), 0.036, frameDepth * 0.65, 0, sill + 0.052, 0, frameMat);
-
-    // Center vertical mullion on wider windows (>= 1.05m) for architectural realism
+    // Bottom sash rail + optional center vertical mullion merged into the frame geometry
+    frameGeos.push(makeBoxGeo(Math.max(W - frameThick, 0.1), 0.036, frameDepth * 0.65, 0, sill + 0.052, 0));
     if (W >= 1.05) {
-      addBox(
-        0.036,
-        Math.max(H - frameThick * 1.5, 0.1),
-        frameDepth * 0.52,
-        0,
-        sill + 0.5 * H,
-        0,
-        frameMat,
-        { castShadow: true }
+      frameGeos.push(
+        makeBoxGeo(0.036, Math.max(H - frameThick * 1.5, 0.1), frameDepth * 0.52, 0, sill + 0.5 * H, 0)
       );
     }
 
+    const frameMesh = new THREE.Mesh(mergeBufferGeometries(frameGeos), frameMat);
+    frameMesh.castShadow = true;
+    frameMesh.receiveShadow = true;
+    frameMesh.userData = { kind: 'opening', openingId: op.id };
+    group.add(frameMesh);
+    parts.push(frameMesh);
+
+    // Deeper architectural window sill board
+    const sillMat = matLib.createBaseboardMaterial();
+    const sillMesh = new THREE.Mesh(
+      makeBoxGeo(W + 0.07, 0.038, frameDepth + 0.075, 0, sill + 0.019, 0),
+      sillMat
+    );
+    sillMesh.castShadow = true;
+    sillMesh.receiveShadow = true;
+    sillMesh.userData = { kind: 'opening', openingId: op.id };
+    group.add(sillMesh);
+    parts.push(sillMesh);
+
     // Reflective architectural glass pane
     const glassMat = matLib.createGlassMaterial(0.24);
-    addBox(
-      Math.max(W - 2 * frameThick, 0.05),
-      Math.max(H - 2 * frameThick, 0.05),
-      0.016,
-      0,
-      sill + 0.5 * H,
-      0,
-      glassMat,
-      { castShadow: false }
+    const glassMesh = new THREE.Mesh(
+      makeBoxGeo(
+        Math.max(W - 2 * frameThick, 0.05),
+        Math.max(H - 2 * frameThick, 0.05),
+        0.016,
+        0,
+        sill + 0.5 * H,
+        0
+      ),
+      glassMat
     );
+    glassMesh.castShadow = false;
+    glassMesh.receiveShadow = true;
+    glassMesh.userData = { kind: 'opening', openingId: op.id };
+    group.add(glassMesh);
+    parts.push(glassMesh);
   } else {
+    // Merged door frame
+    const frameMesh = new THREE.Mesh(mergeBufferGeometries(frameGeos), frameMat);
+    frameMesh.castShadow = true;
+    frameMesh.receiveShadow = true;
+    frameMesh.userData = { kind: 'opening', openingId: op.id };
+    group.add(frameMesh);
+    parts.push(frameMesh);
+
     // Architectural door leaf with subtle recessed panels & brushed metal lever handle
     const leafW = Math.max(W - 2 * frameThick, 0.2);
     const leafH = Math.max(H - frameThick - 0.01, 0.5);
     const leafT = 0.044;
     const leafMat = matLib.createDoorLeafMaterial(isFront);
+    const metalMat = matLib.createBrushedMetalMaterial(0xd4dbe3);
 
     const pivot = new THREE.Group();
     pivot.position.set(-0.5 * W + frameThick, 0, 0);
     pivot.rotation.y = swingZSign < 0 ? 0.56 : -0.56;
     doorPivot = pivot;
 
-    // Main leaf slab
-    addBox(leafW, leafH, leafT, 0.5 * leafW, 0.5 * leafH + 0.006, 0, leafMat, {
-      castShadow: true,
-      targetGroup: pivot,
-    });
-
-    // Subtle raised perimeter stiles/rails for shaker-panel depth
+    // Main leaf slab + raised perimeter stiles/rails merged into 1 leaf mesh
     const stileW = Math.min(0.085, leafW * 0.16);
     const trimDepth = leafT + 0.012;
-    addBox(stileW, leafH - 0.04, trimDepth, 0.5 * stileW + 0.008, 0.5 * leafH + 0.006, 0, leafMat, {
-      castShadow: false,
-      targetGroup: pivot,
-    });
-    addBox(stileW, leafH - 0.04, trimDepth, leafW - 0.5 * stileW - 0.008, 0.5 * leafH + 0.006, 0, leafMat, {
-      castShadow: false,
-      targetGroup: pivot,
-    });
-    addBox(leafW - 0.02, 0.11, trimDepth, 0.5 * leafW, leafH * 0.45, 0, leafMat, {
-      castShadow: false,
-      targetGroup: pivot,
-    });
+    const leafGeos = [
+      makeBoxGeo(leafW, leafH, leafT, 0.5 * leafW, 0.5 * leafH + 0.006, 0),
+      makeBoxGeo(stileW, leafH - 0.04, trimDepth, 0.5 * stileW + 0.008, 0.5 * leafH + 0.006, 0),
+      makeBoxGeo(stileW, leafH - 0.04, trimDepth, leafW - 0.5 * stileW - 0.008, 0.5 * leafH + 0.006, 0),
+      makeBoxGeo(leafW - 0.02, 0.11, trimDepth, 0.5 * leafW, leafH * 0.45, 0),
+    ];
+    const leafMesh = new THREE.Mesh(mergeBufferGeometries(leafGeos), leafMat);
+    leafMesh.castShadow = true;
+    leafMesh.receiveShadow = true;
+    leafMesh.userData = { kind: 'opening', openingId: op.id };
+    pivot.add(leafMesh);
+    parts.push(leafMesh);
 
-    // Brushed metal lever handle on both faces (at ergonomic 1.02 m handle height)
+    // Brushed metal lever handles on both faces merged into 1 mesh (6 parts -> 1 draw call!)
     const handleX = Math.max(0.12, leafW - 0.085);
     const handleY = Math.min(1.02, leafH * 0.52);
+    const handleGeos = [];
     for (const side of [-1, 1]) {
-      const rose = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 0.014, 12), metalMat);
-      rose.rotation.x = Math.PI / 2;
-      rose.position.set(handleX, handleY, side * (0.5 * leafT + 0.006));
-      rose.userData = { kind: 'opening', openingId: op.id };
-      pivot.add(rose);
+      const rose = new THREE.CylinderGeometry(0.024, 0.024, 0.014, 12);
+      rose.rotateX(Math.PI / 2);
+      rose.translate(handleX, handleY, side * (0.5 * leafT + 0.006));
+      handleGeos.push(rose);
 
-      const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.042, 10), metalMat);
-      neck.rotation.x = Math.PI / 2;
-      neck.position.set(handleX, handleY, side * (0.5 * leafT + 0.028));
-      neck.userData = { kind: 'opening', openingId: op.id };
-      pivot.add(neck);
+      const neck = new THREE.CylinderGeometry(0.008, 0.008, 0.042, 10);
+      neck.rotateX(Math.PI / 2);
+      neck.translate(handleX, handleY, side * (0.5 * leafT + 0.028));
+      handleGeos.push(neck);
 
-      const lever = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.016, 0.014), metalMat);
-      lever.position.set(handleX - 0.048, handleY, side * (0.5 * leafT + 0.048));
-      lever.userData = { kind: 'opening', openingId: op.id };
-      pivot.add(lever);
+      handleGeos.push(makeBoxGeo(0.115, 0.016, 0.014, handleX - 0.048, handleY, side * (0.5 * leafT + 0.048)));
     }
+    const handleMesh = new THREE.Mesh(mergeBufferGeometries(handleGeos), metalMat);
+    handleMesh.castShadow = false;
+    handleMesh.receiveShadow = true;
+    handleMesh.userData = { kind: 'opening', openingId: op.id };
+    pivot.add(handleMesh);
 
     group.add(pivot);
 
@@ -389,14 +450,14 @@ function buildOpeningGroup(op, matLib) {
     });
     swingArcLine = new THREE.Line(arcGeo, arcMat);
     group.add(swingArcLine);
-
-    // Invisible easy-pick hit volume filling the doorway opening
-    const hitMat = new THREE.MeshBasicMaterial({ visible: false });
-    const hitBox = new THREE.Mesh(new THREE.BoxGeometry(W, H, frameDepth + 0.06), hitMat);
-    hitBox.position.set(0, sill + 0.5 * H, 0);
-    hitBox.userData = { kind: 'opening', openingId: op.id };
-    group.add(hitBox);
   }
+
+  // Single lean invisible pick volume filling the entire opening (used by InteractionController)
+  const hitMat = new THREE.MeshBasicMaterial({ visible: false });
+  const hitBox = new THREE.Mesh(new THREE.BoxGeometry(W + 0.04, H + 0.04, frameDepth + 0.08), hitMat);
+  hitBox.position.set(0, sill + 0.5 * H, 0);
+  hitBox.userData = { kind: 'opening', openingId: op.id };
+  group.add(hitBox);
 
   // Left & Right Jamb Resize Handles (shown only when this opening is selected in Edit mode)
   const resizeHandles = [];
@@ -442,6 +503,7 @@ function buildOpeningGroup(op, matLib) {
     hostWallId: op.host_wall_id,
     spec: op,
     highlightParts: parts,
+    pickTarget: hitBox,
     handleContainer,
     resizeHandles,
     doorPivot,
@@ -586,86 +648,121 @@ function buildRoofAndCeilingGroup(sceneData, wallH, matLib, atlasLayout, bakeabl
     roofGroup.add(slab);
   }
 
-  // 3. Designer recessed architectural ceiling downlights (flange + dark glare baffle + LED lens + ceiling halo + real-time PointLight)
-  const flangeMat = matLib.createBaseboardMaterial();
-  const baffleMat = new THREE.MeshStandardMaterial({ color: 0x262a31, roughness: 0.65, metalness: 0.35 });
-  const flangeGeo = new THREE.CylinderGeometry(0.115, 0.115, 0.010, 24);
-  const baffleGeo = new THREE.CylinderGeometry(0.088, 0.082, 0.014, 24);
-  const lensGeo = new THREE.CylinderGeometry(0.072, 0.072, 0.016, 24);
-  const haloGeo = new THREE.PlaneGeometry(1.15, 1.15);
-  const haloTex = getDownlightHaloTexture();
-
-  // Cap real-time non-shadow PointLights cleanly (max 14) so shader stays fast on every GPU
+  // 3. Designer recessed architectural ceiling downlights (instanced: 84 draw calls -> ~4-6 draw calls!)
   const allLights = sceneData.ceiling_lights || [];
-  const maxRealLights = 14;
-  const realLightStep = allLights.length > maxRealLights ? Math.ceil(allLights.length / maxRealLights) : 1;
-
-  for (let idx = 0; idx < allLights.length; idx++) {
-    const lt = allLights[idx];
-    const [lx, ly] = lt.pos;
-    const lz = lt.z ?? wallH - 0.012;
-    const isWarmLiving = (lt.color_temp_k || 3200) <= 3100;
-    const warmHex = isWarmLiving ? 0xffcf94 : 0xffe4bc;
+  if (allLights.length > 0) {
+    const flangeMat = matLib.createBaseboardMaterial();
+    const baffleMat = new THREE.MeshStandardMaterial({ color: 0x262a31, roughness: 0.65, metalness: 0.35 });
+    const flangeGeo = new THREE.CylinderGeometry(0.115, 0.115, 0.010, 20);
+    const baffleGeo = new THREE.CylinderGeometry(0.088, 0.082, 0.014, 20);
+    const lensGeo = new THREE.CylinderGeometry(0.072, 0.072, 0.016, 20);
+    const haloGeo = new THREE.PlaneGeometry(1.15, 1.15);
+    haloGeo.rotateX(Math.PI / 2);
+    const haloTex = getDownlightHaloTexture();
 
     const isLit = downlightEmissiveScale > 0.001;
-    const lensMat = new THREE.MeshStandardMaterial({
-      color: isLit ? 0xfffaf0 : 0xe4e2dc,
-      emissive: new THREE.Color(warmHex),
-      emissiveIntensity: isLit ? (lt.is_windowless ? 1.85 : 1.35) * downlightEmissiveScale : 0.0,
-      roughness: 0.22,
-      metalness: 0.0,
-    });
-    const haloMat = new THREE.MeshBasicMaterial({
-      map: haloTex,
-      color: new THREE.Color(warmHex),
-      transparent: true,
-      opacity: isLit ? Math.min(0.85, downlightEmissiveScale * 0.40) : 0.0,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
+    const nLights = allLights.length;
+    const flangeInst = new THREE.InstancedMesh(flangeGeo, flangeMat, nLights);
+    const baffleInst = new THREE.InstancedMesh(baffleGeo, baffleMat, nLights);
 
-    const fixture = new THREE.Group();
-    fixture.position.set(lx, lz, -ly);
+    // Group lenses & halos by (isWindowless, isWarmLiving) — at most 4 buckets (typically 2-3)
+    const buckets = new Map();
+    const dummy = new THREE.Object3D();
 
-    const flange = new THREE.Mesh(flangeGeo, flangeMat);
-    flange.position.y = 0.006;
-    fixture.add(flange);
+    // Cap real-time non-shadow PointLights cleanly (max 14) so shader stays fast on every GPU
+    const maxRealLights = 14;
+    const realLightStep = nLights > maxRealLights ? Math.ceil(nLights / maxRealLights) : 1;
 
-    const baffle = new THREE.Mesh(baffleGeo, baffleMat);
-    baffle.position.y = 0.004;
-    fixture.add(baffle);
+    for (let idx = 0; idx < nLights; idx++) {
+      const lt = allLights[idx];
+      const [lx, ly] = lt.pos;
+      const lz = lt.z ?? wallH - 0.012;
+      const isWarmLiving = (lt.color_temp_k || 3200) <= 3100;
+      const isWindowless = Boolean(lt.is_windowless);
+      const warmHex = isWarmLiving ? 0xffcf94 : 0xffe4bc;
 
-    const lens = new THREE.Mesh(lensGeo, lensMat);
-    lens.position.y = 0.001;
-    fixture.add(lens);
+      dummy.position.set(lx, lz + 0.006, -ly);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      flangeInst.setMatrixAt(idx, dummy.matrix);
 
-    const halo = new THREE.Mesh(haloGeo, haloMat);
-    halo.rotation.x = Math.PI / 2;
-    halo.position.y = -0.004;
-    halo.visible = isLit;
-    fixture.add(halo);
+      dummy.position.set(lx, lz + 0.004, -ly);
+      dummy.updateMatrix();
+      baffleInst.setMatrixAt(idx, dummy.matrix);
 
-    roofGroup.add(fixture);
-    ceilingLightDiffusers.push({
-      material: lensMat,
-      haloMat,
-      haloMesh: halo,
-      isWindowless: Boolean(lt.is_windowless),
-    });
+      const bKey = `${isWindowless ? 1 : 0}_${isWarmLiving ? 1 : 0}`;
+      let bucket = buckets.get(bKey);
+      if (!bucket) {
+        bucket = { isWindowless, warmHex, items: [] };
+        buckets.set(bKey, bucket);
+      }
+      bucket.items.push({ lx, ly, lz });
 
-    // Real-time warm PBR PointLight (ON only when downlightEmissiveScale > 0, i.e. Night time!)
-    if (idx % realLightStep === 0) {
-      const baseIntensity = (lt.is_windowless ? 3.2 : 2.65) * ((lt.lumens || 750) / 750);
-      const ptLight = new THREE.PointLight(warmHex, isLit ? baseIntensity * downlightEmissiveScale : 0.0, 8.8, 1.75);
-      ptLight.position.set(lx, wallH - 0.30, -ly);
-      ptLight.castShadow = false;
-      ptLight.visible = isLit;
-      interiorLightsGroup.add(ptLight);
-      interiorPointLights.push({
-        light: ptLight,
-        baseIntensity,
-        isWindowless: Boolean(lt.is_windowless),
+      // Real-time warm PBR PointLight (ON only when downlightEmissiveScale > 0, i.e. Night time!)
+      if (idx % realLightStep === 0) {
+        const baseIntensity = (isWindowless ? 3.2 : 2.65) * ((lt.lumens || 750) / 750);
+        const ptLight = new THREE.PointLight(warmHex, isLit ? baseIntensity * downlightEmissiveScale : 0.0, 8.8, 1.75);
+        ptLight.position.set(lx, wallH - 0.30, -ly);
+        ptLight.castShadow = false;
+        ptLight.visible = isLit;
+        interiorLightsGroup.add(ptLight);
+        interiorPointLights.push({
+          light: ptLight,
+          baseIntensity,
+          isWindowless,
+        });
+      }
+    }
+
+    flangeInst.instanceMatrix.needsUpdate = true;
+    baffleInst.instanceMatrix.needsUpdate = true;
+    roofGroup.add(flangeInst);
+    roofGroup.add(baffleInst);
+
+    for (const bucket of buckets.values()) {
+      const count = bucket.items.length;
+      const lensMat = new THREE.MeshStandardMaterial({
+        color: isLit ? 0xfffaf0 : 0xe4e2dc,
+        emissive: new THREE.Color(bucket.warmHex),
+        emissiveIntensity: isLit ? (bucket.isWindowless ? 1.85 : 1.35) * downlightEmissiveScale : 0.0,
+        roughness: 0.22,
+        metalness: 0.0,
+      });
+      const haloMat = new THREE.MeshBasicMaterial({
+        map: haloTex,
+        color: new THREE.Color(bucket.warmHex),
+        transparent: true,
+        opacity: isLit ? Math.min(0.85, downlightEmissiveScale * 0.40) : 0.0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+
+      const lensInst = new THREE.InstancedMesh(lensGeo, lensMat, count);
+      const haloInst = new THREE.InstancedMesh(haloGeo, haloMat, count);
+      haloInst.visible = isLit;
+
+      for (let i = 0; i < count; i++) {
+        const { lx, ly, lz } = bucket.items[i];
+        dummy.position.set(lx, lz + 0.001, -ly);
+        dummy.updateMatrix();
+        lensInst.setMatrixAt(i, dummy.matrix);
+
+        dummy.position.set(lx, lz - 0.004, -ly);
+        dummy.updateMatrix();
+        haloInst.setMatrixAt(i, dummy.matrix);
+      }
+      lensInst.instanceMatrix.needsUpdate = true;
+      haloInst.instanceMatrix.needsUpdate = true;
+      roofGroup.add(lensInst);
+      roofGroup.add(haloInst);
+
+      ceilingLightDiffusers.push({
+        material: lensMat,
+        haloMat,
+        haloMesh: haloInst,
+        isWindowless: bucket.isWindowless,
       });
     }
   }
@@ -689,19 +786,30 @@ function buildRailingGroup(railing, matLib) {
   const railMat = matLib.createBrushedMetalMaterial(0x4b5563);
   const panelMat = matLib.createGlassMaterial(0.22);
 
-  const parts = [];
-  const topBar = new THREE.Mesh(new THREE.BoxGeometry(L, 0.05, 0.06), railMat);
-  topBar.position.set(0.5 * L, H - 0.025, 0);
-  topBar.castShadow = true;
-  topBar.userData = { kind: 'railing', railingId: railing.id };
-  group.add(topBar);
-  parts.push(topBar);
+  // Merge top bar + curb + all vertical posts into 1 metal mesh per railing (7 -> 2 draw calls!)
+  const metalGeos = [];
+  const topGeo = new THREE.BoxGeometry(L, 0.05, 0.06);
+  topGeo.translate(0.5 * L, H - 0.025, 0);
+  metalGeos.push(topGeo);
 
-  const curb = new THREE.Mesh(new THREE.BoxGeometry(L, 0.07, 0.075), railMat);
-  curb.position.set(0.5 * L, 0.035, 0);
-  curb.userData = { kind: 'railing', railingId: railing.id };
-  group.add(curb);
-  parts.push(curb);
+  const curbGeo = new THREE.BoxGeometry(L, 0.07, 0.075);
+  curbGeo.translate(0.5 * L, 0.035, 0);
+  metalGeos.push(curbGeo);
+
+  const postCount = Math.max(2, Math.round(L / 1.1) + 1);
+  for (let i = 0; i < postCount; i++) {
+    const t = (i / (postCount - 1)) * L;
+    const pGeo = new THREE.BoxGeometry(0.035, H, 0.035);
+    pGeo.translate(t, 0.5 * H, 0);
+    metalGeos.push(pGeo);
+  }
+
+  const metalMesh = new THREE.Mesh(mergeBufferGeometries(metalGeos), railMat);
+  metalMesh.castShadow = true;
+  metalMesh.receiveShadow = true;
+  metalMesh.userData = { kind: 'railing', railingId: railing.id };
+  group.add(metalMesh);
+  const parts = [metalMesh];
 
   const panel = new THREE.Mesh(
     new THREE.BoxGeometry(Math.max(L - 0.04, 0.02), Math.max(H - 0.14, 0.1), 0.016),
@@ -710,17 +818,6 @@ function buildRailingGroup(railing, matLib) {
   panel.position.set(0.5 * L, 0.07 + 0.5 * Math.max(H - 0.14, 0.1), 0);
   panel.userData = { kind: 'railing', railingId: railing.id };
   group.add(panel);
-
-  const postCount = Math.max(2, Math.round(L / 1.1) + 1);
-  const postGeo = new THREE.BoxGeometry(0.035, H, 0.035);
-  for (let i = 0; i < postCount; i++) {
-    const t = (i / (postCount - 1)) * L;
-    const post = new THREE.Mesh(postGeo, railMat);
-    post.position.set(t, 0.5 * H, 0);
-    post.castShadow = true;
-    post.userData = { kind: 'railing', railingId: railing.id };
-    group.add(post);
-  }
 
   const hitBox = new THREE.Mesh(
     new THREE.BoxGeometry(L, H + 0.12, 0.22),
@@ -735,6 +832,7 @@ function buildRailingGroup(railing, matLib) {
     railingId: railing.id,
     spec: railing,
     highlightParts: parts,
+    pickTarget: hitBox,
   };
   return group;
 }
@@ -755,6 +853,7 @@ function buildCornerGroup(corner, wallHeight) {
 
   const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.08, 18), capMat);
   cap.position.set(0, wallHeight + 0.05, 0);
+  cap.visible = false; // Culled when opacity=0 to eliminate ~70 wasted transparent draw calls/frame
   cap.userData = { kind: 'corner', cornerId: corner.id };
   group.add(cap);
 
@@ -767,6 +866,7 @@ function buildCornerGroup(corner, wallHeight) {
   });
   const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, wallHeight + 0.02, 12), rodMat);
   rod.position.set(0, 0.5 * wallHeight, 0);
+  rod.visible = false;
   rod.userData = { kind: 'corner', cornerId: corner.id };
   group.add(rod);
 
@@ -784,6 +884,7 @@ function buildCornerGroup(corner, wallHeight) {
     spec: corner,
     cap,
     rod,
+    pickTarget: hitCyl,
   };
   return group;
 }
@@ -823,6 +924,7 @@ function buildOpenSeamGroup(seam) {
   const ribbon = new THREE.Mesh(new THREE.PlaneGeometry(Math.max(L - 0.06, 0.08), 0.14), ribbonMat);
   ribbon.rotation.x = -Math.PI / 2;
   ribbon.position.set(0.5 * L, 0.011, 0);
+  ribbon.visible = false; // Culled when opacity=0
   ribbon.userData = { kind: 'seam', seamId: seam.id };
   group.add(ribbon);
 
@@ -840,6 +942,7 @@ function buildOpenSeamGroup(seam) {
     spec: seam,
     line,
     ribbon,
+    pickTarget: hitStrip,
   };
   return group;
 }
@@ -1064,6 +1167,9 @@ export function disposeObject3D(obj) {
   const disposedMats = new Set();
   const disposedGeos = new Set();
   obj.traverse((child) => {
+    if (child.isInstancedMesh && typeof child.dispose === 'function') {
+      child.dispose();
+    }
     if (child.geometry && !disposedGeos.has(child.geometry)) {
       disposedGeos.add(child.geometry);
       child.geometry.dispose();
