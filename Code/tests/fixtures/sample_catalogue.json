@@ -1,0 +1,271 @@
+{
+  "schema_version": "1.0",
+  "source_dataset": "custom_test_fixture",
+  "units": "m",
+  "items": [
+    {
+      "catalogue_id": "sofa_3seat",
+      "name": "3-Seat Sofa",
+      "category": "sofa",
+      "width_m": 2.10,
+      "depth_m": 0.90,
+      "height_m": 0.85,
+      "allowed_rooms": ["living"],
+      "allowed_layers": ["floor"],
+      "front_clearance_m": 0.60,
+      "asset_ref": { "source_id": "mock_sofa_01", "front_axis": "+Y" }
+    },
+    {
+      "catalogue_id": "armchair",
+      "name": "Lounge Armchair",
+      "category": "armchair",
+      "width_m": 0.85,
+      "depth_m": 0.85,
+      "height_m": 0.85,
+      "allowed_rooms": ["living", "bedroom"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "coffee_table",
+      "name": "Coffee Table",
+      "category": "coffee_table",
+      "width_m": 1.10,
+      "depth_m": 0.60,
+      "height_m": 0.45,
+      "allowed_rooms": ["living"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "tv_stand",
+      "name": "Media TV Stand",
+      "category": "tv_stand",
+      "width_m": 1.60,
+      "depth_m": 0.45,
+      "height_m": 0.55,
+      "allowed_rooms": ["living", "bedroom"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "tv_55in",
+      "name": "55-inch Flat TV",
+      "category": "tv",
+      "width_m": 1.24,
+      "depth_m": 0.12,
+      "height_m": 0.72,
+      "allowed_rooms": ["living", "bedroom"],
+      "allowed_layers": ["on_surface", "wall_mounted"]
+    },
+    {
+      "catalogue_id": "rug_living",
+      "name": "Area Rug 2.0x1.5m",
+      "category": "rug",
+      "width_m": 2.00,
+      "depth_m": 1.50,
+      "height_m": 0.02,
+      "allowed_rooms": ["living", "bedroom"],
+      "allowed_layers": ["rug"]
+    },
+    {
+      "catalogue_id": "dining_table_6",
+      "name": "Dining Table (6-Seat)",
+      "category": "dining_table",
+      "width_m": 1.60,
+      "depth_m": 0.90,
+      "height_m": 0.75,
+      "allowed_rooms": ["living", "kitchen"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "dining_chair",
+      "name": "Dining Chair",
+      "category": "dining_chair",
+      "width_m": 0.45,
+      "depth_m": 0.48,
+      "height_m": 0.85,
+      "allowed_rooms": ["living", "kitchen", "balcony"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "bed_queen",
+      "name": "Queen Bed",
+      "category": "queen_bed",
+      "width_m": 1.60,
+      "depth_m": 2.00,
+      "height_m": 0.55,
+      "allowed_rooms": ["bedroom"],
+      "allowed_layers": ["floor"],
+      "front_clearance_m": 0.60
+    },
+    {
+      "catalogue_id": "bed_single",
+      "name": "Single Bed",
+      "category": "single_bed",
+      "width_m": 1.00,
+      "depth_m": 2.00,
+      "height_m": 0.50,
+      "allowed_rooms": ["bedroom"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "nightstand",
+      "name": "Bedside Nightstand",
+      "category": "nightstand",
+      "width_m": 0.50,
+      "depth_m": 0.42,
+      "height_m": 0.55,
+      "allowed_rooms": ["bedroom"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "table_lamp",
+      "name": "Bedside Lamp",
+      "category": "table_lamp",
+      "width_m": 0.24,
+      "depth_m": 0.24,
+      "height_m": 0.40,
+      "allowed_rooms": ["bedroom", "living"],
+      "allowed_layers": ["on_surface"]
+    },
+    {
+      "catalogue_id": "wardrobe_large",
+      "name": "Tall Wardrobe",
+      "category": "wardrobe",
+      "width_m": 1.50,
+      "depth_m": 0.60,
+      "height_m": 2.20,
+      "allowed_rooms": ["bedroom", "foyer"],
+      "allowed_layers": ["floor"],
+      "front_clearance_m": 0.60
+    },
+    {
+      "catalogue_id": "study_desk",
+      "name": "Study Desk",
+      "category": "desk",
+      "width_m": 1.20,
+      "depth_m": 0.60,
+      "height_m": 0.75,
+      "allowed_rooms": ["bedroom", "living"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "kitchen_counter",
+      "name": "Kitchen Base Counter",
+      "category": "kitchen_counter",
+      "width_m": 1.20,
+      "depth_m": 0.60,
+      "height_m": 0.90,
+      "allowed_rooms": ["kitchen"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "kitchen_sink",
+      "name": "Kitchen Sink Unit",
+      "category": "kitchen_sink",
+      "width_m": 0.90,
+      "depth_m": 0.60,
+      "height_m": 0.90,
+      "allowed_rooms": ["kitchen"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "stove_4burner",
+      "name": "4-Burner Stove",
+      "category": "stove",
+      "width_m": 0.60,
+      "depth_m": 0.60,
+      "height_m": 0.90,
+      "allowed_rooms": ["kitchen"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "fridge",
+      "name": "Refrigerator",
+      "category": "fridge",
+      "width_m": 0.70,
+      "depth_m": 0.70,
+      "height_m": 1.85,
+      "allowed_rooms": ["kitchen"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "toilet",
+      "name": "WC Toilet",
+      "category": "toilet",
+      "width_m": 0.40,
+      "depth_m": 0.65,
+      "height_m": 0.78,
+      "allowed_rooms": ["bathroom"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "bathroom_vanity",
+      "name": "Bathroom Vanity Sink",
+      "category": "vanity",
+      "width_m": 0.75,
+      "depth_m": 0.48,
+      "height_m": 0.85,
+      "allowed_rooms": ["bathroom"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "shower_enclosure",
+      "name": "Corner Shower Enclosure",
+      "category": "shower",
+      "width_m": 0.90,
+      "depth_m": 0.90,
+      "height_m": 2.10,
+      "allowed_rooms": ["bathroom"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "bathtub",
+      "name": "Standard Bathtub",
+      "category": "bathtub",
+      "width_m": 1.60,
+      "depth_m": 0.75,
+      "height_m": 0.58,
+      "allowed_rooms": ["bathroom"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "entry_console",
+      "name": "Entryway Console",
+      "category": "console_table",
+      "width_m": 1.00,
+      "depth_m": 0.35,
+      "height_m": 0.80,
+      "allowed_rooms": ["foyer", "corridor", "living"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "potted_plant",
+      "name": "Indoor Potted Plant",
+      "category": "plant",
+      "width_m": 0.40,
+      "depth_m": 0.40,
+      "height_m": 1.10,
+      "allowed_rooms": ["living", "balcony", "foyer", "bedroom"],
+      "allowed_layers": ["floor"]
+    },
+    {
+      "catalogue_id": "pendant_light",
+      "name": "Ceiling Pendant Light",
+      "category": "pendant_light",
+      "width_m": 0.45,
+      "depth_m": 0.45,
+      "height_m": 0.40,
+      "allowed_rooms": ["living", "bedroom", "kitchen"],
+      "allowed_layers": ["ceiling"]
+    },
+    {
+      "catalogue_id": "custom_pedestal",
+      "name": "Art Pedestal",
+      "category": "sculpture_stand",
+      "width_m": 0.50,
+      "depth_m": 0.50,
+      "height_m": 1.00,
+      "allowed_rooms": ["living", "foyer"],
+      "allowed_layers": ["floor"]
+    }
+  ]
+}

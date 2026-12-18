@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://resplan.local/schemas/furniture_placement.schema.json",
+  "title": "Per-Room Furniture Placement File (<room_id>.furniture.json)",
+  "description": "Strict schema required by assemble_furnished.py for LLM-generated per-room furniture placements. All coordinates are in the room's local metric frame ([0.0, 0.0] at the clear interior floor min corner, +X = East, +Y = North, SI meters).",
+  "type": "object",
+  "required": ["room_id", "placements"],
+  "additionalProperties": false,
+  "properties": {
+    "room_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Must match the room_id of the corresponding read-only <room_id>.json file."
+    },
+    "notes": {
+      "type": "string",
+      "description": "Optional brief design rationale or layout notes."
+    },
+    "placements": {
+      "type": "array",
+      "description": "Ordered list of furniture items placed inside this room.",
+      "items": {
+        "type": "object",
+        "required": ["instance_id", "catalogue_id"],
+        "additionalProperties": false,
+        "properties": {
+          "instance_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Unique identifier for this placed instance within the room (e.g., 'sofa_1', 'bed_main')."
+          },
+          "catalogue_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Exact catalogue_id from the provided furniture catalogue JSON."
+          },
+          "placement_layer": {
+            "type": "string",
+            "enum": ["rug", "floor", "on_surface", "wall_mounted", "ceiling"],
+            "default": "floor",
+            "description": "Vertical placement layer: 'rug' (under floor items), 'floor' (standard floor-standing, default), 'on_surface' (resting on parent item), 'wall_mounted' (attached to wall), or 'ceiling' (overhead fixture)."
+          },
+          "on_instance_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Parent instance_id inside the same room when placement_layer is 'on_surface' (e.g., a TV resting on 'tv_stand_1')."
+          },
+          "z_m": {
+            "type": "number",
+            "minimum": 0.0,
+            "description": "Optional vertical base elevation above the floor in meters. Automatically derived from parent height for 'on_surface' items if omitted."
+          },
+          "label": {
+            "type": "string",
+            "description": "Optional short display label override for schematic/debug SVG rendering."
+          },
+          "wall_anchor": {
+            "type": "object",
+            "description": "Preferred placement mode for wall-backed furniture. Deterministically snaps flush to the specified wall and faces inward into the room. Mutually exclusive with center/rotation_deg.",
+            "required": ["wall_id", "offset_m"],
+            "additionalProperties": false,
+            "properties": {
+              "wall_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Wall ID from the room's walls[] array (e.g., 'W0', 'W3')."
+              },
+              "offset_m": {
+                "type": "number",
+                "description": "Distance in meters along the wall from wall.start toward wall.end."
+              },
+              "anchor_point": {
+                "type": "string",
+                "enum": ["center", "start", "end"],
+                "default": "center",
+                "description": "Which point of the furniture's width aligns with offset_m: 'center' (default), 'start' (near edge along wall direction), or 'end' (far edge along wall direction)."
+              },
+              "gap_m": {
+                "type": "number",
+                "minimum": 0.0,
+                "default": 0.0,
+                "description": "Perpendicular gap in meters from the wall face inward into the room (0.0 = flush against the wall)."
+              },
+              "facing_flip": {
+                "type": "boolean",
+                "default": false,
+                "description": "If false (default), furniture front faces inward away from the wall; set true to face toward the wall."
+              }
+            }
+          },
+          "center": {
+            "type": "array",
+            "description": "Freestanding placement center [x, y] in local room meters. Must be paired with rotation_deg and is mutually exclusive with wall_anchor.",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "number"
+            }
+          },
+          "rotation_deg": {
+            "type": "number",
+            "description": "Compass heading in degrees of the furniture's canonical front face: 0 = North (+Y), 90 = East (+X), 180 = South (-Y), 270 = West (-X). Must be paired with center and is mutually exclusive with wall_anchor."
+          }
+        },
+        "oneOf": [
+          {
+            "required": ["wall_anchor"],
+            "not": {
+              "anyOf": [
+                { "required": ["center"] },
+                { "required": ["rotation_deg"] }
+              ]
+            }
+          },
+          {
+            "required": ["center", "rotation_deg"],
+            "not": {
+              "required": ["wall_anchor"]
+            }
+          }
+        ]
+      }
+    }
+  }
+}

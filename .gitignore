@@ -74,3 +74,6 @@ Dataset/
 Papers/
 
 *.zip
+
+# Per-room floorplan representations & LLM furnishing workspace
+room_plans/

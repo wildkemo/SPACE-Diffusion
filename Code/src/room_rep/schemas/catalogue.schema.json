@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://resplan.local/schemas/catalogue.schema.json",
+  "title": "Normalized Furniture Catalogue Schema (3D-FUTURE / ABO / Custom)",
+  "description": "Dataset-agnostic normalized furniture catalogue format consumed by both LLMs and assemble_furnished.py. All physical dimensions are in SI meters with canonical front facing +Y (North at rotation_deg = 0).",
+  "type": "object",
+  "required": ["schema_version", "units", "items"],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_dataset": {
+      "type": "string",
+      "description": "Origin dataset identifier (e.g., '3d-future', 'abo', 'custom')."
+    },
+    "units": {
+      "type": "string",
+      "enum": ["m", "cm", "mm", "ft"],
+      "default": "m",
+      "description": "Length unit of dimensions (normalized to SI meters on load; 'm' recommended)."
+    },
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["catalogue_id", "name", "category", "width_m", "depth_m", "height_m"],
+        "additionalProperties": true,
+        "properties": {
+          "catalogue_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Unique stable identifier for this furniture model."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Human-readable item name."
+          },
+          "category": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Semantic furniture category (e.g., 'sofa', 'bed', 'dining_table', 'chair', 'tv_stand', 'wardrobe', 'toilet', 'rug')."
+          },
+          "width_m": {
+            "type": "number",
+            "exclusiveMinimum": 0.0,
+            "description": "Left-to-right dimension (X-axis) in meters when front faces North (+Y)."
+          },
+          "depth_m": {
+            "type": "number",
+            "exclusiveMinimum": 0.0,
+            "description": "Back-to-front dimension (Y-axis) in meters when front faces North (+Y)."
+          },
+          "height_m": {
+            "type": "number",
+            "exclusiveMinimum": 0.0,
+            "description": "Vertical height (Z-axis) in meters."
+          },
+          "allowed_rooms": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional list of typical room types where this piece belongs."
+          },
+          "allowed_layers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["rug", "floor", "on_surface", "wall_mounted", "ceiling"]
+            },
+            "description": "Optional valid placement layers for this item."
+          },
+          "front_clearance_m": {
+            "type": "number",
+            "minimum": 0.0,
+            "description": "Recommended free access clearance in front of the piece in meters."
+          },
+          "svg_symbol": {
+            "type": "string",
+            "description": "Optional explicit architectural SVG symbol key overriding category inference."
+          },
+          "color": {
+            "type": "string",
+            "description": "Optional hex fill tint override for SVG rendering."
+          },
+          "asset_ref": {
+            "type": "object",
+            "description": "Optional 3D asset metadata linking back to 3D-FUTURE / ABO meshes.",
+            "properties": {
+              "source_id": { "type": "string" },
+              "mesh_path": { "type": "string" },
+              "front_axis": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

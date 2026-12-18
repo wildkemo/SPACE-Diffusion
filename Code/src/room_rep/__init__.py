@@ -1,0 +1,48 @@
+"""Standalone per-room metric floorplan representation, validation, and furnished SVG reassembly."""
+
+from room_rep.assembler import AssemblyConfig, AssemblyResult, assemble_furnished_plan
+from room_rep.catalogue import CatalogueItem, FurnitureCatalogue, load_catalogue
+from room_rep.extractor import (
+    DEFAULT_OUTPUT_ROOT,
+    ExtractionConfig,
+    ExtractionResult,
+    extract_directory_rooms,
+    extract_floorplan_rooms,
+)
+from room_rep.geometry import ExtractedPlanGeometry, GeometryConfig, synthesize_floorplan_geometry
+from room_rep.loader import FloorplanInput, is_floorplan_json_payload, load_floorplan
+from room_rep.resolver import ResolutionIssue, ResolvedPlacement, resolve_room_placements
+from room_rep.svg_renderer import render_furnished_floorplan_svg, render_room_reference_svg
+from room_rep.validator import (
+    RoomValidationResult,
+    validate_furniture_schema,
+    validate_room_placements,
+)
+
+__all__ = [
+    "AssemblyConfig",
+    "AssemblyResult",
+    "CatalogueItem",
+    "DEFAULT_OUTPUT_ROOT",
+    "ExtractedPlanGeometry",
+    "ExtractionConfig",
+    "ExtractionResult",
+    "FloorplanInput",
+    "FurnitureCatalogue",
+    "GeometryConfig",
+    "ResolutionIssue",
+    "ResolvedPlacement",
+    "RoomValidationResult",
+    "assemble_furnished_plan",
+    "extract_directory_rooms",
+    "extract_floorplan_rooms",
+    "is_floorplan_json_payload",
+    "load_catalogue",
+    "load_floorplan",
+    "render_furnished_floorplan_svg",
+    "render_room_reference_svg",
+    "resolve_room_placements",
+    "synthesize_floorplan_geometry",
+    "validate_furniture_schema",
+    "validate_room_placements",
+]
