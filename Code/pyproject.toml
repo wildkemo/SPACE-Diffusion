@@ -27,6 +27,12 @@ cad = [
 bim = [
     "ifcopenshell>=0.8.0",
 ]
+furniture-db = [
+    "psycopg[binary]>=3.1.0",
+    "pgvector>=0.3.0",
+    "sentence-transformers>=3.0.0",
+    "trimesh>=4.0.0",
+]
 
 [dependency-groups]
 dev = [
@@ -44,9 +50,10 @@ condiff-ifc = "ifc_export.cli:main"
 condiff-view = "viewer_3d.cli:main"
 condiff-rooms = "room_rep.cli:extract_main"
 condiff-assemble = "room_rep.cli:assemble_main"
+condiff-db = "furniture_db.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/condiffplan", "src/cad_export", "src/ifc_export", "src/viewer_3d", "src/room_rep"]
+packages = ["src/condiffplan", "src/cad_export", "src/ifc_export", "src/viewer_3d", "src/room_rep", "src/furniture_db"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -51,8 +51,60 @@ Assemble using the built-in test catalogue fixture:
 python Code/assemble_furnished.py --plan-dir room_plans/03_modern_3br_stepped --catalogue Code/tests/fixtures/sample_catalogue.json
 ```
 
-## 3. Run Tests
+Assemble directly against PostgreSQL (fetches only the `catalogue_id`s referenced in the plan and embeds O(1) `.glb` tar byte-offsets into `furnished_plan.json`):
+```bash
+python Code/assemble_furnished.py --plan-dir room_plans/03_modern_3br_stepped --catalogue-db postgresql://resplan:resplan@localhost:5432/resplan_furniture
+```
+
+## 3. PostgreSQL + pgvector Furniture Database (ABO)
+
+Install optional database/embedding dependencies (when ready):
+```bash
+pip install -e "Code/[furniture-db]"
+```
+
+Start PostgreSQL 16 + `pgvector` via Docker Compose:
+```bash
+docker compose up -d
+```
+
+Dry-run ABO archive inspection (zero extraction, no DB write, no model download):
+```bash
+python Code/manage_furniture_db.py ingest-abo --dry-run
+```
+
+Ingest `abo-listings.tar` + `abo-3dmodels.tar` into PostgreSQL (zero extraction; streams metadata + GLB headers and records O(1) tar byte offsets):
+```bash
+python Code/manage_furniture_db.py ingest-abo --listings-tar abo-listings.tar --models-tar abo-3dmodels.tar
+```
+
+Selectively convert and ingest missing bathroom/kitchen/appliance/TV fixtures from `missing-3d-assets/` (Sweet Home 3D libraries) into normalized metric `.glb` files (`assets/sh3d_glb/`) and PostgreSQL:
+```bash
+python Code/manage_furniture_db.py ingest-sh3d --assets-dir missing-3d-assets --glb-out-dir assets/sh3d_glb
+```
+
+Ingest without downloading the local embedding model yet (FTS + structured SQL search works immediately):
+```bash
+python Code/manage_furniture_db.py ingest-abo --no-embeddings
+```
+
+Search furniture from the CLI (same hybrid engine used by `furniture_db.llm_tools.FurnitureToolDispatcher`):
+```bash
+python Code/manage_furniture_db.py search --room-type living --category sofa --query "mid-century modern velvet" --max-width 2.4
+```
+
+Inspect available categories, styles, materials, and colors for a room:
+```bash
+python Code/manage_furniture_db.py facets --room-type bedroom
+```
+
+Export a room/style subset to a `catalogue.schema.json` file:
+```bash
+python Code/manage_furniture_db.py export-catalogue --room-type living --query "modern oak" --limit 40 --output catalogues/living_modern.json
+```
+
+## 4. Run Tests
 
 ```bash
-pytest Code/tests/test_room_rep.py -v
+pytest Code/tests/test_room_rep.py Code/tests/test_furniture_db.py -v
 ```

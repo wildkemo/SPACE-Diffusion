@@ -19,6 +19,7 @@ DEFAULT_SYMBOL_FILLS: Dict[str, str] = {
     "armchair": "#e0d8ce",
     "chair": "#e8dfd2",
     "stool": "#e8dfd2",
+    "ottoman": "#ddd4c8",
     "dining_table": "#d8be9e",
     "coffee_table": "#dec7aa",
     "side_table": "#dec7aa",
@@ -30,18 +31,31 @@ DEFAULT_SYMBOL_FILLS: Dict[str, str] = {
     "dresser": "#d5c7b6",
     "bookshelf": "#cfbda6",
     "kitchen_counter": "#e7e4de",
+    "kitchen_upper_cabinet": "#ebe7df",
+    "kitchen_cart": "#dfd6c8",
     "stove": "#dfe2e6",
+    "range_hood": "#d7dce0",
     "fridge": "#e8ecef",
+    "dishwasher": "#e2e6ea",
+    "microwave": "#d8dde2",
+    "washing_machine": "#e4e9ed",
     "kitchen_sink": "#e3e8ec",
     "bathroom_sink": "#f4f7f9",
     "toilet": "#f7f9fa",
+    "bidet": "#f4f7f9",
     "bathtub": "#eef4f8",
     "shower": "#e9f2f7",
+    "towel_rack": "#d8e0e5",
+    "radiator": "#e5e7eb",
+    "fireplace": "#d8cfc7",
     "rug": "#ede6d8",
     "plant": "#9ec69a",
     "lamp": "#f5e6b3",
+    "wall_sconce": "#f8ecc2",
     "ceiling_light": "#fbf3cf",
+    "ceiling_fan": "#e6e8eb",
     "mirror": "#cfe2ec",
+    "wall_art": "#d9c9b8",
     "generic": "#e4dfd7",
 }
 
@@ -199,6 +213,18 @@ def render_furniture_symbol_svg(
         )
         return "\n".join(parts)
 
+    if symbol == "ottoman":
+        inset = min(w, d) * 0.14
+        parts.append(
+            f'<rect x="{-hw:.2f}" y="{-hd:.2f}" width="{w:.2f}" height="{d:.2f}" rx="4" '
+            f'fill="{fill}" stroke="{stroke}" stroke-width="{sw:.2f}"/>'
+        )
+        parts.append(
+            f'<rect x="{-hw + inset:.2f}" y="{-hd + inset:.2f}" width="{max(2.0, w - 2 * inset):.2f}" '
+            f'height="{max(2.0, d - 2 * inset):.2f}" rx="2.5" fill="none" stroke="{thin}" stroke-width="{sw_thin:.2f}"/>'
+        )
+        return "\n".join(parts)
+
     if symbol in ("dining_table", "coffee_table", "side_table", "console_table", "desk"):
         rx = 3.5 if symbol in ("dining_table", "coffee_table") else 2.0
         parts.append(
@@ -308,6 +334,18 @@ def render_furniture_symbol_svg(
         )
         return "\n".join(parts)
 
+    if symbol == "bidet":
+        parts.append(
+            f'<ellipse cx="0" cy="{-d * 0.04:.2f}" rx="{hw * 0.82:.2f}" ry="{hd * 0.88:.2f}" '
+            f'fill="{fill}" stroke="{stroke}" stroke-width="{sw:.2f}"/>'
+        )
+        parts.append(
+            f'<ellipse cx="0" cy="{-d * 0.08:.2f}" rx="{hw * 0.52:.2f}" ry="{hd * 0.56:.2f}" '
+            f'fill="#ffffff" stroke="{thin}" stroke-width="{sw_thin:.2f}"/>'
+        )
+        parts.append(f'<circle cx="0" cy="{hd * 0.52:.2f}" r="1.8" fill="{stroke}"/>')
+        return "\n".join(parts)
+
     if symbol in ("bathroom_sink", "kitchen_sink"):
         parts.append(
             f'<rect x="{-hw:.2f}" y="{-hd:.2f}" width="{w:.2f}" height="{d:.2f}" rx="2" '
@@ -412,6 +450,121 @@ def render_furniture_symbol_svg(
         )
         return "\n".join(parts)
 
+    if symbol == "kitchen_upper_cabinet":
+        parts.append(
+            f'<rect x="{-hw:.2f}" y="{-hd:.2f}" width="{w:.2f}" height="{d:.2f}" rx="1" '
+            f'fill="{fill}" fill-opacity="0.38" stroke="{thin}" stroke-width="{sw:.2f}" stroke-dasharray="4,2"/>'
+        )
+        parts.append(
+            f'<line x1="{-hw:.2f}" y1="{-hd + d * 0.14:.2f}" x2="{hw:.2f}" y2="{-hd + d * 0.14:.2f}" '
+            f'stroke="{thin}" stroke-width="{sw_thin:.2f}" stroke-dasharray="3,2"/>'
+        )
+        return "\n".join(parts)
+
+    if symbol == "range_hood":
+        parts.append(
+            f'<rect x="{-hw:.2f}" y="{-hd:.2f}" width="{w:.2f}" height="{d:.2f}" rx="1.5" '
+            f'fill="{fill}" fill-opacity="0.35" stroke="{stroke}" stroke-width="{sw:.2f}" stroke-dasharray="4,2"/>'
+        )
+        parts.append(
+            f'<rect x="{-hw * 0.45:.2f}" y="{-hd * 0.45:.2f}" width="{w * 0.45:.2f}" height="{d * 0.45:.2f}" '
+            f'fill="none" stroke="{thin}" stroke-width="{sw_thin:.2f}"/>'
+        )
+        return "\n".join(parts)
+
+    if symbol == "dishwasher":
+        parts.append(
+            f'<rect x="{-hw:.2f}" y="{-hd:.2f}" width="{w:.2f}" height="{d:.2f}" rx="1.5" '
+            f'fill="{fill}" stroke="{stroke}" stroke-width="{sw:.2f}"/>'
+        )
+        parts.append(
+            f'<line x1="{-hw:.2f}" y1="{-hd + d * 0.14:.2f}" x2="{hw:.2f}" y2="{-hd + d * 0.14:.2f}" '
+            f'stroke="{stroke}" stroke-width="{sw_thin:.2f}"/>'
+        )
+        fs = max(5.5, min(9.5, min(w, d) * 0.34))
+        parts.append(
+            f'<text x="0" y="{fs * 0.36:.2f}" text-anchor="middle" font-family="sans-serif" '
+            f'font-size="{fs:.1f}" font-weight="600" fill="#444c54">DW</text>'
+        )
+        return "\n".join(parts)
+
+    if symbol == "microwave":
+        parts.append(
+            f'<rect x="{-hw:.2f}" y="{-hd:.2f}" width="{w:.2f}" height="{d:.2f}" rx="1.5" '
+            f'fill="{fill}" stroke="{stroke}" stroke-width="{sw:.2f}"/>'
+        )
+        parts.append(
+            f'<rect x="{-hw * 0.78:.2f}" y="{-hd + 1.5:.2f}" width="{w * 0.56:.2f}" height="{max(2.0, d * 0.16):.2f}" '
+            f'fill="#3b424a"/>'
+        )
+        return "\n".join(parts)
+
+    if symbol == "washing_machine":
+        parts.append(
+            f'<rect x="{-hw:.2f}" y="{-hd:.2f}" width="{w:.2f}" height="{d:.2f}" rx="2" '
+            f'fill="{fill}" stroke="{stroke}" stroke-width="{sw:.2f}"/>'
+        )
+        r = min(w, d) * 0.28
+        parts.append(
+            f'<circle cx="0" cy="{-d * 0.04:.2f}" r="{r:.2f}" fill="#ffffff" stroke="{stroke}" stroke-width="{sw_thin:.2f}"/>'
+        )
+        parts.append(
+            f'<circle cx="0" cy="{-d * 0.04:.2f}" r="{r * 0.58:.2f}" fill="none" stroke="{thin}" stroke-width="{sw_thin:.2f}" stroke-dasharray="2.5,2"/>'
+        )
+        return "\n".join(parts)
+
+    if symbol == "radiator":
+        parts.append(
+            f'<rect x="{-hw:.2f}" y="{-hd:.2f}" width="{w:.2f}" height="{d:.2f}" rx="1" '
+            f'fill="{fill}" stroke="{stroke}" stroke-width="{sw:.2f}"/>'
+        )
+        n_fins = max(3, min(12, int(round(w / max(6.0, d * 0.9)))))
+        for i in range(1, n_fins):
+            fx = -hw + i * (w / n_fins)
+            parts.append(
+                f'<line x1="{fx:.2f}" y1="{-hd:.2f}" x2="{fx:.2f}" y2="{hd:.2f}" '
+                f'stroke="{thin}" stroke-width="{sw_thin:.2f}"/>'
+            )
+        return "\n".join(parts)
+
+    if symbol == "fireplace":
+        parts.append(
+            f'<rect x="{-hw:.2f}" y="{-hd:.2f}" width="{w:.2f}" height="{d:.2f}" rx="1.5" '
+            f'fill="{fill}" stroke="{stroke}" stroke-width="{sw:.2f}"/>'
+        )
+        parts.append(
+            f'<rect x="{-hw * 0.62:.2f}" y="{-hd + 1.5:.2f}" width="{w * 0.62:.2f}" height="{d * 0.58:.2f}" '
+            f'fill="#4a3f38" stroke="{stroke}" stroke-width="{sw_thin:.2f}"/>'
+        )
+        return "\n".join(parts)
+
+    if symbol == "towel_rack":
+        parts.append(
+            f'<rect x="{-hw:.2f}" y="{-hd:.2f}" width="{w:.2f}" height="{d:.2f}" rx="1" '
+            f'fill="{fill}" fill-opacity="0.7" stroke="{stroke}" stroke-width="{sw_thin:.2f}"/>'
+        )
+        parts.append(
+            f'<line x1="{-hw * 0.85:.2f}" y1="0" x2="{hw * 0.85:.2f}" y2="0" '
+            f'stroke="{stroke}" stroke-width="{max(1.2, sw):.2f}"/>'
+        )
+        return "\n".join(parts)
+
+    if symbol == "kitchen_cart":
+        parts.append(
+            f'<rect x="{-hw:.2f}" y="{-hd:.2f}" width="{w:.2f}" height="{d:.2f}" rx="2" '
+            f'fill="{fill}" stroke="{stroke}" stroke-width="{sw:.2f}"/>'
+        )
+        parts.append(
+            f'<line x1="{-hw + 2.5:.2f}" y1="0" x2="{hw - 2.5:.2f}" y2="0" '
+            f'stroke="{thin}" stroke-width="{sw_thin:.2f}" stroke-dasharray="3,2"/>'
+        )
+        # Side handle bar
+        parts.append(
+            f'<line x1="{hw + 1.5:.2f}" y1="{-hd * 0.55:.2f}" x2="{hw + 1.5:.2f}" y2="{hd * 0.55:.2f}" '
+            f'stroke="{stroke}" stroke-width="{max(1.1, sw):.2f}"/>'
+        )
+        return "\n".join(parts)
+
     if symbol == "plant":
         r = 0.46 * min(w, d)
         parts.append(f'<circle cx="0" cy="0" r="{r:.2f}" fill="{fill}" fill-opacity="0.82" stroke="#456b42" stroke-width="{sw:.2f}"/>')
@@ -433,10 +586,47 @@ def render_furniture_symbol_svg(
         parts.append(f'<circle cx="0" cy="0" r="{r * 0.25:.2f}" fill="#8a7230"/>')
         return "\n".join(parts)
 
+    if symbol == "wall_sconce":
+        r = max(3.0, min(w, d) * 0.45)
+        parts.append(
+            f'<rect x="{-hw:.2f}" y="{hd - max(2.0, d * 0.28):.2f}" width="{w:.2f}" '
+            f'height="{max(2.0, d * 0.28):.2f}" fill="#8a7230" stroke="{stroke}" stroke-width="{sw_thin:.2f}"/>'
+        )
+        parts.append(
+            f'<circle cx="0" cy="{-d * 0.08:.2f}" r="{r:.2f}" fill="{fill}" fill-opacity="0.88" '
+            f'stroke="#8a7230" stroke-width="{sw:.2f}"/>'
+        )
+        return "\n".join(parts)
+
+    if symbol == "ceiling_fan":
+        r = 0.48 * min(w, d)
+        blade_w = max(2.5, r * 0.20)
+        for deg in (0, 90, 180, 270):
+            parts.append(
+                f'<rect x="{-0.5 * blade_w:.2f}" y="{-r:.2f}" width="{blade_w:.2f}" height="{r * 0.85:.2f}" '
+                f'rx="1.5" transform="rotate({deg})" fill="{fill}" fill-opacity="0.72" '
+                f'stroke="{thin}" stroke-width="{sw_thin:.2f}" stroke-dasharray="3,2"/>'
+            )
+        parts.append(
+            f'<circle cx="0" cy="0" r="{max(2.5, r * 0.22):.2f}" fill="#fbf3cf" stroke="#8a7230" stroke-width="{sw:.2f}"/>'
+        )
+        return "\n".join(parts)
+
     if symbol == "mirror":
         parts.append(
             f'<rect x="{-hw:.2f}" y="{-hd:.2f}" width="{w:.2f}" height="{d:.2f}" '
             f'fill="{fill}" stroke="#4e7a94" stroke-width="{sw:.2f}"/>'
+        )
+        return "\n".join(parts)
+
+    if symbol == "wall_art":
+        parts.append(
+            f'<rect x="{-hw:.2f}" y="{-hd:.2f}" width="{w:.2f}" height="{d:.2f}" rx="0.8" '
+            f'fill="{fill}" stroke="#6c584c" stroke-width="{sw:.2f}"/>'
+        )
+        parts.append(
+            f'<line x1="{-hw * 0.75:.2f}" y1="0" x2="{hw * 0.75:.2f}" y2="0" '
+            f'stroke="#8a7262" stroke-width="{sw_thin:.2f}"/>'
         )
         return "\n".join(parts)
 

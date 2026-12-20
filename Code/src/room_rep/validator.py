@@ -16,7 +16,12 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.validation import make_valid
 
 from room_rep.catalogue import VALID_PLACEMENT_LAYERS, FurnitureCatalogue
-from room_rep.resolver import ResolutionIssue, ResolvedPlacement, resolve_room_placements
+from room_rep.resolver import (
+    ResolutionIssue,
+    ResolvedPlacement,
+    compute_oriented_footprint,
+    resolve_room_placements,
+)
 
 _ALLOWED_TOP_KEYS = frozenset({"room_id", "placements", "notes"})
 _ALLOWED_PLACEMENT_KEYS = frozenset(
@@ -297,9 +302,26 @@ def validate_room_placements(
     corridors = list(spatial.get("circulation_corridors") or [])
 
     resolved_by_id = {p.instance_id: p for p in resolved}
+    room_type = str(room_payload.get("room_type") or "").strip().lower()
 
-    # 1. Per-item checks: allowed layers, boundary containment, open-passage anchor warning, surface parent bounds
+    # 1. Per-item checks: allowed rooms/layers, boundary containment, open-passage anchor warning, surface parent bounds
     for p in resolved:
+        if room_type and p.item.allowed_rooms and room_type not in p.item.allowed_rooms:
+            issues.append(
+                ResolutionIssue(
+                    severity="warning",
+                    code="unexpected_room_type",
+                    instance_id=p.instance_id,
+                    message=(
+                        f"Instance {p.instance_id!r} ({p.catalogue_id}) is placed in room_type="
+                        f"{room_type!r}, expected one of {list(p.item.allowed_rooms)}."
+                    ),
+                    details={
+                        "room_type": room_type,
+                        "allowed_rooms": list(p.item.allowed_rooms),
+                    },
+                )
+            )
         if p.item.allowed_layers and p.placement_layer not in p.item.allowed_layers:
             issues.append(
                 ResolutionIssue(
@@ -397,8 +419,103 @@ def validate_room_placements(
                     )
                 )
 
+    # 2a. Pairwise Z-aware overlap check between wall_mounted items (e.g., upper kitchen cabinets & range hoods)
+    #     and between floor vs wall_mounted items (catches floor items colliding with wall-hung toilets/sinks/radiators
+    #     while allowing non-overlapping stacked fixtures like base counters under upper kitchen cabinets).
+    wall_items = [p for p in resolved if p.placement_layer == "wall_mounted"]
+    for i in range(len(wall_items)):
+        for j in range(i + 1, len(wall_items)):
+            pa, pb = wall_items[i], wall_items[j]
+            z_overlap = min(pa.z_m + pa.item.height_m, pb.z_m + pb.item.height_m) - max(pa.z_m, pb.z_m)
+            if z_overlap <= 0.02:
+                continue
+            inter = pa.local_footprint.intersection(pb.local_footprint)
+            if not inter.is_empty and inter.area > 0.005:
+                issues.append(
+                    ResolutionIssue(
+                        severity="error",
+                        code="wall_mounted_overlap",
+                        instance_id=pa.instance_id,
+                        message=(
+                            f"Wall-mounted items {pa.instance_id!r} and {pb.instance_id!r} overlap "
+                            f"in XY ({inter.area:.3f} m²) and Z ({z_overlap:.2f} m)."
+                        ),
+                        details={
+                            "other_instance_id": pb.instance_id,
+                            "overlap_area_sqm": round(float(inter.area), 4),
+                            "z_overlap_m": round(float(z_overlap), 3),
+                        },
+                    )
+                )
+
+    for pf in floor_items:
+        for pw in wall_items:
+            # Skip ultra-thin wall art/mirrors/sconces flush against a wall
+            if pw.item.depth_m <= 0.08:
+                continue
+            z_overlap = min(pf.z_m + pf.item.height_m, pw.z_m + pw.item.height_m) - max(pf.z_m, pw.z_m)
+            if z_overlap <= 0.02:
+                continue
+            inter = pf.local_footprint.intersection(pw.local_footprint)
+            if not inter.is_empty and inter.area > 0.005:
+                issues.append(
+                    ResolutionIssue(
+                        severity="error",
+                        code="floor_wall_overlap",
+                        instance_id=pf.instance_id,
+                        message=(
+                            f"Floor item {pf.instance_id!r} and wall-mounted item {pw.instance_id!r} "
+                            f"overlap in XY ({inter.area:.3f} m²) and Z ({z_overlap:.2f} m)."
+                        ),
+                        details={
+                            "other_instance_id": pw.instance_id,
+                            "overlap_area_sqm": round(float(inter.area), 4),
+                            "z_overlap_m": round(float(z_overlap), 3),
+                        },
+                    )
+                )
+
+    # 2b. Front-clearance zone warning (e.g., wardrobe doors, sofa/bed access)
+    for pa in floor_items:
+        fc = float(pa.item.front_clearance_m)
+        if fc <= 0.01:
+            continue
+        rad = math.radians(float(pa.rotation_deg))
+        fx, fy = math.sin(rad), math.cos(rad)
+        fc_dist = 0.5 * pa.item.depth_m + 0.5 * fc
+        fc_center = (pa.local_center[0] + fc_dist * fx, pa.local_center[1] + fc_dist * fy)
+        fc_poly = compute_oriented_footprint(fc_center, pa.item.width_m, fc, pa.rotation_deg)
+        for pb in floor_items:
+            if pb.instance_id == pa.instance_id:
+                continue
+            # Coffee tables and ottomans are expected in front of seating
+            if pa.item.svg_symbol in ("sofa", "armchair") and pb.item.svg_symbol in ("coffee_table", "ottoman"):
+                continue
+            inter = fc_poly.intersection(pb.local_footprint)
+            if not inter.is_empty and inter.area > 0.05:
+                issues.append(
+                    ResolutionIssue(
+                        severity="warning",
+                        code="front_clearance_blocked",
+                        instance_id=pa.instance_id,
+                        message=(
+                            f"Front clearance ({fc:.2f} m) of {pa.instance_id!r} is obstructed by "
+                            f"{pb.instance_id!r} ({inter.area:.3f} m²)."
+                        ),
+                        details={
+                            "other_instance_id": pb.instance_id,
+                            "front_clearance_m": round(fc, 3),
+                            "overlap_area_sqm": round(float(inter.area), 4),
+                        },
+                    )
+                )
+
     # 3. Keep-clear zones (door swings, door approaches, open passages)
-    for p in floor_items:
+    #    Checks floor items AND protruding wall_mounted fixtures overlapping door height (< 2.10m).
+    keep_clear_items = list(floor_items) + [
+        p for p in wall_items if p.item.depth_m > 0.08 and p.z_m < 2.10
+    ]
+    for p in keep_clear_items:
         for kz in keep_clear:
             bb = kz.get("bbox")
             if not bb or len(bb) != 4:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import Optional, Sequence
@@ -140,12 +141,24 @@ def build_assemble_parser() -> argparse.ArgumentParser:
         required=True,
         help="Extracted plan folder containing plan_manifest.json, <room_id>.json, and <room_id>.furniture.json.",
     )
-    parser.add_argument(
+    cat_group = parser.add_mutually_exclusive_group(required=True)
+    cat_group.add_argument(
         "--catalogue",
         "-c",
         type=str,
-        required=True,
+        default=None,
         help="Path to normalized furniture catalogue JSON conforming to catalogue.schema.json.",
+    )
+    cat_group.add_argument(
+        "--catalogue-db",
+        type=str,
+        nargs="?",
+        const="",
+        default=None,
+        help=(
+            "PostgreSQL DSN for the furniture catalogue database (e.g., postgresql://user:pass@localhost:5432/resplan_furniture). "
+            "Pass --catalogue-db with no value to use the DATABASE_URL environment variable."
+        ),
     )
     parser.add_argument(
         "--output-svg",
@@ -197,7 +210,18 @@ def assemble_main(argv: Optional[Sequence[str]] = None) -> None:
         strict=args.strict,
         output_svg=Path(args.output_svg) if args.output_svg else None,
     )
-    res = assemble_furnished_plan(args.plan_dir, args.catalogue, config=cfg)
+    db_dsn: Optional[str] = None
+    if args.catalogue_db is not None:
+        db_dsn = args.catalogue_db.strip() or os.environ.get("DATABASE_URL", "").strip()
+        if not db_dsn:
+            parser.error("--catalogue-db requires a PostgreSQL DSN argument or DATABASE_URL environment variable.")
+
+    res = assemble_furnished_plan(
+        args.plan_dir,
+        catalogue_or_path=args.catalogue,
+        config=cfg,
+        catalogue_db=db_dsn,
+    )
 
     status = "PASSED" if res.passed else "FAILED"
     print(

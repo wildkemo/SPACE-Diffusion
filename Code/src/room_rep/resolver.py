@@ -283,9 +283,9 @@ def resolve_room_placements(
         layer = rec["layer"]
         item: CatalogueItem = rec["item"]
         if layer in ("rug", "floor"):
-            z_val = 0.0
+            z_val = float(item.default_z_m) if item.default_z_m is not None else 0.0
         elif layer == "wall_mounted":
-            z_val = 1.20
+            z_val = float(item.default_z_m) if item.default_z_m is not None else 1.20
         elif layer == "ceiling":
             z_val = max(0.0, ceiling_h - item.height_m)
         elif layer == "on_surface":

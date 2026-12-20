@@ -1,7 +1,12 @@
 """Standalone per-room metric floorplan representation, validation, and furnished SVG reassembly."""
 
 from room_rep.assembler import AssemblyConfig, AssemblyResult, assemble_furnished_plan
-from room_rep.catalogue import CatalogueItem, FurnitureCatalogue, load_catalogue
+from room_rep.catalogue import (
+    CatalogueItem,
+    FurnitureCatalogue,
+    load_catalogue,
+    load_catalogue_from_db,
+)
 from room_rep.extractor import (
     DEFAULT_OUTPUT_ROOT,
     ExtractionConfig,
@@ -38,6 +43,7 @@ __all__ = [
     "extract_floorplan_rooms",
     "is_floorplan_json_payload",
     "load_catalogue",
+    "load_catalogue_from_db",
     "load_floorplan",
     "render_furnished_floorplan_svg",
     "render_room_reference_svg",

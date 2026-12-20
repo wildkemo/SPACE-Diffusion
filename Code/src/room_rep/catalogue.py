@@ -7,6 +7,7 @@ for future 3D-FUTURE, Amazon Berkeley Objects (ABO), or custom catalogues.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
@@ -23,6 +24,9 @@ CATEGORY_SYMBOL_ALIASES: Dict[str, str] = {
     "single_bed": "bed",
     "double_bed": "bed",
     "bunk_bed": "bed",
+    "bed_frame": "bed",
+    "headboard": "bed",
+    "mattress": "bed",
     "sofa": "sofa",
     "couch": "sofa",
     "loveseat": "sofa",
@@ -33,12 +37,17 @@ CATEGORY_SYMBOL_ALIASES: Dict[str, str] = {
     "lounge_chair": "armchair",
     "accent_chair": "armchair",
     "recliner": "armchair",
+    "bean_bag_chair": "armchair",
+    "chaise_lounge": "armchair",
     "chair": "chair",
     "dining_chair": "chair",
     "office_chair": "chair",
     "stool": "stool",
     "bar_stool": "stool",
-    "ottoman": "stool",
+    "stool_seating": "stool",
+    "ottoman": "ottoman",
+    "footstool": "ottoman",
+    "pouf": "ottoman",
     "dining_table": "dining_table",
     "table": "dining_table",
     "coffee_table": "coffee_table",
@@ -49,11 +58,13 @@ CATEGORY_SYMBOL_ALIASES: Dict[str, str] = {
     "console_table": "console_table",
     "entry_bench": "console_table",
     "bench": "console_table",
+    "storage_bench": "console_table",
     "desk": "desk",
     "study_desk": "desk",
     "tv_stand": "tv_stand",
     "media_console": "tv_stand",
     "tv_cabinet": "tv_stand",
+    "entertainment_center": "tv_stand",
     "tv": "tv",
     "television": "tv",
     "monitor": "tv",
@@ -63,6 +74,7 @@ CATEGORY_SYMBOL_ALIASES: Dict[str, str] = {
     "dresser": "dresser",
     "chest_of_drawers": "dresser",
     "sideboard": "dresser",
+    "buffet": "dresser",
     "cabinet": "dresser",
     "bookshelf": "bookshelf",
     "bookcase": "bookshelf",
@@ -72,12 +84,30 @@ CATEGORY_SYMBOL_ALIASES: Dict[str, str] = {
     "kitchen_counter": "kitchen_counter",
     "counter": "kitchen_counter",
     "kitchen_island": "kitchen_counter",
+    "kitchen_pantry": "wardrobe",
+    "kitchen_upper_cabinet": "kitchen_upper_cabinet",
+    "upper_cabinet": "kitchen_upper_cabinet",
+    "kitchen_cart": "kitchen_cart",
+    "bar_cart": "kitchen_cart",
+    "serving_cart": "kitchen_cart",
     "stove": "stove",
     "range": "stove",
     "cooktop": "stove",
     "oven": "stove",
+    "range_hood": "range_hood",
+    "hood": "range_hood",
     "fridge": "fridge",
     "refrigerator": "fridge",
+    "freezer": "fridge",
+    "dishwasher": "dishwasher",
+    "microwave": "microwave",
+    "coffee_maker": "microwave",
+    "toaster": "microwave",
+    "blender": "generic",
+    "washing_machine": "washing_machine",
+    "washer": "washing_machine",
+    "washer_dryer": "washing_machine",
+    "dryer": "washing_machine",
     "kitchen_sink": "kitchen_sink",
     "sink": "bathroom_sink",
     "bathroom_sink": "bathroom_sink",
@@ -85,77 +115,182 @@ CATEGORY_SYMBOL_ALIASES: Dict[str, str] = {
     "washbasin": "bathroom_sink",
     "toilet": "toilet",
     "wc": "toilet",
+    "bidet": "bidet",
+    "urinal": "toilet",
     "bathtub": "bathtub",
     "tub": "bathtub",
     "shower": "shower",
     "shower_enclosure": "shower",
+    "towel_rack": "towel_rack",
+    "toilet_paper_holder": "towel_rack",
+    "radiator": "radiator",
+    "fireplace": "fireplace",
+    "water_heater": "fridge",
     "rug": "rug",
     "carpet": "rug",
     "area_rug": "rug",
     "mat": "rug",
     "plant": "plant",
     "potted_plant": "plant",
+    "planter": "plant",
+    "vase": "plant",
     "lamp": "lamp",
     "table_lamp": "lamp",
     "floor_lamp": "lamp",
+    "desk_lamp": "lamp",
+    "wall_sconce": "wall_sconce",
+    "sconce": "wall_sconce",
+    "wall_lamp": "wall_sconce",
+    "vanity_light": "wall_sconce",
     "ceiling_light": "ceiling_light",
     "pendant_light": "ceiling_light",
     "chandelier": "ceiling_light",
+    "flush_mount": "ceiling_light",
+    "light_fixture": "ceiling_light",
+    "ceiling_fan": "ceiling_fan",
     "mirror": "mirror",
+    "home_mirror": "mirror",
+    "wall_art": "wall_art",
+    "painting": "wall_art",
+    "picture_frame": "wall_art",
+    "artwork": "wall_art",
+    "wall_decor": "wall_art",
+    "clock": "wall_art",
+    "curtain": "wall_art",
+    "pillow": "generic",
+    "throw_pillow": "generic",
+    "candle_holder": "generic",
 }
+
+
+_SYMBOL_MATCH_TOKENS: Tuple[str, ...] = (
+    "bathtub",
+    "shower",
+    "bidet",
+    "urinal",
+    "toilet",
+    "kitchen_sink",
+    "bathroom_sink",
+    "washbasin",
+    "vanity_light",
+    "vanity",
+    "sink",
+    "dishwasher",
+    "microwave",
+    "range_hood",
+    "washing_machine",
+    "washer_dryer",
+    "dryer",
+    "fridge",
+    "refrigerator",
+    "freezer",
+    "stove",
+    "cooktop",
+    "kitchen_upper_cabinet",
+    "upper_cabinet",
+    "kitchen_cart",
+    "bar_cart",
+    "serving_cart",
+    "kitchen_counter",
+    "kitchen_island",
+    "counter",
+    "radiator",
+    "fireplace",
+    "towel_rack",
+    "wardrobe",
+    "armoire",
+    "bookshelf",
+    "bookcase",
+    "shelf",
+    "dresser",
+    "sideboard",
+    "cabinet",
+    "nightstand",
+    "bedside_table",
+    "tv_stand",
+    "media_console",
+    "entertainment_center",
+    "coffee_table",
+    "dining_table",
+    "console_table",
+    "side_table",
+    "end_table",
+    "console",
+    "desk",
+    "wall_sconce",
+    "sconce",
+    "wall_art",
+    "picture_frame",
+    "ceiling_fan",
+    "ceiling_light",
+    "pendant_light",
+    "chandelier",
+    "pendant",
+    "flush_mount",
+    "table_lamp",
+    "floor_lamp",
+    "lamp",
+    "armchair",
+    "recliner",
+    "chair",
+    "ottoman",
+    "footstool",
+    "bar_stool",
+    "stool",
+    "sofa",
+    "couch",
+    "loveseat",
+    "sectional",
+    "headboard",
+    "bed_frame",
+    "mattress",
+    "bed",
+    "rug",
+    "carpet",
+    "planter",
+    "plant",
+    "vase",
+    "tv",
+    "table",
+    "mirror",
+    "bench",
+)
+
+
+def _normalize_token_string(value: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
+    return cleaned
 
 
 def infer_svg_symbol(category: str, explicit_symbol: Optional[str] = None) -> str:
     """Resolve an item's category (or explicit override) to a canonical SVG symbol key."""
     if explicit_symbol:
-        key = explicit_symbol.strip().lower().replace("-", "_").replace(" ", "_")
+        key = _normalize_token_string(explicit_symbol)
         return CATEGORY_SYMBOL_ALIASES.get(key, key)
-    norm = category.strip().lower().replace("-", "_").replace(" ", "_")
+    norm = _normalize_token_string(category)
     if norm in CATEGORY_SYMBOL_ALIASES:
         return CATEGORY_SYMBOL_ALIASES[norm]
-    # Substring fallback for verbose 3D-FUTURE / ABO taxonomy labels (e.g. "King-size Bed", "Three-Seat / Multi-seat Sofa")
-    for token in (
-        "bathtub",
-        "shower",
-        "toilet",
-        "vanity",
-        "kitchen_sink",
-        "sink",
-        "fridge",
-        "refrigerator",
-        "stove",
-        "cooktop",
-        "counter",
-        "wardrobe",
-        "bookshelf",
-        "bookcase",
-        "shelf",
-        "dresser",
-        "nightstand",
-        "tv_stand",
-        "coffee_table",
-        "dining_table",
-        "console",
-        "desk",
-        "armchair",
-        "chair",
-        "stool",
-        "sofa",
-        "couch",
-        "bed",
-        "rug",
-        "carpet",
-        "plant",
-        "lamp",
-        "chandelier",
-        "pendant",
-        "tv",
-        "table",
-        "mirror",
-    ):
-        if token in norm:
+    # Word-boundary token match prevents substring collisions (e.g. "oven" in "woven")
+    padded = f"_{norm}_"
+    for token in _SYMBOL_MATCH_TOKENS:
+        if f"_{token}_" in padded:
             return CATEGORY_SYMBOL_ALIASES.get(token, token)
     return "generic"
+
+
+def infer_default_allowed_layers(category: str, explicit_symbol: Optional[str] = None) -> Tuple[str, ...]:
+    """Infer sensible default placement layers when a catalogue item omits `allowed_layers`."""
+    norm = _normalize_token_string(category)
+    sym = infer_svg_symbol(category, explicit_symbol)
+    if sym == "rug":
+        return ("rug",)
+    if sym in ("ceiling_light", "ceiling_fan"):
+        return ("ceiling",)
+    if sym in ("mirror", "wall_art", "wall_sconce", "kitchen_upper_cabinet", "range_hood", "towel_rack", "radiator") or norm in ("clock", "curtain"):
+        return ("wall_mounted",)
+    if norm in ("table_lamp", "desk_lamp", "vase", "pillow", "throw_pillow", "candle_holder", "microwave", "coffee_maker", "toaster", "blender"):
+        return ("on_surface",)
+    return ("floor",)
 
 
 @dataclass(frozen=True)
@@ -171,8 +306,12 @@ class CatalogueItem:
     allowed_rooms: Tuple[str, ...] = ()
     allowed_layers: Tuple[str, ...] = ("floor",)
     front_clearance_m: float = 0.0
+    default_z_m: Optional[float] = None
     svg_symbol: str = "generic"
     color: Optional[str] = None
+    styles: Tuple[str, ...] = ()
+    materials: Tuple[str, ...] = ()
+    brand: Optional[str] = None
     asset_ref: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -191,8 +330,16 @@ class CatalogueItem:
             out["allowed_layers"] = list(self.allowed_layers)
         if self.front_clearance_m > 0:
             out["front_clearance_m"] = round(float(self.front_clearance_m), 4)
+        if self.default_z_m is not None:
+            out["default_z_m"] = round(float(self.default_z_m), 4)
         if self.color:
             out["color"] = self.color
+        if self.styles:
+            out["styles"] = list(self.styles)
+        if self.materials:
+            out["materials"] = list(self.materials)
+        if self.brand:
+            out["brand"] = self.brand
         if self.asset_ref:
             out["asset_ref"] = dict(self.asset_ref)
         return out
@@ -272,20 +419,20 @@ def load_catalogue(spec_or_path: Union[str, Path, Dict[str, Any]]) -> FurnitureC
             if not layers:
                 layers = ("floor",)
         else:
-            sym_guess = infer_svg_symbol(category, raw.get("svg_symbol"))
-            if sym_guess == "rug":
-                layers = ("rug",)
-            elif sym_guess == "ceiling_light":
-                layers = ("ceiling",)
-            elif sym_guess == "mirror":
-                layers = ("wall_mounted",)
-            else:
-                layers = ("floor",)
+            layers = infer_default_allowed_layers(category, raw.get("svg_symbol"))
 
         allowed_rooms = tuple(str(r).strip().lower() for r in (raw.get("allowed_rooms") or ()))
         front_clear = max(0.0, float(raw.get("front_clearance_m", 0.0)) * scale)
+        default_z = (
+            max(0.0, float(raw["default_z_m"]) * scale)
+            if raw.get("default_z_m") is not None
+            else None
+        )
         svg_symbol = infer_svg_symbol(category, raw.get("svg_symbol"))
         color = str(raw["color"]).strip() if raw.get("color") else None
+        styles = tuple(str(s).strip().lower() for s in (raw.get("styles") or ()) if str(s).strip())
+        materials = tuple(str(m).strip().lower() for m in (raw.get("materials") or ()) if str(m).strip())
+        brand = str(raw["brand"]).strip() if raw.get("brand") else None
         asset_ref = dict(raw["asset_ref"]) if isinstance(raw.get("asset_ref"), dict) else {}
 
         items_by_id[cid] = CatalogueItem(
@@ -298,8 +445,12 @@ def load_catalogue(spec_or_path: Union[str, Path, Dict[str, Any]]) -> FurnitureC
             allowed_rooms=allowed_rooms,
             allowed_layers=layers,
             front_clearance_m=front_clear,
+            default_z_m=default_z,
             svg_symbol=svg_symbol,
             color=color,
+            styles=styles,
+            materials=materials,
+            brand=brand,
             asset_ref=asset_ref,
         )
 
@@ -311,3 +462,20 @@ def load_catalogue(spec_or_path: Union[str, Path, Dict[str, Any]]) -> FurnitureC
         source_dataset=str(payload.get("source_dataset") or "custom"),
         items_by_id=items_by_id,
     )
+
+
+def load_catalogue_from_db(
+    dsn: str,
+    catalogue_ids: Optional[Iterable[str]] = None,
+) -> FurnitureCatalogue:
+    """Load normalized `CatalogueItem` entries directly from PostgreSQL (lazy DB import)."""
+    from furniture_db.db import fetch_catalogue_items_payload
+
+    payload = fetch_catalogue_items_payload(dsn=dsn, catalogue_ids=catalogue_ids)
+    if not payload.get("items"):
+        return FurnitureCatalogue(
+            schema_version=str(payload.get("schema_version") or "1.0"),
+            source_dataset=str(payload.get("source_dataset") or "postgres"),
+            items_by_id={},
+        )
+    return load_catalogue(payload)

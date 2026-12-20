@@ -77,6 +77,11 @@
             "minimum": 0.0,
             "description": "Recommended free access clearance in front of the piece in meters."
           },
+          "default_z_m": {
+            "type": "number",
+            "minimum": 0.0,
+            "description": "Optional default base mounting elevation above floor in meters (e.g., 1.45 for upper kitchen cabinets, 1.0 for wall TVs)."
+          },
           "svg_symbol": {
             "type": "string",
             "description": "Optional explicit architectural SVG symbol key overriding category inference."
@@ -85,13 +90,47 @@
             "type": "string",
             "description": "Optional hex fill tint override for SVG rendering."
           },
+          "styles": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional normalized interior design style tags (e.g., 'modern', 'mid_century_modern')."
+          },
+          "materials": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional normalized material tags (e.g., 'wood', 'velvet', 'metal')."
+          },
+          "brand": {
+            "type": "string",
+            "description": "Optional manufacturer or brand name."
+          },
           "asset_ref": {
             "type": "object",
-            "description": "Optional 3D asset metadata linking back to 3D-FUTURE / ABO meshes.",
+            "description": "Optional 3D asset metadata linking back to 3D-FUTURE / ABO / custom meshes.",
+            "additionalProperties": true,
             "properties": {
+              "source_dataset": { "type": "string" },
               "source_id": { "type": "string" },
+              "storage_kind": {
+                "type": "string",
+                "enum": ["tar_slice", "file_path", "url"]
+              },
+              "archive_path": { "type": "string" },
               "mesh_path": { "type": "string" },
-              "front_axis": { "type": "string" }
+              "tar_offset": { "type": "integer", "minimum": 0 },
+              "tar_size": { "type": "integer", "minimum": 0 },
+              "up_axis": { "type": "string" },
+              "front_axis": { "type": "string" },
+              "pivot_mode": {
+                "type": "string",
+                "enum": ["floor", "ceiling", "wall"]
+              },
+              "mesh_bbox_offset_m": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": { "type": "number" }
+              }
             }
           }
         }

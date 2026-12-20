@@ -74,6 +74,10 @@ Dataset/
 Papers/
 
 *.zip
+*.tar
 
 # Per-room floorplan representations & LLM furnishing workspace
 room_plans/
+catalogues/
+missing-3d-assets/
+assets/sh3d_glb/

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from room_rep.catalogue import FurnitureCatalogue, load_catalogue
+from room_rep.catalogue import FurnitureCatalogue, load_catalogue, load_catalogue_from_db
 from room_rep.resolver import ResolutionIssue, ResolvedPlacement
 from room_rep.svg_renderer import render_furnished_floorplan_svg
 from room_rep.validator import RoomValidationResult, validate_room_placements
@@ -41,10 +41,37 @@ class AssemblyResult:
     validation_report: Dict[str, Any]
 
 
+def _is_postgres_dsn(val: Any) -> bool:
+    return isinstance(val, str) and (val.startswith("postgresql://") or val.startswith("postgres://"))
+
+
+def _collect_referenced_catalogue_ids(pdir: Path, manifest: Dict[str, Any]) -> List[str]:
+    """Scan all `<room_id>.furniture.json` files to collect unique referenced `catalogue_id`s."""
+    ids: List[str] = []
+    seen: set[str] = set()
+    for rm_entry in manifest.get("rooms") or ():
+        rid = str(rm_entry["room_id"])
+        furn_path = pdir / str(rm_entry.get("furniture_file") or f"{rid}.furniture.json")
+        if not furn_path.exists():
+            continue
+        try:
+            payload = json.loads(furn_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        for pl in (payload.get("placements") or ()) if isinstance(payload, dict) else ():
+            if isinstance(pl, dict):
+                cid = str(pl.get("catalogue_id") or "").strip()
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    ids.append(cid)
+    return ids
+
+
 def assemble_furnished_plan(
     plan_dir: Union[str, Path],
-    catalogue_or_path: Union[str, Path, Dict[str, Any], FurnitureCatalogue],
+    catalogue_or_path: Optional[Union[str, Path, Dict[str, Any], FurnitureCatalogue]] = None,
     config: Optional[AssemblyConfig] = None,
+    catalogue_db: Optional[str] = None,
 ) -> AssemblyResult:
     """Validate per-room `<room_id>.furniture.json` files and assemble `furnished.svg` + `furnished_plan.json`."""
     cfg = config if config is not None else AssemblyConfig()
@@ -59,11 +86,19 @@ def assemble_furnished_plan(
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     plan_id = str(manifest.get("plan_id") or pdir.name)
 
-    catalogue = (
-        catalogue_or_path
-        if isinstance(catalogue_or_path, FurnitureCatalogue)
-        else load_catalogue(catalogue_or_path)
-    )
+    db_dsn = catalogue_db
+    if db_dsn is None and _is_postgres_dsn(catalogue_or_path):
+        db_dsn = str(catalogue_or_path)
+
+    if db_dsn is not None:
+        ref_ids = _collect_referenced_catalogue_ids(pdir, manifest)
+        catalogue = load_catalogue_from_db(db_dsn, catalogue_ids=ref_ids)
+    elif catalogue_or_path is None:
+        raise ValueError("Provide either 'catalogue_or_path' (JSON/dict/FurnitureCatalogue) or 'catalogue_db' (PostgreSQL DSN).")
+    elif isinstance(catalogue_or_path, FurnitureCatalogue):
+        catalogue = catalogue_or_path
+    else:
+        catalogue = load_catalogue(catalogue_or_path)
 
     placements_by_room: Dict[str, List[ResolvedPlacement]] = {}
     validation_by_room: Dict[str, RoomValidationResult] = {}
