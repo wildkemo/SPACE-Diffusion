@@ -1,7 +1,8 @@
 """Floorplan-to-per-room extraction orchestrator.
 
-Writes `plan_manifest.json`, read-only `<room_id>.json` files for every room,
-and optional per-room `<room_id>.svg` reference diagrams into `<output_root>/<plan_id>/`.
+Writes `plan_manifest.json`, `README.md` (LLM furnishing instructions), read-only
+`<room_id>.json` files for every room, and optional per-room `<room_id>.svg` reference
+diagrams into `<output_root>/<plan_id>/`.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from room_rep.geometry import ExtractedPlanGeometry, GeometryConfig, synthesize_floorplan_geometry
 from room_rep.loader import is_floorplan_json_payload, load_floorplan
+from room_rep.readme import render_plan_readme
 
 DEFAULT_OUTPUT_ROOT = Path(__file__).resolve().parents[3] / "room_plans"
 
@@ -32,6 +34,7 @@ class ExtractionConfig:
     scale_factor: float = 1.0
     render_room_svgs: bool = False
     room_svg_px_per_m: float = 90.0
+    write_readme: bool = True
 
 
 @dataclass
@@ -41,6 +44,7 @@ class ExtractionResult:
     plan_id: str
     plan_dir: Path
     manifest_path: Path
+    readme_path: Optional[Path] = None
     room_files: Dict[str, Path] = field(default_factory=dict)
     room_svg_files: Dict[str, Path] = field(default_factory=dict)
     geometry: Optional[ExtractedPlanGeometry] = None
@@ -98,10 +102,23 @@ def extract_floorplan_rooms(
             svg_path.write_text(svg_str, encoding="utf-8")
             room_svg_files[rid] = svg_path
 
+    readme_path: Optional[Path] = None
+    if cfg.write_readme:
+        readme_path = out_dir / "README.md"
+        readme_path.write_text(
+            render_plan_readme(
+                extracted,
+                render_room_svgs=cfg.render_room_svgs,
+                plan_dir=out_dir,
+            ),
+            encoding="utf-8",
+        )
+
     return ExtractionResult(
         plan_id=extracted.plan_id,
         plan_dir=out_dir,
         manifest_path=manifest_path,
+        readme_path=readme_path,
         room_files=room_files,
         room_svg_files=room_svg_files,
         geometry=extracted,

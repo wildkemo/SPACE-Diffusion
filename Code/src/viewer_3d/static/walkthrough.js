@@ -115,13 +115,52 @@ export function buildWalkColliders(sceneData) {
 }
 
 /**
- * Iterative circle-vs-capsule projection returning resolved [x, y] with smooth wall-sliding.
+ * Iterative circle-vs-capsule (walls/railings) + circle-vs-OBB (solid floor furniture)
+ * projection returning resolved [x, y] with smooth sliding.
  */
-export function resolveWalkCollision(px, py, radius, colliders) {
+export function resolveWalkCollision(px, py, radius, colliders, furnitureColliders = []) {
   let x = px;
   let y = py;
+  const furnRadius = Math.max(0.14, radius - 0.02);
   for (let pass = 0; pass < 4; pass++) {
     let pushed = false;
+
+    // 1. Resolve solid floor furniture OBBs FIRST so walls/railings always win as the final hard boundary
+    for (let i = 0; i < furnitureColliders.length; i++) {
+      const obb = furnitureColliders[i];
+      const dx = x - obb.cx;
+      const dy = y - obb.cy;
+      const lx = dx * obb.rx + dy * obb.ry;
+      const ly = dx * obb.fx + dy * obb.fy;
+      const qx = Math.max(-obb.hw, Math.min(obb.hw, lx));
+      const qy = Math.max(-obb.hd, Math.min(obb.hd, ly));
+      const ex = lx - qx;
+      const ey = ly - qy;
+      const distSq = ex * ex + ey * ey;
+      if (distSq < furnRadius * furnRadius) {
+        let plx = 0;
+        let ply = 0;
+        if (distSq > 1e-9) {
+          const dist = Math.sqrt(distSq);
+          const push = furnRadius - dist;
+          plx = (ex / dist) * push;
+          ply = (ey / dist) * push;
+        } else {
+          const penX = obb.hw - Math.abs(lx);
+          const penY = obb.hd - Math.abs(ly);
+          if (penX < penY) {
+            plx = (lx >= 0 ? 1 : -1) * (penX + furnRadius);
+          } else {
+            ply = (ly >= 0 ? 1 : -1) * (penY + furnRadius);
+          }
+        }
+        x += plx * obb.rx + ply * obb.fx;
+        y += plx * obb.ry + ply * obb.fy;
+        pushed = true;
+      }
+    }
+
+    // 2. Resolve solid wall & balcony railing capsules SECOND (authoritative outer boundary)
     for (let i = 0; i < colliders.length; i++) {
       const c = colliders[i];
       const abx = c.bx - c.ax;
@@ -146,7 +185,6 @@ export function resolveWalkCollision(px, py, radius, colliders) {
           x += dx * push;
           y += dy * push;
         } else {
-          // Rare exact centerline hit: push along segment perpendicular
           const invL = abLenSq > 1e-9 ? 1 / Math.sqrt(abLenSq) : 1;
           x += -aby * invL * minDist;
           y += abx * invL * minDist;
@@ -154,6 +192,7 @@ export function resolveWalkCollision(px, py, radius, colliders) {
         pushed = true;
       }
     }
+
     if (!pushed) break;
   }
   return [x, y];
@@ -179,6 +218,7 @@ export class WalkthroughController {
     this.sceneData = null;
     this.openingGroups = new Map();
     this.colliders = [];
+    this.furnitureColliders = [];
 
     this.posX = 0;
     this.posY = 0; // floorplan Y (maps to Three.js -Z)
@@ -224,6 +264,10 @@ export class WalkthroughController {
     return isPassableWalkDoor(sp, Boolean(wall?.is_external ?? sp.is_external), balcIds);
   }
 
+  setFurnitureColliders(obbs) {
+    this.furnitureColliders = Array.isArray(obbs) ? obbs : [];
+  }
+
   attachScene(sceneData, openingGroups, { resetPosition = false } = {}) {
     this.sceneData = sceneData;
     this.openingGroups = openingGroups || new Map();
@@ -267,7 +311,13 @@ export class WalkthroughController {
     this.pitch = -0.04; // Slight natural downward gaze
     this.velX = 0;
     this.velY = 0;
-    const resolved = resolveWalkCollision(this.posX, this.posY, COLLISION_RADIUS_M, this.colliders);
+    const resolved = resolveWalkCollision(
+      this.posX,
+      this.posY,
+      COLLISION_RADIUS_M,
+      this.colliders,
+      this.furnitureColliders
+    );
     this.posX = resolved[0];
     this.posY = resolved[1];
     this._syncCamera();
@@ -503,7 +553,13 @@ export class WalkthroughController {
     if (Math.hypot(this.velX, this.velY) > 1e-4) {
       const nextX = this.posX + this.velX * dt;
       const nextY = this.posY + this.velY * dt;
-      const resolved = resolveWalkCollision(nextX, nextY, COLLISION_RADIUS_M, this.colliders);
+      const resolved = resolveWalkCollision(
+        nextX,
+        nextY,
+        COLLISION_RADIUS_M,
+        this.colliders,
+        this.furnitureColliders
+      );
       if (Math.abs(resolved[0] - this.posX) > 1e-5 || Math.abs(resolved[1] - this.posY) > 1e-5) {
         moved = true;
       }

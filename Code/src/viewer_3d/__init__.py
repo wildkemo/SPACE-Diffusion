@@ -18,6 +18,12 @@ from viewer_3d.editor import (
     toggle_wall_open_plan,
     update_room_type,
 )
+from viewer_3d.furniture import (
+    discover_furnished_plan_path,
+    furnished_plan_to_raw_floorplan,
+    is_furnished_plan_payload,
+    optimize_glb_textures,
+)
 from viewer_3d.geometry import synthesize_viewer_scene
 from viewer_3d.model import (
     CornerSpec,
@@ -52,13 +58,17 @@ __all__ = [
     "add_opening",
     "create_server",
     "delete_opening",
+    "discover_furnished_plan_path",
     "flip_opening",
+    "furnished_plan_to_raw_floorplan",
     "is_floorplan_json_payload",
+    "is_furnished_plan_payload",
     "list_floorplan_files",
     "load_raw_plan",
     "move_corner",
     "move_opening",
     "move_wall",
+    "optimize_glb_textures",
     "resize_balcony",
     "resize_opening",
     "run_viewer",

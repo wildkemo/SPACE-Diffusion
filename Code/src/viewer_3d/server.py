@@ -6,6 +6,7 @@ import copy
 import gzip
 import hashlib
 import json
+import math
 import mimetypes
 import threading
 import urllib.parse
@@ -27,10 +28,20 @@ from viewer_3d.editor import (
     toggle_wall_open_plan,
     update_room_type,
 )
+from viewer_3d.furniture import (
+    DEFAULT_GLB_CACHE_DIR,
+    compute_world_footprint_corners,
+    discover_furnished_plan_path,
+    furnished_plan_to_raw_floorplan,
+    is_furnished_plan_payload,
+    load_optimized_glb,
+    save_furnished_updates,
+)
 from viewer_3d.model import (
     EditRejectedError,
     ViewerConfig,
     ViewerScene,
+    is_floorplan_json_payload,
     list_floorplan_files,
     load_raw_plan,
     save_raw_plan,
@@ -95,33 +106,109 @@ class EditorSession:
         input_path: Union[str, Path],
         config: Optional[ViewerConfig] = None,
         respect_fixed: bool = False,
+        furnished_path: Optional[Union[str, Path]] = None,
+        furniture_tex_size: int = 512,
+        glb_cache_dir: Optional[Path] = DEFAULT_GLB_CACHE_DIR,
     ) -> None:
         self.config = config or ViewerConfig()
         self.respect_fixed = bool(respect_fixed)
+        self._explicit_furnished_path: Optional[Path] = Path(furnished_path).resolve() if furnished_path else None
+        self.furniture_tex_size: int = int(furniture_tex_size)
+        self.glb_cache_dir: Optional[Path] = glb_cache_dir
         self._lock = threading.Lock()
+        self._asset_locks_guard = threading.Lock()
+        self._asset_locks: Dict[str, threading.Lock] = {}
 
         p = Path(input_path).resolve()
+        self._opened_furnished_directly: bool = False
         if p.is_file():
             self.workspace_dir = p.parent
             self.active_path = p
         elif p.is_dir():
             self.workspace_dir = p
             files = list_floorplan_files(p)
-            if not files:
+            if files:
+                self.active_path = (p / files[0]["name"]).resolve()
+            elif (p / "furnished_plan.json").is_file():
+                self.active_path = (p / "furnished_plan.json").resolve()
+            else:
                 raise FileNotFoundError(f"No recognized floorplan JSON files found in {p}")
-            self.active_path = (p / files[0]["name"]).resolve()
         else:
             raise FileNotFoundError(f"Input path does not exist: {input_path}")
 
-        self._disk_plan: Dict[str, Any] = load_raw_plan(self.active_path)
+        self._furniture_path: Optional[Path] = None
+        self._furniture_plan_meta: Optional[Dict[str, Any]] = None
+        self._furniture_disk: List[Dict[str, Any]] = []
+        self._furniture_current: List[Dict[str, Any]] = []
+        self._furniture_assets: Dict[str, Dict[str, Any]] = {}
+
+        self._disk_plan = self._load_active_plan_and_furniture(self.active_path, use_explicit_furnished=True)
         self._current_plan: Dict[str, Any] = copy.deepcopy(self._disk_plan)
-        self._undo_stack: List[Dict[str, Any]] = []
-        self._redo_stack: List[Dict[str, Any]] = []
+        self._undo_stack: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
+        self._redo_stack: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
         self._dirty: bool = False
         self._plan_revision: int = 0
         self._cached_scene_key: Optional[Tuple[int, bool]] = None
         self._cached_scene: Optional[ViewerScene] = None
         self._cached_scene_dict: Optional[Dict[str, Any]] = None
+
+    def _load_active_plan_and_furniture(
+        self,
+        target_path: Path,
+        *,
+        use_explicit_furnished: bool,
+    ) -> Dict[str, Any]:
+        """Load either a raw VectorFloorplan JSON (with auto-discovered furniture) or a `furnished_plan.json` directly."""
+        payload = json.loads(target_path.read_text(encoding="utf-8"))
+        self._opened_furnished_directly = False
+        self._furniture_path = None
+        self._furniture_plan_meta = None
+        self._furniture_disk = []
+        self._furniture_current = []
+        self._furniture_assets = {}
+
+        if is_furnished_plan_payload(payload) and not is_floorplan_json_payload(payload):
+            self._opened_furnished_directly = True
+            raw_plan = furnished_plan_to_raw_floorplan(payload)
+            self._set_loaded_furniture(target_path, payload)
+            return raw_plan
+
+        if not is_floorplan_json_payload(payload):
+            raise ValueError(f"File {target_path.name!r} is not a recognized VectorFloorplan or furnished_plan JSON.")
+
+        plan_id = str(payload.get("plan_id") or target_path.stem)
+        fp_path = discover_furnished_plan_path(
+            target_path,
+            plan_id,
+            explicit_path=self._explicit_furnished_path if use_explicit_furnished else None,
+        )
+        if fp_path is not None and fp_path.is_file():
+            try:
+                fp_payload = json.loads(fp_path.read_text(encoding="utf-8"))
+                if is_furnished_plan_payload(fp_payload):
+                    self._set_loaded_furniture(fp_path, fp_payload)
+            except Exception:
+                pass
+        return payload
+
+    def _set_loaded_furniture(self, fp_path: Path, fp_payload: Dict[str, Any]) -> None:
+        self._furniture_path = fp_path
+        self._furniture_plan_meta = fp_payload
+        items = [copy.deepcopy(it) for it in (fp_payload.get("furniture") or ()) if isinstance(it, dict)]
+        self._furniture_disk = copy.deepcopy(items)
+        self._furniture_current = items
+        assets: Dict[str, Dict[str, Any]] = {}
+        for it in items:
+            cid = str(it.get("catalogue_id") or "").strip()
+            ar = it.get("asset_ref")
+            if cid and isinstance(ar, dict) and cid not in assets:
+                assets[cid] = copy.deepcopy(ar)
+        self._furniture_assets = assets
+
+    def _sync_dirty_flag(self) -> None:
+        self._dirty = (self._current_plan != self._disk_plan) or (
+            self._furniture_current != self._furniture_disk
+        )
 
     def _resolve_safe_filename(self, filename: str, allow_new: bool = False) -> Path:
         name = str(filename or "").strip()
@@ -169,18 +256,32 @@ class EditorSession:
             "file": self.active_path.name,
             "file_path": str(self.active_path),
             "dirty": bool(self._dirty),
+            "furniture_dirty": bool(self._furniture_current != self._furniture_disk),
+            "opened_furnished_directly": bool(self._opened_furnished_directly),
+            "furnished_plan_path": str(self._furniture_path) if self._furniture_path else None,
             "can_undo": len(self._undo_stack) > 0,
             "can_redo": len(self._redo_stack) > 0,
             "respect_fixed": bool(self.respect_fixed),
             "scene": scene_dict,
+            "furniture": self._furniture_current,
         }
 
     def list_files(self) -> Dict[str, Any]:
         with self._lock:
+            files = list_floorplan_files(self.workspace_dir)
+            if self._opened_furnished_directly and not any(f["name"] == self.active_path.name for f in files):
+                files = [
+                    {
+                        "name": self.active_path.name,
+                        "plan_id": str(self._current_plan.get("plan_id") or self.active_path.stem),
+                        "num_rooms": len(self._current_plan.get("rooms", [])),
+                        "num_openings": len(self._current_plan.get("openings", [])),
+                    }
+                ] + files
             return {
                 "workspace_dir": str(self.workspace_dir),
                 "active_file": self.active_path.name,
-                "files": list_floorplan_files(self.workspace_dir),
+                "files": files,
             }
 
     def get_plan(
@@ -194,7 +295,7 @@ class EditorSession:
             if filename:
                 target = self._resolve_safe_filename(filename, allow_new=False)
                 if target != self.active_path:
-                    self._disk_plan = load_raw_plan(target)
+                    self._disk_plan = self._load_active_plan_and_furniture(target, use_explicit_furnished=False)
                     self._current_plan = copy.deepcopy(self._disk_plan)
                     self.active_path = target
                     self._undo_stack.clear()
@@ -204,7 +305,7 @@ class EditorSession:
             return self._build_state_payload()
 
     def _push_undo(self) -> None:
-        self._undo_stack.append(copy.deepcopy(self._current_plan))
+        self._undo_stack.append((copy.deepcopy(self._current_plan), copy.deepcopy(self._furniture_current)))
         if len(self._undo_stack) > MAX_UNDO_DEPTH:
             self._undo_stack.pop(0)
         self._redo_stack.clear()
@@ -218,12 +319,195 @@ class EditorSession:
         if updated != self._current_plan:
             self._push_undo()
             self._current_plan = updated
-            self._dirty = self._current_plan != self._disk_plan
+            self._sync_dirty_flag()
             self._invalidate_scene_cache()
         payload = self._build_state_payload(precomputed_scene=precomputed_scene)
         if extra:
             payload.update(extra)
         return payload
+
+    def _find_furniture_index(self, room_id: str, instance_id: str) -> int:
+        rid = str(room_id or "").strip()
+        iid = str(instance_id or "").strip()
+        for idx, item in enumerate(self._furniture_current):
+            if str(item.get("room_id") or "") == rid and str(item.get("instance_id") or "") == iid:
+                return idx
+        raise EditRejectedError(f"Furniture item {rid}:{iid} not found.")
+
+    def _room_world_origin(self, room_id: str) -> Tuple[float, float]:
+        if self._furniture_plan_meta:
+            for rm in self._furniture_plan_meta.get("rooms") or ():
+                if isinstance(rm, dict) and str(rm.get("room_id") or "") == room_id:
+                    wo = rm.get("world_origin")
+                    if isinstance(wo, list) and len(wo) >= 2:
+                        return float(wo[0]), float(wo[1])
+        return 0.0, 0.0
+
+    def _collect_surface_descendant_indices(
+        self,
+        items: List[Dict[str, Any]],
+        room_id: str,
+        parent_instance_id: str,
+    ) -> List[int]:
+        """Return indices of all transitive `on_surface` descendants of `(room_id, parent_instance_id)`."""
+        descendants: List[int] = []
+        visited_ids: set[str] = {parent_instance_id}
+        frontier: List[str] = [parent_instance_id]
+        while frontier:
+            cur_parent = frontier.pop(0)
+            for idx, candidate in enumerate(items):
+                if str(candidate.get("room_id") or "") != room_id:
+                    continue
+                if str(candidate.get("on_instance_id") or "") != cur_parent:
+                    continue
+                cid = str(candidate.get("instance_id") or "")
+                if not cid or cid in visited_ids:
+                    continue
+                visited_ids.add(cid)
+                descendants.append(idx)
+                frontier.append(cid)
+        return descendants
+
+    def apply_move_furniture(
+        self,
+        room_id: str,
+        instance_id: str,
+        world_x: float,
+        world_y: float,
+        z_m: Optional[float] = None,
+        rotation_deg: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            idx = self._find_furniture_index(room_id, instance_id)
+            updated_list = copy.deepcopy(self._furniture_current)
+            item = updated_list[idx]
+            prev_pos = item.get("world_position_m") or [0.0, 0.0, 0.0]
+            orig_x = float(prev_pos[0])
+            orig_y = float(prev_pos[1])
+            orig_z = float(prev_pos[2])
+            orig_rot = float(item.get("rotation_deg", 0.0))
+
+            new_x = round(float(world_x), 4)
+            new_y = round(float(world_y), 4)
+            new_z = round(max(0.0, float(z_m)), 4) if z_m is not None else orig_z
+            new_rot = round(float(rotation_deg) % 360.0, 2) if rotation_deg is not None else orig_rot
+
+            rid_str = str(item.get("room_id") or "")
+            wx0, wy0 = self._room_world_origin(rid_str)
+            item["world_position_m"] = [new_x, new_y, new_z]
+            item["local_center_m"] = [round(new_x - wx0, 4), round(new_y - wy0, 4)]
+            item["rotation_deg"] = new_rot
+            item["placement_mode"] = "free"
+            item.pop("wall_id", None)
+
+            dims = item.get("dimensions_m") or {}
+            w_m = float(dims.get("width", 0.5))
+            d_m = float(dims.get("depth", 0.5))
+            item["world_footprint"] = compute_world_footprint_corners(new_x, new_y, w_m, d_m, new_rot)
+
+            # Cascade translation & orbital rotation around parent XY to all transitive `on_surface` children
+            dx = new_x - orig_x
+            dy = new_y - orig_y
+            dz = new_z - orig_z
+            drot = new_rot - orig_rot
+            rad = math.radians(drot)
+            cos_r = math.cos(rad)
+            sin_r = math.sin(rad)
+
+            desc_indices = self._collect_surface_descendant_indices(updated_list, rid_str, str(instance_id))
+            for d_idx in desc_indices:
+                child = updated_list[d_idx]
+                cpos = child.get("world_position_m") or [orig_x, orig_y, orig_z]
+                ox = float(cpos[0]) - orig_x
+                oy = float(cpos[1]) - orig_y
+                # Compass +drot is clockwise in floorplan (x, y)
+                rx = ox * cos_r + oy * sin_r
+                ry = -ox * sin_r + oy * cos_r
+                cx = round(new_x + rx, 4)
+                cy = round(new_y + ry, 4)
+                cz = round(max(0.0, float(cpos[2]) + dz), 4)
+                crot = round((float(child.get("rotation_deg", 0.0)) + drot) % 360.0, 2)
+
+                child["world_position_m"] = [cx, cy, cz]
+                child["local_center_m"] = [round(cx - wx0, 4), round(cy - wy0, 4)]
+                child["rotation_deg"] = crot
+                child["placement_mode"] = "free"
+                child.pop("wall_id", None)
+                cdims = child.get("dimensions_m") or {}
+                child["world_footprint"] = compute_world_footprint_corners(
+                    cx, cy, float(cdims.get("width", 0.3)), float(cdims.get("depth", 0.3)), crot
+                )
+
+            if updated_list != self._furniture_current:
+                self._push_undo()
+                self._furniture_current = updated_list
+                self._sync_dirty_flag()
+            return self._build_state_payload()
+
+    def apply_rotate_furniture(
+        self,
+        room_id: str,
+        instance_id: str,
+        rotation_deg: float,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            idx = self._find_furniture_index(room_id, instance_id)
+            item = self._furniture_current[idx]
+            wpos = item.get("world_position_m") or [0.0, 0.0, 0.0]
+        return self.apply_move_furniture(
+            room_id=room_id,
+            instance_id=instance_id,
+            world_x=float(wpos[0]),
+            world_y=float(wpos[1]),
+            z_m=float(wpos[2]),
+            rotation_deg=float(rotation_deg),
+        )
+
+    def apply_delete_furniture(
+        self,
+        room_id: str,
+        instance_id: str,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            idx = self._find_furniture_index(room_id, instance_id)
+            updated_list = copy.deepcopy(self._furniture_current)
+            deleted = updated_list.pop(idx)
+            del_room = str(deleted.get("room_id") or "")
+            del_iid = str(deleted.get("instance_id") or "")
+            # Detach direct `on_surface` children so saved room JSON never has dangling `on_instance_id`
+            for child in updated_list:
+                if str(child.get("room_id") or "") == del_room and str(child.get("on_instance_id") or "") == del_iid:
+                    child.pop("on_instance_id", None)
+            self._push_undo()
+            self._furniture_current = updated_list
+            self._sync_dirty_flag()
+            return self._build_state_payload()
+
+    def get_furniture_asset_glb(self, catalogue_id: str) -> Tuple[bytes, str]:
+        """Return `(optimized_glb_bytes, etag)` for a referenced `catalogue_id` (thread-safe, O(1) tar read)."""
+        cid = str(catalogue_id or "").strip()
+        with self._lock:
+            asset_ref = copy.deepcopy(self._furniture_assets.get(cid))
+            base_dir = self._furniture_path.parent if self._furniture_path else self.workspace_dir
+            max_tex = self.furniture_tex_size
+            cache_dir = self.glb_cache_dir
+        if asset_ref is None:
+            raise FileNotFoundError(f"Unknown furniture asset catalogue_id: {cid!r}")
+
+        with self._asset_locks_guard:
+            alock = self._asset_locks.get(cid)
+            if alock is None:
+                alock = threading.Lock()
+                self._asset_locks[cid] = alock
+
+        with alock:
+            return load_optimized_glb(
+                cid,
+                asset_ref,
+                base_dir=base_dir,
+                max_tex_size=max_tex,
+                cache_dir=cache_dir,
+            )
 
     def apply_move_wall(
         self,
@@ -436,39 +720,83 @@ class EditorSession:
         with self._lock:
             if not self._undo_stack:
                 raise EditRejectedError("Nothing to undo.")
-            self._redo_stack.append(copy.deepcopy(self._current_plan))
-            self._current_plan = self._undo_stack.pop()
-            self._dirty = self._current_plan != self._disk_plan
-            self._invalidate_scene_cache()
+            self._redo_stack.append((copy.deepcopy(self._current_plan), copy.deepcopy(self._furniture_current)))
+            prev_plan, prev_furn = self._undo_stack.pop()
+            plan_changed = prev_plan != self._current_plan
+            self._current_plan = prev_plan
+            self._furniture_current = prev_furn
+            self._sync_dirty_flag()
+            if plan_changed:
+                self._invalidate_scene_cache()
             return self._build_state_payload()
 
     def redo(self) -> Dict[str, Any]:
         with self._lock:
             if not self._redo_stack:
                 raise EditRejectedError("Nothing to redo.")
-            self._undo_stack.append(copy.deepcopy(self._current_plan))
-            self._current_plan = self._redo_stack.pop()
-            self._dirty = self._current_plan != self._disk_plan
-            self._invalidate_scene_cache()
+            self._undo_stack.append((copy.deepcopy(self._current_plan), copy.deepcopy(self._furniture_current)))
+            next_plan, next_furn = self._redo_stack.pop()
+            plan_changed = next_plan != self._current_plan
+            self._current_plan = next_plan
+            self._furniture_current = next_furn
+            self._sync_dirty_flag()
+            if plan_changed:
+                self._invalidate_scene_cache()
             return self._build_state_payload()
 
     def save(self, filename: Optional[str] = None) -> Dict[str, Any]:
         with self._lock:
+            plan_changed = self._current_plan != self._disk_plan
+            furn_changed = self._furniture_current != self._furniture_disk
+            saved_paths: List[str] = []
+
             if filename:
                 target = self._resolve_safe_filename(filename, allow_new=True)
                 self.active_path = target
+                self._opened_furnished_directly = False
+                save_raw_plan(self._current_plan, target)
+                self._disk_plan = copy.deepcopy(self._current_plan)
+                saved_paths.append(str(target))
+            elif self._opened_furnished_directly:
+                if plan_changed:
+                    raise EditRejectedError(
+                        "Cannot overwrite furnished_plan.json with edited floorplan geometry; use 'Save As' to save the floorplan."
+                    )
             else:
-                target = self.active_path
-            save_raw_plan(self._current_plan, target)
-            self._disk_plan = copy.deepcopy(self._current_plan)
-            self._dirty = False
+                if plan_changed or not furn_changed:
+                    save_raw_plan(self._current_plan, self.active_path)
+                    self._disk_plan = copy.deepcopy(self._current_plan)
+                    saved_paths.append(str(self.active_path))
+
+            if (
+                not filename
+                and furn_changed
+                and self._furniture_path is not None
+                and self._furniture_plan_meta is not None
+            ):
+                written_furn = save_furnished_updates(
+                    self._furniture_path,
+                    self._furniture_plan_meta,
+                    self._furniture_disk,
+                    self._furniture_current,
+                )
+                self._furniture_plan_meta = copy.deepcopy(self._furniture_plan_meta)
+                self._furniture_plan_meta["furniture"] = copy.deepcopy(self._furniture_current)
+                self._furniture_disk = copy.deepcopy(self._furniture_current)
+                saved_paths.extend(str(p) for p in written_furn)
+
+            self._sync_dirty_flag()
             payload = self._build_state_payload()
-            payload["saved_to"] = str(target)
+            payload["saved_to"] = saved_paths[0] if saved_paths else str(self.active_path)
+            payload["saved_files"] = saved_paths
             return payload
 
     def reload(self) -> Dict[str, Any]:
         with self._lock:
-            self._disk_plan = load_raw_plan(self.active_path)
+            self._disk_plan = self._load_active_plan_and_furniture(
+                self.active_path,
+                use_explicit_furnished=self._explicit_furnished_path is not None,
+            )
             self._current_plan = copy.deepcopy(self._disk_plan)
             self._undo_stack.clear()
             self._redo_stack.clear()
@@ -585,6 +913,27 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
                 rf_raw = qs.get("respect_fixed", [None])[0]
                 rf = None if rf_raw is None else (rf_raw.lower() in ("1", "true", "yes"))
                 self._send_json(HTTPStatus.OK, self.server.session.get_plan(filename=file_param, respect_fixed=rf))
+                return
+            if path.startswith("/api/furniture-asset/"):
+                cid = urllib.parse.unquote(path[len("/api/furniture-asset/") :])
+                glb_bytes, etag = self.server.session.get_furniture_asset_glb(cid)
+                inm = str(self.headers.get("If-None-Match", "") or "").strip()
+                if inm and (inm == etag or etag in [tok.strip() for tok in inm.split(",")]):
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.end_headers()
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "model/gltf-binary")
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(glb_bytes)))
+                self.end_headers()
+                try:
+                    self.wfile.write(glb_bytes)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
         except PathSecurityError as exc:
@@ -730,6 +1079,44 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, res)
                 return
 
+            if path == "/api/furniture/move":
+                for k in ("room_id", "instance_id", "world_x", "world_y"):
+                    if k not in body:
+                        raise ValueError(f"Missing required field: {k}")
+                res = sess.apply_move_furniture(
+                    room_id=str(body["room_id"]),
+                    instance_id=str(body["instance_id"]),
+                    world_x=float(body["world_x"]),
+                    world_y=float(body["world_y"]),
+                    z_m=None if body.get("z_m") is None else float(body["z_m"]),
+                    rotation_deg=None if body.get("rotation_deg") is None else float(body["rotation_deg"]),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/furniture/rotate":
+                for k in ("room_id", "instance_id", "rotation_deg"):
+                    if k not in body:
+                        raise ValueError(f"Missing required field: {k}")
+                res = sess.apply_rotate_furniture(
+                    room_id=str(body["room_id"]),
+                    instance_id=str(body["instance_id"]),
+                    rotation_deg=float(body["rotation_deg"]),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/furniture/delete":
+                for k in ("room_id", "instance_id"):
+                    if k not in body:
+                        raise ValueError(f"Missing required field: {k}")
+                res = sess.apply_delete_furniture(
+                    room_id=str(body["room_id"]),
+                    instance_id=str(body["instance_id"]),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
             if path == "/api/plan/undo":
                 self._send_json(HTTPStatus.OK, sess.undo())
                 return
@@ -763,7 +1150,17 @@ def create_server(
     config: Optional[ViewerConfig] = None,
     respect_fixed: bool = False,
     verbose: bool = False,
+    furnished_path: Optional[Union[str, Path]] = None,
+    furniture_tex_size: int = 512,
+    glb_cache_dir: Optional[Path] = DEFAULT_GLB_CACHE_DIR,
 ) -> ViewerHTTPServer:
     """Create and bind a `ViewerHTTPServer` ready to call `.serve_forever()`."""
-    session = EditorSession(input_path=input_path, config=config, respect_fixed=respect_fixed)
+    session = EditorSession(
+        input_path=input_path,
+        config=config,
+        respect_fixed=respect_fixed,
+        furnished_path=furnished_path,
+        furniture_tex_size=furniture_tex_size,
+        glb_cache_dir=glb_cache_dir,
+    )
     return ViewerHTTPServer((host, int(port)), session=session, verbose=verbose)

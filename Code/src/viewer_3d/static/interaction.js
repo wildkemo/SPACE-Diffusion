@@ -92,6 +92,7 @@ export class InteractionController {
     onCommitBalconyResize,
     onCommitOpeningMove,
     onCommitOpeningResize,
+    onCommitFurnitureMove,
     onNotice,
     onVisualDirty,
   }) {
@@ -105,10 +106,12 @@ export class InteractionController {
     this.onCommitBalconyResize = onCommitBalconyResize;
     this.onCommitOpeningMove = onCommitOpeningMove;
     this.onCommitOpeningResize = onCommitOpeningResize;
+    this.onCommitFurnitureMove = onCommitFurnitureMove || (() => {});
     this.onNotice = onNotice;
     this.onVisualDirty = onVisualDirty || (() => {});
 
     this.sceneData = null;
+    this.furnitureManager = null;
     this.wallGroups = new Map();
     this.openingGroups = new Map();
     this.cornerGroups = new Map();
@@ -141,6 +144,9 @@ export class InteractionController {
     this._pickRailings = [];
     this._pickSeams = [];
     this._pickRooms = [];
+    this._pickFurnitureSolid = [];
+    this._pickFurnitureCeiling = [];
+    this._pickFurnitureRugs = [];
     this._cachedRect = null;
     this._pendingMove = null;
     this._moveRafId = null;
@@ -188,6 +194,56 @@ export class InteractionController {
       this._pickSeams.push(sg.userData?.pickTarget || sg);
     }
     this._pickRooms = Array.from(this.roomMeshes.values());
+    this._rebuildFurniturePickLists();
+  }
+
+  _rebuildFurniturePickLists() {
+    this._pickFurnitureSolid = [];
+    this._pickFurnitureCeiling = [];
+    this._pickFurnitureRugs = [];
+    if (!this.furnitureManager || !this.furnitureManager.visible) return;
+    const is2D = this.furnitureManager.cameraMode === '2d';
+    for (const entry of this.furnitureManager.entries.values()) {
+      if (!entry.pickTarget) continue;
+      const layer = String(entry.spec?.placement_layer || 'floor');
+      if (layer === 'rug') {
+        this._pickFurnitureRugs.push(entry.pickTarget);
+      } else if (layer === 'ceiling') {
+        // Exclude hidden ceiling fixtures in 3D dollhouse cutaway; keep deprioritized in 2D
+        if (is2D || entry.mesh3dSlot?.visible) {
+          this._pickFurnitureCeiling.push(entry.pickTarget);
+        }
+      } else {
+        this._pickFurnitureSolid.push(entry.pickTarget);
+      }
+    }
+  }
+
+  refreshFurniturePickLists() {
+    this._rebuildFurniturePickLists();
+    if (this.selected?.kind === 'furniture') {
+      const entry = this.furnitureManager?.entries?.get(this.selected.id);
+      const isHiddenCeiling =
+        entry &&
+        String(entry.spec?.placement_layer || 'floor') === 'ceiling' &&
+        this.furnitureManager?.cameraMode !== '2d' &&
+        !entry.mesh3dSlot?.visible;
+      if (!entry || !this.furnitureManager?.visible || isHiddenCeiling) {
+        this.selected = null;
+        this._refreshHighlights();
+        this._emitSelection();
+      }
+    }
+  }
+
+  attachFurniture(furnitureManager) {
+    this.furnitureManager = furnitureManager || null;
+    this._rebuildFurniturePickLists();
+    if (this.selected?.kind === 'furniture' && !this._refExists(this.selected)) {
+      this.selected = null;
+    }
+    this._refreshHighlights();
+    this._emitSelection();
   }
 
   attachScene(sceneData, built, sceneRoot) {
@@ -235,6 +291,8 @@ export class InteractionController {
         return this.roomMeshes.has(ref.id);
       case 'seam':
         return this.seamGroups.has(ref.id);
+      case 'furniture':
+        return Boolean(this.furnitureManager?.entries?.has(ref.id));
       default:
         return false;
     }
@@ -354,19 +412,73 @@ export class InteractionController {
       }
     }
 
-    // 4. Walls (single wall extrusion mesh per wall)
+    // 4. Compare nearest hit among Walls, Balcony Railings, and Solid Furniture so foreground objects win!
+    let bestHit = null;
+    const consider = (hit, kind, id) => {
+      if (!bestHit || hit.distance < bestHit.distance) {
+        bestHit = { kind, id, point: hit.point, distance: hit.distance };
+      }
+    };
+
     const wallHits = this.raycaster.intersectObjects(this._pickWalls, false);
     for (const h of wallHits) {
       if (h.object?.userData?.kind === 'wall') {
-        return { kind: 'wall', id: h.object.userData.wallId, point: h.point };
+        consider(h, 'wall', h.object.userData.wallId);
+        break;
       }
     }
 
-    // 5. Balcony railings (single flat pick volume per railing)
     const railHits = this.raycaster.intersectObjects(this._pickRailings, false);
     for (const h of railHits) {
       if (h.object?.userData?.kind === 'railing') {
-        return { kind: 'railing', id: h.object.userData.railingId, point: h.point };
+        consider(h, 'railing', h.object.userData.railingId);
+        break;
+      }
+    }
+
+    if (this.furnitureManager?.visible && this._pickFurnitureSolid.length > 0) {
+      const furnHits = this.raycaster.intersectObjects(this._pickFurnitureSolid, false);
+      for (const h of furnHits) {
+        if (h.object?.userData?.kind === 'furniture') {
+          consider(h, 'furniture', h.object.userData.furnitureKey);
+          break;
+        }
+      }
+    }
+
+    // In 3D mode (when Roof is ON), ceiling fixtures compete fairly by camera distance
+    const is2DMode = this.furnitureManager?.cameraMode === '2d';
+    if (!is2DMode && this.furnitureManager?.visible && this._pickFurnitureCeiling.length > 0) {
+      const ceilHits = this.raycaster.intersectObjects(this._pickFurnitureCeiling, false);
+      for (const h of ceilHits) {
+        if (h.object?.userData?.kind === 'furniture') {
+          consider(h, 'furniture', h.object.userData.furnitureKey);
+          break;
+        }
+      }
+    }
+
+    if (bestHit) {
+      return { kind: bestHit.kind, id: bestHit.id, point: bestHit.point };
+    }
+
+    // 5a. In 2D Top-Down mode, check ceiling fixtures AFTER floor/surface furniture so tables/beds underneath win clicks
+    if (is2DMode && this.furnitureManager?.visible && this._pickFurnitureCeiling.length > 0) {
+      const ceilHits = this.raycaster.intersectObjects(this._pickFurnitureCeiling, false);
+      for (const h of ceilHits) {
+        if (h.object?.userData?.kind === 'furniture') {
+          return { kind: 'furniture', id: h.object.userData.furnitureKey, point: h.point };
+        }
+      }
+    }
+
+    // 5b. Rugs (checked after solid furniture/walls so items resting on rugs always pick first)
+    if (this.furnitureManager?.visible && this._pickFurnitureRugs.length > 0) {
+      const rugHits = this.raycaster.intersectObjects(this._pickFurnitureRugs, false);
+      for (const h of rugHits) {
+        if (h.object?.userData?.kind === 'furniture') {
+          return { kind: 'furniture', id: h.object.userData.furnitureKey, point: h.point };
+        }
       }
     }
 
@@ -412,6 +524,8 @@ export class InteractionController {
         return this.roomMeshes.get(ref.id)?.userData?.spec || null;
       case 'seam':
         return this.seamGroups.get(ref.id)?.userData?.spec || null;
+      case 'furniture':
+        return this.furnitureManager?.entries?.get(ref.id)?.spec || null;
       default:
         return null;
     }
@@ -565,6 +679,14 @@ export class InteractionController {
         this._setEmissiveList([rm], COLOR_ZERO, 0.0);
       }
     }
+
+    // Furniture outlines
+    if (this.furnitureManager) {
+      const selKey = this.selected?.kind === 'furniture' ? this.selected.id : null;
+      const hovKey = this.hovered?.kind === 'furniture' ? this.hovered.id : null;
+      this.furnitureManager.setHighlightState(selKey, hovKey);
+    }
+
     this.onVisualDirty(false);
   }
 
@@ -804,6 +926,12 @@ export class InteractionController {
         og.position.copy(d.origPos);
         og.scale.x = 1;
       }
+    } else if (d.kind === 'furniture') {
+      const fg = this.furnitureManager?.furnitureGroups?.get(d.id);
+      if (fg) fg.position.copy(d.origPos);
+      for (const ch of d.surfaceChildren || []) {
+        ch.group.position.copy(ch.origPos);
+      }
     }
   }
 
@@ -991,6 +1119,47 @@ export class InteractionController {
         startFp: threeToFp(startPt),
         origPos: rg.position.clone(),
         currentDelta: 0,
+        moved: false,
+      };
+      const ctrl = this.getControls();
+      if (ctrl) ctrl.enabled = false;
+      this.domElement.style.cursor = 'grabbing';
+    } else if (hit.kind === 'furniture') {
+      const entry = this.furnitureManager?.entries?.get(hit.id);
+      if (!entry) return;
+      const wpos = spec.world_position_m || [0, 0, 0];
+      const planeY = Math.max(0.02, entry.group.position.y + 0.15);
+      const startPt = this._rayOnPlane(ev, planeY);
+      if (!startPt) return;
+
+      // Collect transitive `on_surface` descendants in the same room so lamps/vases ride along during drag
+      const surfaceChildren = [];
+      const visited = new Set([spec.instance_id]);
+      const frontier = [spec.instance_id];
+      while (frontier.length > 0) {
+        const curParent = frontier.shift();
+        for (const cand of this.furnitureManager.entries.values()) {
+          const cs = cand.spec;
+          if (!cs || cs.room_id !== spec.room_id) continue;
+          if (cs.on_instance_id !== curParent || visited.has(cs.instance_id)) continue;
+          visited.add(cs.instance_id);
+          surfaceChildren.push({ group: cand.group, origPos: cand.group.position.clone() });
+          frontier.push(cs.instance_id);
+        }
+      }
+
+      this.drag = {
+        kind: 'furniture',
+        id: hit.id,
+        spec,
+        planeY,
+        startFp: threeToFp(startPt),
+        origPos: entry.group.position.clone(),
+        surfaceChildren,
+        origWorldX: Number(wpos[0]),
+        origWorldY: Number(wpos[1]),
+        newWorldX: Number(wpos[0]),
+        newWorldY: Number(wpos[1]),
         moved: false,
       };
       const ctrl = this.getControls();
@@ -1462,6 +1631,49 @@ export class InteractionController {
         this._updateOpeningDrag(fpPt, bypassSnap);
       } else if (this.drag.kind === 'opening-resize') {
         this._updateOpeningResizeDrag(fpPt, bypassSnap);
+      } else if (this.drag.kind === 'furniture') {
+        const d = this.drag;
+        const rawDx = fpPt.x - d.startFp.x;
+        const rawDy = fpPt.y - d.startFp.y;
+        const newX = this.snapEnabled && !bypassSnap ? snapGrid(d.origWorldX + rawDx, true) : d.origWorldX + rawDx;
+        const newY = this.snapEnabled && !bypassSnap ? snapGrid(d.origWorldY + rawDy, true) : d.origWorldY + rawDy;
+
+        const fg = this.furnitureManager?.furnitureGroups?.get(d.id);
+        if (fg) {
+          fg.position.set(newX, d.origPos.y, -newY);
+        }
+
+        const dx = newX - d.origWorldX;
+        const dy = newY - d.origWorldY;
+        for (const ch of d.surfaceChildren || []) {
+          ch.group.position.set(ch.origPos.x + dx, ch.origPos.y, ch.origPos.z - dy);
+        }
+        const h = Number(d.spec.dimensions_m?.height || 0.8);
+        const zBase = d.origPos.y;
+        this._clearGroup(this.dynamicGuideGroup);
+        if (Math.hypot(dx, dy) > 0.004) {
+          this._addFloatingBadge(
+            `${dx >= 0 ? '+' : ''}${dx.toFixed(2)}, ${dy >= 0 ? '+' : ''}${dy.toFixed(2)}m`,
+            newX,
+            newY,
+            zBase + h + 0.25,
+            { borderColor: bypassSnap ? '#f59e0b' : '#4f8cff' }
+          );
+        }
+
+        d.newWorldX = newX;
+        d.newWorldY = newY;
+        d.moved = Math.hypot(dx, dy) > 0.004;
+        this.onDragPreview({
+          kind: 'furniture',
+          id: d.id,
+          spec: d.spec,
+          dx,
+          dy,
+          worldX: newX,
+          worldY: newY,
+          snapLabel: bypassSnap ? 'Free' : this.snapEnabled ? '5cm Grid' : null,
+        });
       }
       return;
     }
@@ -1542,6 +1754,13 @@ export class InteractionController {
       this.onCommitOpeningMove(finished.id, finished.targetWallId, finished.targetOffset);
     } else if (finished.kind === 'opening-resize') {
       this.onCommitOpeningResize(finished.id, finished.newWidth, finished.anchor);
+    } else if (finished.kind === 'furniture') {
+      this.onCommitFurnitureMove(
+        finished.spec.room_id,
+        finished.spec.instance_id,
+        finished.newWorldX,
+        finished.newWorldY
+      );
     }
   }
 }

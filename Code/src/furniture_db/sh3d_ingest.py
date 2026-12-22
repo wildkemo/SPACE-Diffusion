@@ -321,6 +321,7 @@ def _infer_sh3d_pivot_and_layers(
     category: str,
     elevation_m: float,
     name: str,
+    height_m: float = 0.0,
 ) -> Tuple[str, Tuple[str, ...], Optional[float]]:
     """Determine ABO-aligned `pivot_mode`, `allowed_layers`, and optional `default_z_m`."""
     nm_low = name.lower()
@@ -334,6 +335,10 @@ def _infer_sh3d_pivot_and_layers(
         if elevation_m >= 0.30 or "wall" in nm_low:
             return "wall", ("wall_mounted",), round(elevation_m if elevation_m > 0.01 else 1.00, 3)
         return "floor", ("on_surface", "wall_mounted"), None
+
+    if category == "bathroom_sink" and 0.0 < height_m < 0.65 and elevation_m < 0.05:
+        # Short washbasin bowls without a pedestal/cabinet are wall-hung or countertop-mounted (0.85 m rim)
+        return "wall", ("wall_mounted", "on_surface"), round(max(0.35, 0.85 - height_m), 3)
 
     if category in ("toilet", "bathroom_sink", "vanity", "urinal", "radiator", "water_heater"):
         if elevation_m >= 0.05 or "hanged" in nm_low or "wall" in nm_low:
@@ -455,6 +460,7 @@ def collect_sh3d_records(
                         category=category,
                         elevation_m=elev_m,
                         name=name,
+                        height_m=height_m,
                     )
                     # Special check: flat cooktops (< 0.12 m tall) rest on_surface
                     if category == "stove" and height_m <= 0.12:

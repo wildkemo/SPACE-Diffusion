@@ -167,6 +167,39 @@ def resolve_wall_anchor(
     return (float(center[0]), float(center[1])), float(rot_deg)
 
 
+_BED_SYMBOLS = frozenset({"bed"})
+_SEATING_SYMBOLS = frozenset({"sofa", "armchair", "chair"})
+_SINK_CATEGORIES = frozenset({"bathroom_sink", "kitchen_sink", "sink", "washbasin"})
+
+
+def _resting_surface_height_m(parent_item: CatalogueItem) -> float:
+    """Return realistic top resting surface elevation for `on_surface` items placed on `parent_item`.
+
+    Avoids placing pillows at the top of a tall bed headboard (~1.3 m) or sofa backrest (~0.98 m),
+    or placing vanity decor at the top of a faucet spout (~1.01 m).
+    """
+    h = float(parent_item.height_m)
+    sym = str(parent_item.svg_symbol or "").lower()
+    cat = str(parent_item.category or "").lower()
+    if sym in _BED_SYMBOLS and h > 0.65:
+        return 0.50
+    if sym in _SEATING_SYMBOLS and h > 0.60:
+        return 0.44
+    if (sym == "bathroom_sink" or cat == "vanity") and 0.86 < h < 1.25:
+        return 0.83
+    return h
+
+
+def _default_floor_z_m(item: CatalogueItem) -> float:
+    """Return default floor/mounting elevation, lifting basin-only sinks (h < 0.65 m) to standard 0.85 m rim."""
+    if item.default_z_m is not None:
+        return float(item.default_z_m)
+    cat = str(item.category or "").lower()
+    if cat in _SINK_CATEGORIES and 0.05 < float(item.height_m) < 0.65:
+        return round(max(0.0, 0.85 - float(item.height_m)), 4)
+    return 0.0
+
+
 def resolve_room_placements(
     room_payload: Dict[str, Any],
     furniture_payload: Dict[str, Any],
@@ -282,8 +315,10 @@ def resolve_room_placements(
 
         layer = rec["layer"]
         item: CatalogueItem = rec["item"]
-        if layer in ("rug", "floor"):
+        if layer == "rug":
             z_val = float(item.default_z_m) if item.default_z_m is not None else 0.0
+        elif layer == "floor":
+            z_val = _default_floor_z_m(item)
         elif layer == "wall_mounted":
             z_val = float(item.default_z_m) if item.default_z_m is not None else 1.20
         elif layer == "ceiling":
@@ -306,7 +341,7 @@ def resolve_room_placements(
             elif parent_id and parent_id in by_instance:
                 parent_rec = by_instance[parent_id]
                 pz = _resolve_z(parent_rec, stack | {iid})
-                z_val = pz + parent_rec["item"].height_m
+                z_val = pz + _resting_surface_height_m(parent_rec["item"])
             else:
                 z_val = 0.75
         else:

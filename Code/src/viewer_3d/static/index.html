@@ -35,6 +35,8 @@
         <button id="btnResetCam" class="tool-btn" title="Reset camera framing / respawn (Key R)">Fit</button>
         <button id="btnRoof" class="tool-btn" title="Toggle ceiling and roof slab in 3D view (Key T)">Roof</button>
         <button id="btnScenery" class="tool-btn" title="Toggle 5th-floor outdoor city & park scenery in 3D view (Key V)">Scenery</button>
+        <button id="btnFurniture" class="tool-btn active hidden" title="Toggle 3D furniture visibility (Key F)">Furniture</button>
+        <span id="furnitureLoadBadge" class="load-badge hidden" title="Streaming & caching 3D furniture meshes"></span>
         <div class="popover-anchor">
           <button id="btnRenderMenu" class="tool-btn" title="Lighting, PBR materials, Baked GI, and quality settings">
             Render ▾
@@ -111,6 +113,7 @@
 
       <div id="shortcuts" class="hud-card">
         <span><b>Drag</b> move / reshape</span>
+        <span><b>Q/E</b> rotate item</span>
         <span><b>Alt</b> free drag</span>
         <span><b>M</b> PBR / plan</span>
         <span><b>T</b> roof</span>

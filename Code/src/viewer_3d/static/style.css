@@ -95,6 +95,17 @@ html, body, #app {
   box-shadow: 0 0 8px rgba(245, 158, 11, 0.7);
 }
 
+.load-badge {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #bfdbfe;
+  background: rgba(79, 140, 255, 0.16);
+  border: 1px solid rgba(79, 140, 255, 0.42);
+  border-radius: 999px;
+  padding: 3px 9px;
+  white-space: nowrap;
+}
+
 .sep {
   width: 1px;
   height: 20px;

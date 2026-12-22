@@ -4,7 +4,7 @@ Run all commands from the project root.
 
 ## 1. Extract Per-Room Descriptions
 
-Extract a single floorplan into `room_plans/<plan_id>/`:
+Extract a single floorplan into `room_plans/<plan_id>/` (writes `plan_manifest.json`, read-only `<room_id>.json` files, and an LLM furnishing guide `README.md`; pass `--no-readme` to omit `README.md`):
 ```bash
 python Code/extract_rooms.py --input Code/outputs/inferenc4/03_modern_3br_stepped.json
 ```

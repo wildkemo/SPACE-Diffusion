@@ -16,6 +16,7 @@ from room_rep.extractor import (
 )
 from room_rep.geometry import ExtractedPlanGeometry, GeometryConfig, synthesize_floorplan_geometry
 from room_rep.loader import FloorplanInput, is_floorplan_json_payload, load_floorplan
+from room_rep.readme import render_plan_readme
 from room_rep.resolver import ResolutionIssue, ResolvedPlacement, resolve_room_placements
 from room_rep.svg_renderer import render_furnished_floorplan_svg, render_room_reference_svg
 from room_rep.validator import (
@@ -46,6 +47,7 @@ __all__ = [
     "load_catalogue_from_db",
     "load_floorplan",
     "render_furnished_floorplan_svg",
+    "render_plan_readme",
     "render_room_reference_svg",
     "resolve_room_placements",
     "synthesize_floorplan_geometry",

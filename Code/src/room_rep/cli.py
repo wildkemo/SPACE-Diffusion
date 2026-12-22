@@ -90,6 +90,11 @@ def build_extract_parser() -> argparse.ArgumentParser:
         default=90.0,
         help="Pixels per meter for per-room reference SVGs (default: 90.0).",
     )
+    parser.add_argument(
+        "--no-readme",
+        action="store_true",
+        help="Skip writing the per-plan LLM instructions README.md.",
+    )
     return parser
 
 
@@ -111,6 +116,7 @@ def extract_main(argv: Optional[Sequence[str]] = None) -> None:
         scale_factor=args.scale_factor,
         render_room_svgs=args.render_room_svgs,
         room_svg_px_per_m=args.room_svg_px_per_m,
+        write_readme=not args.no_readme,
     )
 
     if in_path.is_file():
@@ -118,6 +124,8 @@ def extract_main(argv: Optional[Sequence[str]] = None) -> None:
         print(
             f"Extracted {len(res.room_files)} room(s) for {res.plan_id!r} -> {res.plan_dir}"
         )
+        if res.readme_path:
+            print(f"Wrote LLM instructions -> {res.readme_path}")
         if res.room_svg_files:
             print(f"Rendered {len(res.room_svg_files)} per-room reference SVG(s).")
     else:

@@ -7,6 +7,7 @@ import { LightingRig } from './lighting.js';
 import { GIBakerController } from './giBaker.js';
 import { UrbanScenery } from './scenery.js';
 import { buildSceneObjects, disposeObject3D } from './sceneBuilder.js';
+import { FurnitureManager, furnitureItemKey } from './furnitureManager.js';
 import { InteractionController } from './interaction.js';
 import { WalkthroughController } from './walkthrough.js';
 
@@ -21,6 +22,8 @@ const btnModeWalk = document.getElementById('btnModeWalk');
 const btnResetCam = document.getElementById('btnResetCam');
 const btnRoof = document.getElementById('btnRoof');
 const btnScenery = document.getElementById('btnScenery');
+const btnFurniture = document.getElementById('btnFurniture');
+const furnitureLoadBadge = document.getElementById('furnitureLoadBadge');
 const btnRenderMenu = document.getElementById('btnRenderMenu');
 const renderPopover = document.getElementById('renderPopover');
 const backendBadge = document.getElementById('backendBadge');
@@ -145,17 +148,34 @@ let lastBounds = { center_x: 7, center_y: 6, span: 15 };
 let state = {
   file: '',
   dirty: false,
+  furniture_dirty: false,
+  furnished_plan_path: null,
   can_undo: false,
   can_redo: false,
   respect_fixed: false,
   scene: null,
+  furniture: [],
 };
 let currentSelection = null;
 let showLabels = true;
+let showFurniture = true;
 let snapEnabled = true;
 let planGroup = null;
 let builtRefs = null;
 let firstLoad = true;
+let lastSceneJson = '';
+
+const furnitureManager = new FurnitureManager(scene, {
+  onVisualDirty: (shadowDirty) => markRenderDirty(4, { invalidateShadows: Boolean(shadowDirty) }),
+  onLoadProgress: ({ loaded, total, active }) => {
+    if (active && total > 0) {
+      furnitureLoadBadge.textContent = `3D Models ${loaded}/${total}`;
+      furnitureLoadBadge.classList.remove('hidden');
+    } else {
+      furnitureLoadBadge.classList.add('hidden');
+    }
+  },
+});
 
 function shouldShowRoof() {
   if (cameraMode === 'walk') return true;
@@ -211,6 +231,15 @@ function updateRoofAndEditVisuals() {
   btnRoof.disabled = cameraMode !== '3d';
   btnScenery.classList.toggle('active', sceneryOn);
   btnScenery.disabled = cameraMode !== '3d';
+
+  const hasFurn = Array.isArray(state.furniture) && state.furniture.length > 0;
+  btnFurniture.classList.toggle('hidden', !hasFurn);
+  btnFurniture.classList.toggle('active', showFurniture);
+  furnitureManager.setCeilingVisible(roofOn);
+  furnitureManager.setCameraMode(cameraMode);
+  furnitureManager.setVisible(showFurniture && hasFurn);
+  interaction.refreshFurniturePickLists();
+  walkthrough.setFurnitureColliders(furnitureManager.getWalkColliders());
   markRenderDirty(4, { invalidateShadows: true });
 }
 
@@ -293,6 +322,7 @@ function applyQualityTier(tier, { notify = false } = {}) {
   }
   if (lightingRig) lightingRig.setQuality(tier);
   if (urbanScenery) urbanScenery.setQuality(tier);
+  furnitureManager.setLightingAndQuality(lightingRig?.presetKey || 'golden', tier);
   // On Low mode, disable extra real-time interior PointLights (Baked GI + emissive lenses light Night cleanly!)
   if (builtRefs?.interiorPointLights && lightingRig) {
     const downScale = lightingRig.getPreset().downlightScale;
@@ -319,6 +349,7 @@ function applyLightingPreset(presetKey, { rebake = true } = {}) {
   lightingRig.applyPreset(presetKey);
   const preset = lightingRig.getPreset();
   if (urbanScenery) urbanScenery.updateMood(preset);
+  furnitureManager.setLightingAndQuality(presetKey, qualityTier);
   const downScale = preset.downlightScale;
   const lightsOn = downScale > 0.001;
   if (builtRefs?.ceilingLightDiffusers) {
@@ -512,7 +543,7 @@ async function apiJson(url, options = {}) {
   return data;
 }
 
-async function runMutation(url, payload, { selectAfter = null, toastOk = null } = {}) {
+async function runMutation(url, payload, { selectAfter = null, toastOk = null, furnitureOnly = false } = {}) {
   if (interaction.busy) return;
   interaction.setBusy(true);
   try {
@@ -520,7 +551,7 @@ async function runMutation(url, payload, { selectAfter = null, toastOk = null } 
       method: 'POST',
       body: JSON.stringify({ ...payload, respect_fixed: state.respect_fixed }),
     });
-    applyPlanState(next, { refitCamera: false });
+    applyPlanState(next, { refitCamera: false, furnitureOnly });
     if (selectAfter) {
       const ref = typeof selectAfter === 'function' ? selectAfter(next) : selectAfter;
       if (ref) interaction.selectByRef(ref.kind, ref.id);
@@ -528,7 +559,12 @@ async function runMutation(url, payload, { selectAfter = null, toastOk = null } 
     if (toastOk) showToast(toastOk, 'ok');
   } catch (err) {
     showToast(err.message, 'error');
-    rebuildPlanVisuals();
+    if (furnitureOnly) {
+      furnitureManager.syncPlacements(state.furniture);
+      interaction.attachFurniture(furnitureManager);
+    } else {
+      rebuildPlanVisuals();
+    }
   } finally {
     interaction.setBusy(false);
   }
@@ -719,6 +755,38 @@ function renderContextBar(info) {
     return;
   }
 
+  if (info.kind === 'furniture') {
+    const lbl = document.createElement('span');
+    lbl.className = 'ctx-label';
+    lbl.textContent = 'Rotate';
+    contextBar.appendChild(lbl);
+
+    for (const [delta, text] of [
+      [-90, '-90°'],
+      [-15, '-15°'],
+      [15, '+15°'],
+      [90, '+90°'],
+    ]) {
+      contextBar.appendChild(
+        makeCtxBtn(text, {
+          title: `Rotate ${text} (Q/E keys)`,
+          onClick: () => rotateSelectedFurniture(delta),
+        })
+      );
+    }
+
+    contextBar.appendChild(makeCtxSep());
+    contextBar.appendChild(
+      makeCtxBtn('Delete', {
+        cls: 'danger',
+        title: 'Remove this furniture item (Key Del)',
+        onClick: () => deleteSelectedFurniture(),
+      })
+    );
+    contextBar.classList.remove('hidden');
+    return;
+  }
+
   contextBar.classList.add('hidden');
 }
 
@@ -735,11 +803,15 @@ function renderInspector(info, dragInfo = null) {
       (state.scene?.walls?.reduce((acc, w) => acc + (w.openings?.length || 0), 0) ?? 0) +
       (state.scene?.unhosted_openings?.length ?? 0);
     const rCount = state.scene?.rooms?.length ?? 0;
-    inspSub.textContent = 'Drag walls, corners, railings, or openings · Press 1 to walk inside.';
+    const fCount = state.furniture?.length ?? 0;
+    inspSub.textContent = fCount
+      ? 'Drag walls, openings, or furniture · Q/E rotates selected item · Press 1 to walk inside.'
+      : 'Drag walls, corners, railings, or openings · Press 1 to walk inside.';
     inspMetrics.innerHTML =
       `<span class="metric-chip">${rCount} rooms</span>` +
       `<span class="metric-chip">${wCount} walls</span>` +
-      `<span class="metric-chip">${oCount} openings</span>`;
+      `<span class="metric-chip">${oCount} openings</span>` +
+      (fCount ? `<span class="metric-chip">${fCount} furniture</span>` : '');
     return;
   }
 
@@ -827,6 +899,30 @@ function renderInspector(info, dragInfo = null) {
       );
       if (dragInfo.snapLabel) chips.push(`<span class="metric-chip snap">${dragInfo.snapLabel}</span>`);
     }
+  } else if (info.kind === 'furniture') {
+    const title = s.label || s.name || s.instance_id;
+    const dims = s.dimensions_m || {};
+    const pos = s.world_position_m || [0, 0, 0];
+    const wx = dragInfo?.worldX ?? Number(pos[0]);
+    const wy = dragInfo?.worldY ?? Number(pos[1]);
+    const wz = Number(pos[2] || 0);
+    inspTitle.textContent = `${title}`;
+    inspSub.textContent = `${s.room_id} · ${s.category || 'furniture'} · ${s.catalogue_id} · Drag to move, Q/E to rotate`;
+    if (dims.width && dims.depth && dims.height) {
+      chips.push(
+        `<span class="metric-chip">${Number(dims.width).toFixed(2)}×${Number(dims.depth).toFixed(2)}×${Number(dims.height).toFixed(2)}m</span>`
+      );
+    }
+    chips.push(`<span class="metric-chip">${s.placement_layer || 'floor'}</span>`);
+    chips.push(`<span class="metric-chip">${Math.round(Number(s.rotation_deg || 0))}°</span>`);
+    if (wz > 0.01) chips.push(`<span class="metric-chip">z ${wz.toFixed(2)}m</span>`);
+    chips.push(`<span class="metric-chip">(${wx.toFixed(2)}, ${wy.toFixed(2)})</span>`);
+    if (dragInfo) {
+      const sx = dragInfo.dx >= 0 ? '+' : '';
+      const sy = dragInfo.dy >= 0 ? '+' : '';
+      chips.push(`<span class="metric-chip delta">Δ ${sx}${dragInfo.dx.toFixed(2)}, ${sy}${dragInfo.dy.toFixed(2)}m</span>`);
+      if (dragInfo.snapLabel) chips.push(`<span class="metric-chip snap">${dragInfo.snapLabel}</span>`);
+    }
   }
 
   inspMetrics.innerHTML = chips.join('');
@@ -863,6 +959,29 @@ function deleteSelectedOpening() {
   runMutation('/api/plan/delete-opening', { opening_id: op.id }, { toastOk: `Deleted ${op.id}` });
 }
 
+// --- Furniture Quick Actions ---
+function rotateSelectedFurniture(deltaDeg) {
+  if (currentSelection?.kind !== 'furniture') return;
+  const item = currentSelection.spec;
+  const nextRot = ((Number(item.rotation_deg || 0) + deltaDeg) % 360 + 360) % 360;
+  const key = furnitureItemKey(item.room_id, item.instance_id);
+  runMutation(
+    '/api/furniture/rotate',
+    { room_id: item.room_id, instance_id: item.instance_id, rotation_deg: nextRot },
+    { selectAfter: { kind: 'furniture', id: key }, furnitureOnly: true }
+  );
+}
+
+function deleteSelectedFurniture() {
+  if (currentSelection?.kind !== 'furniture') return;
+  const item = currentSelection.spec;
+  runMutation(
+    '/api/furniture/delete',
+    { room_id: item.room_id, instance_id: item.instance_id },
+    { toastOk: `Removed ${item.label || item.instance_id}`, furnitureOnly: true }
+  );
+}
+
 // --- Interaction Controller ---
 const interaction = new InteractionController({
   domElement: canvas,
@@ -895,6 +1014,15 @@ const interaction = new InteractionController({
       { opening_id: openingId, width, anchor },
       { selectAfter: { kind: 'opening', id: openingId } }
     ),
+  onCommitFurnitureMove: (roomId, instanceId, worldX, worldY) =>
+    runMutation(
+      '/api/furniture/move',
+      { room_id: roomId, instance_id: instanceId, world_x: worldX, world_y: worldY },
+      {
+        selectAfter: { kind: 'furniture', id: furnitureItemKey(roomId, instanceId) },
+        furnitureOnly: true,
+      }
+    ),
   onNotice: (msg, kind) => showToast(msg, kind),
 });
 
@@ -926,6 +1054,8 @@ function rebuildPlanVisuals({ resetWalkSpawn = false } = {}) {
     sceneryNeedsRebuild = false;
   }
   interaction.attachScene(state.scene, builtRefs, scene);
+  interaction.attachFurniture(furnitureManager);
+  walkthrough.setFurnitureColliders(furnitureManager.getWalkColliders());
   walkthrough.attachScene(state.scene, builtRefs.openingGroups, { resetPosition: resetWalkSpawn });
   updateRoofAndEditVisuals();
 
@@ -949,14 +1079,40 @@ function syncToolbar() {
   interaction.setSnap(snapEnabled);
 }
 
-function applyPlanState(next, { refitCamera = false } = {}) {
+function applyPlanState(next, { refitCamera = false, furnitureOnly = false } = {}) {
   const switchedFile = next.file && next.file !== state.file;
+  const nextSceneStr = next.scene ? JSON.stringify(next.scene) : '';
+  const sceneUnchanged = Boolean(planGroup && nextSceneStr && nextSceneStr === lastSceneJson);
+  lastSceneJson = nextSceneStr;
+
   state = { ...state, ...next };
   if (fileSelect.value !== state.file) {
     const optExists = Array.from(fileSelect.options).some((o) => o.value === state.file);
     if (optExists) fileSelect.value = state.file;
   }
   syncToolbar();
+
+  // Cancel stale GLB fetches from previous plan on file switch
+  if (switchedFile) {
+    furnitureManager.resetForPlanSwitch();
+  }
+
+  // Sync 3D furniture visibility & meshes BEFORE attaching pick lists
+  const hasFurn = Array.isArray(state.furniture) && state.furniture.length > 0;
+  furnitureManager.setCeilingVisible(shouldShowRoof());
+  furnitureManager.setCameraMode(cameraMode);
+  furnitureManager.setVisible(showFurniture && hasFurn);
+  furnitureManager.syncPlacements(state.furniture || []);
+  furnitureManager.setLightingAndQuality(lightingRig?.presetKey || 'golden', qualityTier);
+
+  if ((furnitureOnly || sceneUnchanged) && !switchedFile && !refitCamera) {
+    interaction.attachFurniture(furnitureManager);
+    walkthrough.setFurnitureColliders(furnitureManager.getWalkColliders());
+    updateRoofAndEditVisuals();
+    markRenderDirty(4, { invalidateShadows: true });
+    return;
+  }
+
   rebuildPlanVisuals({ resetWalkSpawn: switchedFile || refitCamera });
   if (refitCamera || firstLoad) {
     fitCameraToBounds(state.scene.bounds);
@@ -1028,6 +1184,13 @@ btnScenery.addEventListener('click', () => {
   userOrbitScenery = !userOrbitScenery;
   updateRoofAndEditVisuals();
   showToast(userOrbitScenery ? '5th-floor Urban Parkside scenery visible' : 'Studio editing backdrop');
+});
+
+btnFurniture.addEventListener('click', () => {
+  showFurniture = !showFurniture;
+  updateRoofAndEditVisuals();
+  interaction.attachFurniture(furnitureManager);
+  showToast(showFurniture ? '3D furniture visible' : '3D furniture hidden');
 });
 
 btnRenderMenu.addEventListener('click', (ev) => {
@@ -1212,11 +1375,27 @@ window.addEventListener('keydown', (ev) => {
     if (currentSelection?.kind === 'opening') {
       ev.preventDefault();
       deleteSelectedOpening();
+    } else if (currentSelection?.kind === 'furniture') {
+      ev.preventDefault();
+      deleteSelectedFurniture();
+    }
+  } else if (keyLower === 'q') {
+    if (currentSelection?.kind === 'furniture') {
+      ev.preventDefault();
+      rotateSelectedFurniture(ev.shiftKey ? -15 : -90);
+    }
+  } else if (keyLower === 'e') {
+    if (currentSelection?.kind === 'furniture') {
+      ev.preventDefault();
+      rotateSelectedFurniture(ev.shiftKey ? 15 : 90);
     }
   } else if (keyLower === 'f') {
     if (currentSelection?.kind === 'opening' && currentSelection.spec?.type !== 'window') {
       ev.preventDefault();
       flipSelectedOpening();
+    } else if (state.furniture?.length > 0) {
+      ev.preventDefault();
+      btnFurniture.click();
     }
   } else if (keyLower === 'c') {
     if (currentSelection?.kind === 'opening') {

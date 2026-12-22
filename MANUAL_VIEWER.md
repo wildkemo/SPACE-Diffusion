@@ -8,9 +8,15 @@ cd Code
 
 ## 2. Launch the Viewer
 
-Open a specific floorplan JSON:
+Open a specific floorplan JSON (auto-discovers `room_plans/<plan_id>/furnished_plan.json` if present):
 ```bash
 python view_3d.py outputs/inference/14_comprehensive_v2_townhouse.json
+```
+
+Open a furnished plan directly (or pass `--furnished <path>` to pair any floorplan with a specific `furnished_plan.json`):
+```bash
+python view_3d.py ../room_plans/taher/furnished_plan.json
+python view_3d.py outputs/inferenc4/taher.json --furnished ../room_plans/taher/furnished_plan.json --furniture-tex-size 512
 ```
 
 Open the default inference output folder (`Code/outputs/inference/`):

@@ -769,3 +769,564 @@ def test_http_gzip_etag_304_and_session_scene_cache(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def _make_synthetic_glb_with_large_png(size_px: int = 512) -> bytes:
+    """Build a minimal valid glTF 2.0 GLB containing one triangle mesh + one large embedded PNG texture."""
+    import io
+    import struct
+    from PIL import Image
+
+    rng = np.random.default_rng(42)
+    arr = rng.integers(0, 256, size=(size_px, size_px, 3), dtype=np.uint8)
+    img = Image.fromarray(arr, mode="RGB")
+    png_buf = io.BytesIO()
+    img.save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+
+    # 3 vertices (VEC3 float32 = 36 bytes) + 3 indices (uint16 = 6 bytes)
+    pos_bytes = struct.pack("<9f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    idx_bytes = struct.pack("<3H", 0, 1, 2)
+
+    bin_blob = bytearray()
+    pos_off = 0
+    bin_blob.extend(pos_bytes)
+    while len(bin_blob) % 4:
+        bin_blob.append(0)
+    idx_off = len(bin_blob)
+    bin_blob.extend(idx_bytes)
+    while len(bin_blob) % 4:
+        bin_blob.append(0)
+    img_off = len(bin_blob)
+    bin_blob.extend(png_bytes)
+    while len(bin_blob) % 4:
+        bin_blob.append(0)
+
+    gltf = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+        "textures": [{"source": 0}],
+        "images": [{"bufferView": 2, "mimeType": "image/png"}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+            {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": pos_off, "byteLength": len(pos_bytes)},
+            {"buffer": 0, "byteOffset": idx_off, "byteLength": len(idx_bytes)},
+            {"buffer": 0, "byteOffset": img_off, "byteLength": len(png_bytes)},
+        ],
+        "buffers": [{"byteLength": len(bin_blob)}],
+    }
+    json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    while len(json_bytes) % 4:
+        json_bytes += b" "
+
+    total_len = 12 + 8 + len(json_bytes) + 8 + len(bin_blob)
+    out = bytearray(total_len)
+    struct.pack_into("<3I", out, 0, 0x46546C67, 2, total_len)
+    struct.pack_into("<2I", out, 12, len(json_bytes), 0x4E4F534A)
+    out[20 : 20 + len(json_bytes)] = json_bytes
+    bin_hdr = 20 + len(json_bytes)
+    struct.pack_into("<2I", out, bin_hdr, len(bin_blob), 0x004E4942)
+    out[bin_hdr + 8 :] = bin_blob
+    return bytes(out)
+
+
+def test_furniture_auto_discovery_glb_optimization_editing_and_save_sync(tmp_path: Path) -> None:
+    """End-to-end test for furnished plan discovery, direct open, GLB optimization, move/rotate/delete, undo/redo, and save sync."""
+    import struct
+    import urllib.parse
+
+    from room_rep.validator import validate_furniture_schema
+    from viewer_3d.furniture import optimize_glb_textures
+
+    # 1. Build a raw plan + sidecar room_plans/<plan_id>/furnished_plan.json + living_0.furniture.json + synthetic GLB
+    raw_plan = _make_synthetic_plan()
+    plan_file = tmp_path / "synthetic_viewer_test.json"
+    save_raw_plan(raw_plan, plan_file)
+
+    furn_dir = tmp_path / "room_plans" / "synthetic_viewer_test"
+    furn_dir.mkdir(parents=True)
+
+    glb_raw = _make_synthetic_glb_with_large_png(1024)
+    assert len(glb_raw) > 256 * 1024
+    opt_glb = optimize_glb_textures(glb_raw, max_tex_size=256)
+    assert len(opt_glb) < len(glb_raw) * 0.25
+    magic, ver, total_len = struct.unpack_from("<3I", opt_glb, 0)
+    assert magic == 0x46546C67 and ver == 2 and total_len == len(opt_glb)
+
+    glb_path = furn_dir / "sofa.glb"
+    glb_path.write_bytes(glb_raw)
+
+    # Also pack into a tiny raw binary file to test O(1) tar_slice reading
+    tar_path = furn_dir / "fake_models.tar"
+    tar_prefix = b"\x00" * 512
+    tar_path.write_bytes(tar_prefix + glb_raw + b"\x00" * 128)
+
+    living_furn_path = furn_dir / "living_0.furniture.json"
+    living_furn_path.write_text(
+        json.dumps(
+            {
+                "room_id": "living_0",
+                "placements": [
+                    {
+                        "instance_id": "sofa_1",
+                        "catalogue_id": "abo:SOFA_TEST",
+                        "placement_layer": "floor",
+                        "wall_anchor": {"wall_id": "W0", "offset_m": 2.0, "gap_m": 0.0},
+                    },
+                    {
+                        "instance_id": "lamp_1",
+                        "catalogue_id": "sh3d:LAMP_TEST",
+                        "placement_layer": "floor",
+                        "wall_anchor": {"wall_id": "W0", "offset_m": 4.0, "gap_m": 0.0},
+                    },
+                    {
+                        "instance_id": "table_1",
+                        "catalogue_id": "sh3d:LAMP_TEST",
+                        "placement_layer": "floor",
+                        "center": [2.5, 2.2],
+                        "rotation_deg": 0.0,
+                    },
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    furnished_plan_path = furn_dir / "furnished_plan.json"
+    furnished_plan_payload = {
+        "schema_version": "1.0",
+        "plan_id": "synthetic_viewer_test",
+        "units": "m",
+        "geometry_config": {"ext_wall_m": 0.2, "int_wall_m": 0.1, "ceiling_height_m": 2.8},
+        "site": {"units": "m", "ext_wall_m": 0.2, "int_wall_m": 0.1},
+        "boundary_polygon": raw_plan["boundary"]["coords"],
+        "rooms": [
+            {
+                "room_id": r["id"],
+                "room_type": r["type"],
+                "world_origin": [0.1, 0.1],
+                "furniture_file": f"{r['id']}.furniture.json",
+                "centerline_polygon": r["coords"],
+            }
+            for r in raw_plan["rooms"]
+        ],
+        "openings": [
+            {
+                "id": "front_door_0",
+                "type": "front_door",
+                "center": [0.0, 2.0],
+                "tangent": [0.0, 1.0],
+                "normal": [1.0, 0.0],
+                "width_m": 1.0,
+                "wall_depth_m": 0.2,
+                "connected_rooms": ["living_0"],
+            }
+        ],
+        "edges": raw_plan["edges"],
+        "furniture": [
+            {
+                "room_id": "living_0",
+                "instance_id": "sofa_1",
+                "catalogue_id": "abo:SOFA_TEST",
+                "name": "Test Sofa",
+                "category": "sofa",
+                "placement_layer": "floor",
+                "placement_mode": "wall_anchor",
+                "dimensions_m": {"width": 2.0, "depth": 0.9, "height": 0.8},
+                "local_center_m": [2.0, 0.45],
+                "world_position_m": [2.1, 0.55, 0.0],
+                "rotation_deg": 0.0,
+                "world_footprint": [[1.1, 0.1], [3.1, 0.1], [3.1, 1.0], [1.1, 1.0]],
+                "asset_ref": {
+                    "storage_kind": "tar_slice",
+                    "archive_path": str(tar_path),
+                    "tar_offset": len(tar_prefix),
+                    "tar_size": len(glb_raw),
+                    "up_axis": "+Y",
+                    "front_axis": "+Z",
+                    "pivot_mode": "floor",
+                },
+            },
+            {
+                "room_id": "living_0",
+                "instance_id": "lamp_1",
+                "catalogue_id": "sh3d:LAMP_TEST",
+                "name": "Test Floor Lamp",
+                "category": "floor_lamp",
+                "placement_layer": "floor",
+                "placement_mode": "wall_anchor",
+                "dimensions_m": {"width": 0.4, "depth": 0.4, "height": 1.6},
+                "local_center_m": [4.0, 0.2],
+                "world_position_m": [4.1, 0.3, 0.0],
+                "rotation_deg": 0.0,
+                "world_footprint": [[3.9, 0.1], [4.3, 0.1], [4.3, 0.5], [3.9, 0.5]],
+                "asset_ref": {
+                    "storage_kind": "file_path",
+                    "mesh_path": str(glb_path),
+                    "up_axis": "+Y",
+                    "front_axis": "+Z",
+                    "pivot_mode": "floor",
+                },
+            },
+            {
+                "room_id": "living_0",
+                "instance_id": "table_1",
+                "catalogue_id": "sh3d:LAMP_TEST",
+                "name": "Test Coffee Table",
+                "category": "coffee_table",
+                "placement_layer": "floor",
+                "placement_mode": "free",
+                "dimensions_m": {"width": 1.0, "depth": 0.6, "height": 0.45},
+                "local_center_m": [2.5, 2.2],
+                "world_position_m": [2.6, 2.3, 0.0],
+                "rotation_deg": 0.0,
+                "world_footprint": [[2.1, 2.0], [3.1, 2.0], [3.1, 2.6], [2.1, 2.6]],
+                "asset_ref": {
+                    "storage_kind": "file_path",
+                    "mesh_path": str(glb_path),
+                },
+            },
+        ],
+    }
+    furnished_plan_path.write_text(json.dumps(furnished_plan_payload, indent=2), encoding="utf-8")
+
+    # 2. Auto-discovery via raw floorplan JSON + HTTP API checks
+    cache_dir = tmp_path / "glb_cache"
+    server = create_server(
+        plan_file,
+        host="127.0.0.1",
+        port=0,
+        furniture_tex_size=256,
+        glb_cache_dir=cache_dir,
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def _post(route: str, body: dict) -> dict:
+        req = urllib.request.Request(
+            f"{base}{route}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        # Static vendor & furnitureManager JS assets served cleanly
+        for rel in (
+            "/static/furnitureManager.js",
+            "/static/vendor/GLTFLoader.js",
+            "/static/vendor/BufferGeometryUtils.js",
+            "/static/vendor/SkeletonUtils.js",
+        ):
+            with urllib.request.urlopen(f"{base}{rel}", timeout=5) as resp:
+                assert resp.status == 200
+
+        # Auto-discovered furniture appears in /api/plan
+        with urllib.request.urlopen(f"{base}/api/plan", timeout=5) as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+        assert len(st["furniture"]) == 3
+        assert st["furnished_plan_path"] == str(furnished_plan_path.resolve())
+
+        # Fetch tar_slice GLB asset + verify optimization, disk cache, and ETag/304
+        asset_url = f"{base}/api/furniture-asset/{urllib.parse.quote('abo:SOFA_TEST', safe='')}"
+        with urllib.request.urlopen(asset_url, timeout=10) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Type") == "model/gltf-binary"
+            etag = resp.headers.get("ETag")
+            assert etag
+            served_glb = resp.read()
+        assert len(served_glb) < len(glb_raw) * 0.25
+        assert any(cache_dir.glob("*.glb"))
+
+        req_304 = urllib.request.Request(asset_url, headers={"If-None-Match": etag})
+        with pytest.raises(urllib.error.HTTPError) as exc304:
+            urllib.request.urlopen(req_304, timeout=5)
+        assert exc304.value.code == 304
+
+        # Move sofa_1, rotate sofa_1, delete table_1, undo/redo, and save
+        st_mv = _post(
+            "/api/furniture/move",
+            {"room_id": "living_0", "instance_id": "sofa_1", "world_x": 3.25, "world_y": 1.75},
+        )
+        assert st_mv["dirty"] is True
+        sofa_mv = next(i for i in st_mv["furniture"] if i["instance_id"] == "sofa_1")
+        assert sofa_mv["world_position_m"][:2] == [3.25, 1.75]
+
+        st_rot = _post(
+            "/api/furniture/rotate",
+            {"room_id": "living_0", "instance_id": "sofa_1", "rotation_deg": 90.0},
+        )
+        sofa_rot = next(i for i in st_rot["furniture"] if i["instance_id"] == "sofa_1")
+        assert sofa_rot["rotation_deg"] == 90.0
+
+        st_del = _post(
+            "/api/furniture/delete",
+            {"room_id": "living_0", "instance_id": "table_1"},
+        )
+        assert len(st_del["furniture"]) == 2
+
+        # Undo delete -> table_1 restored, redo -> deleted again
+        st_undo = _post("/api/plan/undo", {})
+        assert len(st_undo["furniture"]) == 3
+        st_redo = _post("/api/plan/redo", {})
+        assert len(st_redo["furniture"]) == 2
+
+        # Save -> updates furnished_plan.json AND syncs living_0.furniture.json cleanly!
+        st_save = _post("/api/plan/save", {})
+        assert st_save["dirty"] is False
+
+        saved_fp = json.loads(furnished_plan_path.read_text(encoding="utf-8"))
+        assert len(saved_fp["furniture"]) == 2
+        saved_sofa = next(i for i in saved_fp["furniture"] if i["instance_id"] == "sofa_1")
+        assert saved_sofa["world_position_m"][:2] == [3.25, 1.75]
+        assert saved_sofa["rotation_deg"] == 90.0
+
+        synced_room = json.loads(living_furn_path.read_text(encoding="utf-8"))
+        assert validate_furniture_schema(synced_room, expected_room_id="living_0") == []
+        by_iid = {p["instance_id"]: p for p in synced_room["placements"]}
+        assert set(by_iid.keys()) == {"sofa_1", "lamp_1"}
+        # Edited sofa_1 converted cleanly to local center + rotation_deg (minus world_origin [0.1, 0.1])
+        assert "wall_anchor" not in by_iid["sofa_1"]
+        assert by_iid["sofa_1"]["center"] == [3.15, 1.65]
+        assert by_iid["sofa_1"]["rotation_deg"] == 90.0
+        # Untouched lamp_1 preserved its original wall_anchor!
+        assert "wall_anchor" in by_iid["lamp_1"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    # 3. Direct launch of furnished_plan.json works without a separate raw floorplan JSON
+    direct_srv = create_server(furnished_plan_path, host="127.0.0.1", port=0, glb_cache_dir=cache_dir)
+    try:
+        direct_st = direct_srv.session.get_plan()
+        assert direct_st["opened_furnished_directly"] is True
+        assert len(direct_st["scene"]["walls"]) > 0
+        assert len(direct_st["furniture"]) == 2
+    finally:
+        direct_srv.server_close()
+
+
+def test_furniture_bugfix_regressions_pbr_maps_surface_cascade_undo_save_and_save_as(tmp_path: Path) -> None:
+    """Regression suite for normal/ORM PNG preservation, local discovery, on_surface cascade/detach, Delete->Save->Undo->Save, and Save As."""
+    import io
+    import struct
+    from PIL import Image
+
+    from room_rep.validator import validate_furniture_schema
+    from viewer_3d.furniture import discover_furnished_plan_path, optimize_glb_textures
+
+    # 1. Normal & metallicRoughness textures stay lossless PNG while baseColor converts to JPEG
+    rng = np.random.default_rng(7)
+    imgs_bytes = []
+    for seed_off in (0, 1, 2):
+        arr = rng.integers(0, 256, size=(512, 512, 3), dtype=np.uint8)
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
+        imgs_bytes.append(buf.getvalue())
+
+    pos_b = struct.pack("<9f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    idx_b = struct.pack("<3H", 0, 1, 2)
+    blob = bytearray()
+    bvs = []
+    for chunk in [pos_b, idx_b] + imgs_bytes:
+        while len(blob) % 4:
+            blob.append(0)
+        bvs.append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(chunk)})
+        blob.extend(chunk)
+    while len(blob) % 4:
+        blob.append(0)
+
+    gltf_doc = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]}],
+        "materials": [
+            {
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": 0},
+                    "metallicRoughnessTexture": {"index": 1},
+                },
+                "normalTexture": {"index": 2},
+            }
+        ],
+        "textures": [{"source": 0}, {"source": 1}, {"source": 2}],
+        "images": [
+            {"bufferView": 2, "mimeType": "image/png"},
+            {"bufferView": 3, "mimeType": "image/png"},
+            {"bufferView": 4, "mimeType": "image/png"},
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+            {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"},
+        ],
+        "bufferViews": bvs,
+        "buffers": [{"byteLength": len(blob)}],
+    }
+    jbytes = json.dumps(gltf_doc, separators=(",", ":")).encode("utf-8")
+    while len(jbytes) % 4:
+        jbytes += b" "
+    tot = 12 + 8 + len(jbytes) + 8 + len(blob)
+    raw_pbr_glb = bytearray(tot)
+    struct.pack_into("<3I", raw_pbr_glb, 0, 0x46546C67, 2, tot)
+    struct.pack_into("<2I", raw_pbr_glb, 12, len(jbytes), 0x4E4F534A)
+    raw_pbr_glb[20 : 20 + len(jbytes)] = jbytes
+    bh = 20 + len(jbytes)
+    struct.pack_into("<2I", raw_pbr_glb, bh, len(blob), 0x004E4942)
+    raw_pbr_glb[bh + 8 :] = blob
+
+    opt_pbr = optimize_glb_textures(bytes(raw_pbr_glb), max_tex_size=256)
+    _, _, _, opt_jlen, _ = struct.unpack_from("<5I", opt_pbr, 0)
+    opt_gltf = json.loads(opt_pbr[20 : 20 + opt_jlen].decode("utf-8"))
+    assert opt_gltf["images"][0]["mimeType"] == "image/jpeg"  # baseColor -> JPEG
+    assert opt_gltf["images"][1]["mimeType"] == "image/png"   # metallicRoughness -> lossless PNG
+    assert opt_gltf["images"][2]["mimeType"] == "image/png"   # normal -> lossless PNG
+
+    # 2. Local-first discovery beats repo root (even if plan_id matches 'taher')
+    raw_plan = _make_synthetic_plan()
+    raw_plan["plan_id"] = "taher"
+    plan_file = tmp_path / "taher.json"
+    save_raw_plan(raw_plan, plan_file)
+    local_furn_dir = tmp_path / "room_plans" / "taher"
+    local_furn_dir.mkdir(parents=True)
+    local_fp = local_furn_dir / "furnished_plan.json"
+    local_fp.write_text("{}", encoding="utf-8")
+    discovered = discover_furnished_plan_path(plan_file, "taher")
+    assert discovered == local_fp.resolve()
+
+    # 3. on_surface move + orbital rotation cascade, parent delete detach, Delete->Save->Undo->Save, & Save As isolation
+    living_furn_file = local_furn_dir / "living_0.furniture.json"
+    living_furn_file.write_text(
+        json.dumps(
+            {
+                "room_id": "living_0",
+                "placements": [
+                    {
+                        "instance_id": "console_1",
+                        "catalogue_id": "abo:CONSOLE",
+                        "placement_layer": "floor",
+                        "center": [2.0, 2.0],
+                        "rotation_deg": 0.0,
+                    },
+                    {
+                        "instance_id": "vase_1",
+                        "catalogue_id": "abo:VASE",
+                        "placement_layer": "on_surface",
+                        "on_instance_id": "console_1",
+                        "center": [2.0, 2.4],
+                        "rotation_deg": 0.0,
+                    },
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    local_fp.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "plan_id": "taher",
+                "units": "m",
+                "boundary_polygon": raw_plan["boundary"]["coords"],
+                "rooms": [
+                    {
+                        "room_id": r["id"],
+                        "room_type": r["type"],
+                        "world_origin": [0.1, 0.1],
+                        "furniture_file": f"{r['id']}.furniture.json",
+                        "centerline_polygon": r["coords"],
+                    }
+                    for r in raw_plan["rooms"]
+                ],
+                "openings": [],
+                "edges": raw_plan["edges"],
+                "furniture": [
+                    {
+                        "room_id": "living_0",
+                        "instance_id": "console_1",
+                        "catalogue_id": "abo:CONSOLE",
+                        "name": "Console",
+                        "category": "console_table",
+                        "placement_layer": "floor",
+                        "placement_mode": "free",
+                        "dimensions_m": {"width": 1.2, "depth": 0.4, "height": 0.8},
+                        "local_center_m": [2.0, 2.0],
+                        "world_position_m": [2.1, 2.1, 0.0],
+                        "rotation_deg": 0.0,
+                        "world_footprint": [[1.5, 1.9], [2.7, 1.9], [2.7, 2.3], [1.5, 2.3]],
+                    },
+                    {
+                        "room_id": "living_0",
+                        "instance_id": "vase_1",
+                        "catalogue_id": "abo:VASE",
+                        "name": "Vase",
+                        "category": "vase",
+                        "placement_layer": "on_surface",
+                        "on_instance_id": "console_1",
+                        "placement_mode": "free",
+                        "dimensions_m": {"width": 0.2, "depth": 0.2, "height": 0.3},
+                        "local_center_m": [2.0, 2.4],
+                        "world_position_m": [2.1, 2.5, 0.8],
+                        "rotation_deg": 0.0,
+                        "world_footprint": [[2.0, 2.4], [2.2, 2.4], [2.2, 2.6], [2.0, 2.6]],
+                    },
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    srv = create_server(plan_file, host="127.0.0.1", port=0, glb_cache_dir=tmp_path / "c")
+    try:
+        sess = srv.session
+        # Move console_1 by (+1.0, +0.5) -> vase_1 must move by (+1.0, +0.5) too!
+        st = sess.apply_move_furniture("living_0", "console_1", world_x=3.1, world_y=2.6)
+        vase = next(i for i in st["furniture"] if i["instance_id"] == "vase_1")
+        assert vase["world_position_m"] == [3.1, 3.0, 0.8]
+
+        # Rotate console_1 by +90 deg (CW): vase_1 offset (0, +0.4) orbits to (+0.4, 0) and rot=90!
+        st = sess.apply_rotate_furniture("living_0", "console_1", rotation_deg=90.0)
+        vase = next(i for i in st["furniture"] if i["instance_id"] == "vase_1")
+        assert vase["world_position_m"][0] == pytest.approx(3.5, abs=1e-3)
+        assert vase["world_position_m"][1] == pytest.approx(2.6, abs=1e-3)
+        assert vase["rotation_deg"] == 90.0
+
+        # Save As must NOT overwrite original furnished_plan.json!
+        fp_before = local_fp.read_text(encoding="utf-8")
+        sess.save(filename="taher_copy.json")
+        assert local_fp.read_text(encoding="utf-8") == fp_before
+        assert (tmp_path / "taher_copy.json").is_file()
+
+        # Delete parent console_1 -> vase_1 detached (no dangling on_instance_id) + Save + schema check
+        sess.apply_delete_furniture("living_0", "console_1")
+        sess.save()
+        room_after_del = json.loads(living_furn_file.read_text(encoding="utf-8"))
+        assert validate_furniture_schema(room_after_del, expected_room_id="living_0") == []
+        assert len(room_after_del["placements"]) == 1
+        assert "on_instance_id" not in room_after_del["placements"][0]
+        assert room_after_del["placements"][0]["z_m"] == pytest.approx(0.8, abs=1e-3)
+
+        # Undo delete -> Save again -> console_1 must be RE-INSERTED into living_0.furniture.json!
+        sess.undo()
+        sess.save()
+        room_after_undo = json.loads(living_furn_file.read_text(encoding="utf-8"))
+        assert validate_furniture_schema(room_after_undo, expected_room_id="living_0") == []
+        assert {p["instance_id"] for p in room_after_undo["placements"]} == {"console_1", "vase_1"}
+    finally:
+        srv.server_close()

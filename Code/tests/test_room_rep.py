@@ -470,6 +470,7 @@ def test_end_to_end_real_floorplans_and_clis(tmp_path: Path) -> None:
     extract_main(["--input", str(REAL_PLAN_STEPPED), "--output-root", str(out_root), "--render-room-svgs"])
     plan_dir = out_root / "03_modern_3br_stepped"
     assert (plan_dir / "plan_manifest.json").exists()
+    assert (plan_dir / "README.md").exists()
     assert (plan_dir / "living_0.json").exists()
     assert (plan_dir / "living_0.svg").exists()
     ET.fromstring((plan_dir / "living_0.svg").read_text(encoding="utf-8"))
@@ -688,3 +689,156 @@ def test_adversarial_edge_cases_geojson_holes_diagonal_and_cycles(tmp_path: Path
         expected_room_id="living_0",
     )
     assert len([i for i in s_bad if i.code == "schema_error"]) >= 2
+
+
+def test_extract_generates_llm_readme_with_dos_donts_and_valid_example(tmp_path: Path) -> None:
+    """Extraction writes a per-plan README.md with room inventory, rules, prohibitions, and valid JSON example."""
+    import re
+
+    plan = _make_synthetic_plan()
+    res = extract_floorplan_rooms(
+        plan,
+        config=ExtractionConfig(output_root=tmp_path, render_room_svgs=True),
+    )
+    assert res.readme_path is not None
+    assert res.readme_path == res.plan_dir / "README.md"
+    assert res.readme_path.exists()
+
+    readme_text = res.readme_path.read_text(encoding="utf-8")
+    assert "synthetic_room_rep_test" in readme_text
+    assert "## What You MUST Do" in readme_text
+    assert "## What You Are NOT Allowed To Do" in readme_text
+    assert "`living_0.json`, `living_0.svg`" in readme_text
+    assert "`living_0.furniture.json`" in readme_text
+    # Non-furnishable stair room is explicitly flagged
+    assert "`stair_0`" in readme_text
+    assert "*(leave unfurnished)*" in readme_text
+    # Assembler command references the extracted plan_dir
+    assert f'Code/assemble_furnished.py --plan-dir "{res.plan_dir.as_posix()}"' in readme_text
+
+    # Example JSON block in README.md must itself pass validate_furniture_schema
+    json_blocks = re.findall(r"```json\s*(\{.*?\})\s*```", readme_text, flags=re.DOTALL)
+    assert json_blocks, "Expected at least one JSON example block in README.md"
+    example_payload = json.loads(json_blocks[0])
+    schema_issues = validate_furniture_schema(example_payload, expected_room_id=example_payload["room_id"])
+    assert schema_issues == [], f"README example JSON failed schema validation: {schema_issues}"
+
+    # Opt-out flag suppresses README.md
+    no_readme_dir = tmp_path / "no_readme_plan"
+    res_no = extract_floorplan_rooms(
+        plan,
+        config=ExtractionConfig(output_root=tmp_path, write_readme=False),
+        plan_dir=no_readme_dir,
+    )
+    assert res_no.readme_path is None
+    assert not (no_readme_dir / "README.md").exists()
+
+    # CLI --no-readme flag also skips README.md
+    plan_file = tmp_path / "synthetic_cli.json"
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    cli_no_readme_dir = tmp_path / "cli_no_readme"
+    extract_main(["--input", str(plan_file), "--plan-dir", str(cli_no_readme_dir), "--no-readme"])
+    assert (cli_no_readme_dir / "plan_manifest.json").exists()
+    assert not (cli_no_readme_dir / "README.md").exists()
+
+
+def test_resolver_surface_elevation_for_pillows_and_wall_hung_basins() -> None:
+    """Pillows on tall-headboard beds/sofas rest at mattress/seat height; short wall-hung basins elevate to 0.85 m rim."""
+    extracted = synthesize_floorplan_geometry(load_floorplan(_make_synthetic_plan()))
+    bed_room = extracted.room_payloads["bedroom_0"]
+    bath_room = extracted.room_payloads["bathroom_0"]
+
+    cat = load_catalogue(
+        {
+            "source_dataset": "test",
+            "units": "m",
+            "items": [
+                {
+                    "catalogue_id": "tall_bed",
+                    "name": "Tall Headboard Bed",
+                    "category": "bed",
+                    "width_m": 1.8,
+                    "depth_m": 2.1,
+                    "height_m": 1.35,
+                    "svg_symbol": "bed",
+                },
+                {
+                    "catalogue_id": "tall_sofa",
+                    "name": "High Back Sofa",
+                    "category": "sofa",
+                    "width_m": 2.0,
+                    "depth_m": 0.9,
+                    "height_m": 0.98,
+                    "svg_symbol": "sofa",
+                },
+                {
+                    "catalogue_id": "throw_pillow",
+                    "name": "Throw Pillow",
+                    "category": "pillow",
+                    "width_m": 0.45,
+                    "depth_m": 0.15,
+                    "height_m": 0.45,
+                    "svg_symbol": "generic",
+                },
+                {
+                    "catalogue_id": "stone_basin",
+                    "name": "Stone washbasin",
+                    "category": "bathroom_sink",
+                    "width_m": 0.54,
+                    "depth_m": 0.45,
+                    "height_m": 0.368,
+                    "svg_symbol": "bathroom_sink",
+                },
+                {
+                    "catalogue_id": "pedestal_sink",
+                    "name": "Pedestal Washbasin",
+                    "category": "bathroom_sink",
+                    "width_m": 0.55,
+                    "depth_m": 0.45,
+                    "height_m": 0.86,
+                    "svg_symbol": "bathroom_sink",
+                },
+            ],
+        }
+    )
+
+    bed_furn = {
+        "room_id": "bedroom_0",
+        "placements": [
+            {"instance_id": "bed_1", "catalogue_id": "tall_bed", "center": [2.0, 2.0], "rotation_deg": 0},
+            {
+                "instance_id": "pillow_1",
+                "catalogue_id": "throw_pillow",
+                "placement_layer": "on_surface",
+                "on_instance_id": "bed_1",
+                "center": [2.0, 1.5],
+                "rotation_deg": 0,
+            },
+            {"instance_id": "sofa_1", "catalogue_id": "tall_sofa", "center": [2.0, 3.8], "rotation_deg": 180},
+            {
+                "instance_id": "pillow_2",
+                "catalogue_id": "throw_pillow",
+                "placement_layer": "on_surface",
+                "on_instance_id": "sofa_1",
+                "center": [2.0, 3.8],
+                "rotation_deg": 180,
+            },
+        ],
+    }
+    res_bed = validate_room_placements(bed_room, bed_furn, cat)
+    by_id = {p.instance_id: p for p in res_bed.resolved_placements}
+    assert by_id["pillow_1"].z_m == pytest.approx(0.50, abs=1e-3)
+    assert by_id["pillow_2"].z_m == pytest.approx(0.44, abs=1e-3)
+
+    bath_furn = {
+        "room_id": "bathroom_0",
+        "placements": [
+            {"instance_id": "basin_wall", "catalogue_id": "stone_basin", "center": [0.8, 0.8], "rotation_deg": 0},
+            {"instance_id": "basin_ped", "catalogue_id": "pedestal_sink", "center": [1.4, 0.8], "rotation_deg": 0},
+        ],
+    }
+    res_bath = validate_room_placements(bath_room, bath_furn, cat)
+    by_bid = {p.instance_id: p for p in res_bath.resolved_placements}
+    # Short basin bowl (0.368 m) lifted so rim sits at 0.85 m; full pedestal sink stays at 0.0 m
+    assert by_bid["basin_wall"].z_m == pytest.approx(0.85 - 0.368, abs=1e-3)
+    assert by_bid["basin_ped"].z_m == pytest.approx(0.0, abs=1e-3)
