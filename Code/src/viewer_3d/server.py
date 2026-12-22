@@ -52,6 +52,7 @@ from viewer_3d.model import (
     load_raw_plan,
     save_raw_plan,
 )
+from viewer_3d.offline_render import OfflineRenderManager, RenderConflictError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_UNDO_DEPTH = 100
@@ -151,6 +152,7 @@ class EditorSession:
         self._finishes_current: Dict[str, Dict[str, Any]] = {}
         self._room_wall_geoms: Dict[str, List[Dict[str, Any]]] = {}
         self.ambientcg_dir: Path = DEFAULT_AMBIENTCG_DIR
+        self.render_manager = OfflineRenderManager()
 
         self._disk_plan = self._load_active_plan_and_furniture(self.active_path, use_explicit_furnished=True)
         self._current_plan: Dict[str, Any] = copy.deepcopy(self._disk_plan)
@@ -1125,6 +1127,67 @@ class EditorSession:
         safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in plan_id).strip("_") or "floorplan"
         return glb_bytes, f"{safe_name}.glb"
 
+    def get_render_capabilities(self) -> Dict[str, Any]:
+        return self.render_manager.get_capabilities()
+
+    def start_offline_render(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        tier = str(params.get("tier") or "medium").strip().lower()
+        with self._lock:
+            state_payload = self._build_state_payload()
+            scene_dict = copy.deepcopy(state_payload["scene"])
+            furniture = copy.deepcopy(state_payload["furniture"])
+            surface_finishes = copy.deepcopy(state_payload["surface_finishes"])
+            room_wall_geoms = copy.deepcopy(state_payload["room_wall_geometries"])
+            base_dir = self._furniture_path.parent if self._furniture_path else self.workspace_dir
+            renders_dir = base_dir / "renders"
+            tex_size = self.furniture_tex_size
+            cache_dir = self.glb_cache_dir
+            acg_dir = self.ambientcg_dir
+            plan_id = str(scene_dict.get("plan_id") or self.active_path.stem)
+
+        if tier == "light":
+            png_b64 = params.get("png_base64")
+            if not isinstance(png_b64, str) or not png_b64.strip():
+                raise ValueError("Light tier render requires 'png_base64'.")
+            return self.render_manager.save_light_snapshot(
+                plan_id=plan_id,
+                renders_dir=renders_dir,
+                png_base64=png_b64,
+                width=int(params.get("width") or 1920),
+                height=int(params.get("height") or 1080),
+            )
+
+        cam = params.get("camera")
+        if not isinstance(cam, dict) or not isinstance(cam.get("eye"), list) or not isinstance(cam.get("target"), list):
+            raise ValueError("Cycles render requires camera={eye:[x,y,z], target:[x,y,z], fov_deg}.")
+        exposure_ev = float(params.get("exposure_ev") or 0.0)
+        if not math.isfinite(exposure_ev):
+            raise ValueError("exposure_ev must be finite.")
+        exposure_ev = max(-3.0, min(3.0, exposure_ev))
+
+        return self.render_manager.start_cycles_render(
+            plan_id=plan_id,
+            renders_dir=renders_dir,
+            tier=tier,
+            camera=cam,
+            lighting_preset=str(params.get("lighting_preset") or "golden"),
+            sun_elevation_deg=float(params["sun_elevation_deg"]) if params.get("sun_elevation_deg") is not None else None,
+            sun_azimuth_deg=float(params["sun_azimuth_deg"]) if params.get("sun_azimuth_deg") is not None else None,
+            ceiling_lights_mode=str(params.get("ceiling_lights_mode") or "auto"),
+            lamps_mode=str(params.get("lamps_mode") or "auto"),
+            width=int(params["width"]) if params.get("width") else None,
+            height=int(params["height"]) if params.get("height") else None,
+            exposure_ev=exposure_ev,
+            scene_dict=scene_dict,
+            furniture=furniture,
+            surface_finishes=surface_finishes,
+            room_wall_geometries=room_wall_geoms,
+            base_dir=base_dir,
+            ambientcg_dir=acg_dir,
+            glb_cache_dir=cache_dir,
+            furniture_tex_size=tex_size,
+        )
+
 
 class ViewerHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer holding an `EditorSession` reference."""
@@ -1141,6 +1204,12 @@ class ViewerHTTPServer(ThreadingHTTPServer):
         self.session = session
         self.verbose = verbose
         super().__init__(server_address, _ViewerRequestHandler)
+
+    def server_close(self) -> None:
+        try:
+            self.session.render_manager.shutdown()
+        finally:
+            super().server_close()
 
 
 class _ViewerRequestHandler(BaseHTTPRequestHandler):
@@ -1290,6 +1359,29 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 try:
                     self.wfile.write(raw_tex)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+            if path == "/api/render/capabilities":
+                self._send_json(HTTPStatus.OK, self.server.session.get_render_capabilities())
+                return
+            if path.startswith("/api/render/status/"):
+                job_id = urllib.parse.unquote(path[len("/api/render/status/") :]).strip()
+                self._send_json(HTTPStatus.OK, self.server.session.render_manager.get_job_status(job_id))
+                return
+            if path.startswith("/api/render/image/"):
+                job_id = urllib.parse.unquote(path[len("/api/render/image/") :]).strip()
+                raw_png, fname = self.server.session.render_manager.get_job_image(job_id)
+                download = qs.get("download", ["0"])[0] in ("1", "true", "yes")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "image/png")
+                if download:
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(raw_png)))
+                self.end_headers()
+                try:
+                    self.wfile.write(raw_png)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 return
@@ -1523,6 +1615,17 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, sess.save(filename=filename))
                 return
 
+            if path == "/api/render/start":
+                res = sess.start_offline_render(body)
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path.startswith("/api/render/cancel/"):
+                job_id = urllib.parse.unquote(path[len("/api/render/cancel/") :]).strip()
+                res = sess.render_manager.cancel_job(job_id)
+                self._send_json(HTTPStatus.OK, res)
+                return
+
             if path == "/api/plan/reload":
                 self._send_json(HTTPStatus.OK, sess.reload())
                 return
@@ -1532,6 +1635,8 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
         except FileNotFoundError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+        except RenderConflictError as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
         except (ValueError, EditRejectedError, json.JSONDecodeError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 

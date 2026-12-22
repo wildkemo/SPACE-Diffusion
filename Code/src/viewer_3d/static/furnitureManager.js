@@ -346,6 +346,8 @@ export class FurnitureManager {
     this.showCeilingItems = false;
     this.qualityTier = 'medium';
     this.presetKey = 'golden';
+    this.lampsMode = 'auto'; // 'auto' | 'on' | 'off'
+    this.autoLampScale = 0.0;
 
     // catalogue_id -> { status: 'loading'|'ready', template: THREE.Group|null }
     this._assetCache = new Map();
@@ -417,9 +419,15 @@ export class FurnitureManager {
     }
   }
 
-  setLightingAndQuality(presetKey, qualityTier) {
+  setLightingAndQuality(presetKey, qualityTier, { lampsMode = null, autoLampScale = null } = {}) {
     if (presetKey) this.presetKey = presetKey;
     if (qualityTier) this.qualityTier = qualityTier;
+    if (lampsMode === 'auto' || lampsMode === 'on' || lampsMode === 'off') {
+      this.lampsMode = lampsMode;
+    }
+    if (typeof autoLampScale === 'number' && Number.isFinite(autoLampScale)) {
+      this.autoLampScale = autoLampScale;
+    }
     this._syncPracticalLights();
   }
 
@@ -935,7 +943,16 @@ export class FurnitureManager {
       blue_hour: 0.90,
       night: 0.70, // Supplements architectural room downlights without double-exposing Night interiors
     };
-    const scale = scaleByPreset[this.presetKey] || 0.0;
+    let scale = 0.0;
+    if (this.lampsMode === 'on') {
+      scale = 0.95;
+    } else if (this.lampsMode === 'off') {
+      scale = 0.0;
+    } else if (Object.prototype.hasOwnProperty.call(scaleByPreset, this.presetKey)) {
+      scale = scaleByPreset[this.presetKey];
+    } else {
+      scale = Number(this.autoLampScale || 0.0);
+    }
     const isVisible3D = this.visible && this.cameraMode !== '2d';
     const glowOn = isVisible3D && scale > 0.01;
     const pointLightsOn = glowOn && this.qualityTier !== 'low';

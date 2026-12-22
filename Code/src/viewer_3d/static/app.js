@@ -3,7 +3,11 @@ import { float, mix, pass, vec4 } from 'three/tsl';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import { ao } from './vendor/GTAONode.js';
 import { MaterialLibrary } from './materials.js';
-import { LightingRig } from './lighting.js';
+import {
+  LightingRig,
+  describeTimeOfDay,
+  formatTimeHours,
+} from './lighting.js';
 import { GIBakerController } from './giBaker.js';
 import { UrbanScenery } from './scenery.js';
 import { buildSceneObjects, disposeObject3D } from './sceneBuilder.js';
@@ -32,7 +36,13 @@ const furnitureLoadBadge = document.getElementById('furnitureLoadBadge');
 const btnRenderMenu = document.getElementById('btnRenderMenu');
 const renderPopover = document.getElementById('renderPopover');
 const backendBadge = document.getElementById('backendBadge');
+const timeOfDaySlider = document.getElementById('timeOfDaySlider');
+const timeOfDayReadout = document.getElementById('timeOfDayReadout');
+const sunAzimuthSlider = document.getElementById('sunAzimuthSlider');
+const sunAzimuthReadout = document.getElementById('sunAzimuthReadout');
 const lightingPills = document.getElementById('lightingPills');
+const ceilingLightsPills = document.getElementById('ceilingLightsPills');
+const lampsPills = document.getElementById('lampsPills');
 const materialPills = document.getElementById('materialPills');
 const qualityPills = document.getElementById('qualityPills');
 const giStatusBadge = document.getElementById('giStatusBadge');
@@ -45,8 +55,28 @@ const btnUndo = document.getElementById('btnUndo');
 const btnRedo = document.getElementById('btnRedo');
 const btnSave = document.getElementById('btnSave');
 const btnSaveAs = document.getElementById('btnSaveAs');
+const btnPhoto = document.getElementById('btnPhoto');
+const btnWalkPhoto = document.getElementById('btnWalkPhoto');
 const btnExportGlb = document.getElementById('btnExportGlb');
 const btnReload = document.getElementById('btnReload');
+
+const photoModalBackdrop = document.getElementById('photoModalBackdrop');
+const pmEngineBadge = document.getElementById('pmEngineBadge');
+const pmClose = document.getElementById('pmClose');
+const pmTierGroup = document.getElementById('pmTierGroup');
+const pmResolution = document.getElementById('pmResolution');
+const pmExposure = document.getElementById('pmExposure');
+const pmExpVal = document.getElementById('pmExpVal');
+const pmProgressWrap = document.getElementById('pmProgressWrap');
+const pmStageText = document.getElementById('pmStageText');
+const pmElapsedText = document.getElementById('pmElapsedText');
+const pmProgressBar = document.getElementById('pmProgressBar');
+const pmPreviewWrap = document.getElementById('pmPreviewWrap');
+const pmPreviewImg = document.getElementById('pmPreviewImg');
+const pmSavedInfo = document.getElementById('pmSavedInfo');
+const pmRenderBtn = document.getElementById('pmRenderBtn');
+const pmCancelBtn = document.getElementById('pmCancelBtn');
+const pmDownloadBtn = document.getElementById('pmDownloadBtn');
 
 const hudLeft = document.getElementById('hudLeft');
 const finishPicker = document.getElementById('finishPicker');
@@ -165,6 +195,8 @@ document.addEventListener('visibilitychange', () => {
 
 let materialMode = 'realistic'; // 'realistic' | 'plan'
 let qualityTier = 'medium'; // 'low' | 'medium' | 'high'
+let ceilingLightsMode = 'auto'; // 'auto' | 'on' | 'off'
+let lampsMode = 'auto'; // 'auto' | 'on' | 'off'
 let userOrbitRoof = false; // Manual roof toggle in 3D Orbit mode (Walk always shows roof)
 let userOrbitScenery = false; // Manual 5th-floor scenery toggle in 3D Orbit mode (Walk always shows scenery)
 let lastBounds = { center_x: 7, center_y: 6, span: 15 };
@@ -356,10 +388,13 @@ function applyQualityTier(tier, { notify = false } = {}) {
   }
   if (lightingRig) lightingRig.setQuality(tier);
   if (urbanScenery) urbanScenery.setQuality(tier);
-  furnitureManager.setLightingAndQuality(lightingRig?.presetKey || 'golden', tier);
+  furnitureManager.setLightingAndQuality(lightingRig?.presetKey || 'golden', tier, {
+    lampsMode,
+    autoLampScale: lightingRig?.getPreset()?.autoLampScale ?? 0.0,
+  });
   // On Low mode, disable extra real-time interior PointLights (Baked GI + emissive lenses light Night cleanly!)
   if (builtRefs?.interiorPointLights && lightingRig) {
-    const downScale = lightingRig.getPreset().downlightScale;
+    const downScale = lightingRig.getEffectiveDownlightScale();
     const lightsOn = downScale > 0.001 && tier !== 'low';
     for (const pl of builtRefs.interiorPointLights) {
       pl.light.intensity = lightsOn ? pl.baseIntensity * downScale : 0.0;
@@ -378,13 +413,15 @@ function applyQualityTier(tier, { notify = false } = {}) {
   markRenderDirty(4, { invalidateShadows: true });
 }
 
-function applyLightingPreset(presetKey, { rebake = true } = {}) {
+function syncInteriorLightingVisuals({ rebake = false } = {}) {
   if (!lightingRig) return;
-  lightingRig.applyPreset(presetKey);
   const preset = lightingRig.getPreset();
   if (urbanScenery) urbanScenery.updateMood(preset);
-  furnitureManager.setLightingAndQuality(presetKey, qualityTier);
-  const downScale = preset.downlightScale;
+  furnitureManager.setLightingAndQuality(lightingRig.presetKey, qualityTier, {
+    lampsMode,
+    autoLampScale: preset.autoLampScale ?? 0.0,
+  });
+  const downScale = lightingRig.getEffectiveDownlightScale();
   const lightsOn = downScale > 0.001;
   if (builtRefs?.ceilingLightDiffusers) {
     for (const d of builtRefs.ceilingLightDiffusers) {
@@ -405,13 +442,75 @@ function applyLightingPreset(presetKey, { rebake = true } = {}) {
       pl.light.visible = realLightsOn;
     }
   }
+  if (rebake && giBaker && state.scene) {
+    giBaker.scheduleBake(lightingRig.getGIBakeParams(), { delayMs: 140, includeRoof: true });
+  }
+  markRenderDirty(4, { invalidateShadows: true });
+}
+
+function syncSolarReadouts() {
+  if (!lightingRig) return;
+  const h = lightingRig.timeHours;
+  timeOfDaySlider.value = String(h);
+  timeOfDayReadout.textContent = `${formatTimeHours(h)} · ${describeTimeOfDay(h)}`;
+  const az = Math.round(lightingRig.azimuthOffsetDeg);
+  sunAzimuthSlider.value = String(az);
+  sunAzimuthReadout.textContent = `${az}°`;
+}
+
+function applyLightingPreset(presetKey, { rebake = true } = {}) {
+  if (!lightingRig) return;
+  lightingRig.applyPreset(presetKey);
+  syncSolarReadouts();
   for (const btn of lightingPills.querySelectorAll('.pill-btn')) {
     btn.classList.toggle('active', btn.dataset.preset === presetKey);
   }
-  if (rebake && giBaker && state.scene) {
-    giBaker.scheduleBake(lightingRig.getGIBakeParams(), { delayMs: 80, includeRoof: true });
+  syncInteriorLightingVisuals({ rebake });
+}
+
+let todSkyDebounce = null;
+function applyCustomSolarTime(hours, azDeg, { immediateSky = false, rebake = false } = {}) {
+  if (!lightingRig) return;
+  lightingRig.applyTimeOfDay(hours, azDeg, { rebuildSky: immediateSky });
+  syncSolarReadouts();
+  for (const btn of lightingPills.querySelectorAll('.pill-btn')) {
+    btn.classList.remove('active');
   }
-  markRenderDirty(4, { invalidateShadows: true });
+  syncInteriorLightingVisuals({ rebake });
+  if (!immediateSky) {
+    clearTimeout(todSkyDebounce);
+    todSkyDebounce = setTimeout(() => {
+      lightingRig.applyTimeOfDay(lightingRig.timeHours, lightingRig.azimuthOffsetDeg, { rebuildSky: true });
+      syncInteriorLightingVisuals({ rebake: true });
+    }, 110);
+  }
+}
+
+function setCeilingLightsMode(mode, { notify = false } = {}) {
+  ceilingLightsMode = mode;
+  if (lightingRig) lightingRig.setCeilingLightsMode(mode);
+  for (const btn of ceilingLightsPills.querySelectorAll('.pill-btn')) {
+    btn.classList.toggle('active', btn.dataset.clmode === mode);
+  }
+  syncInteriorLightingVisuals({ rebake: true });
+  if (notify) showToast(`Ceiling lights: ${mode.toUpperCase()}`);
+}
+
+function setLampsMode(mode, { notify = false } = {}) {
+  lampsMode = mode;
+  for (const btn of lampsPills.querySelectorAll('.pill-btn')) {
+    btn.classList.toggle('active', btn.dataset.lampmode === mode);
+  }
+  syncInteriorLightingVisuals({ rebake: false });
+  if (notify) showToast(`Furniture lamps: ${mode.toUpperCase()}`);
+}
+
+function toggleAllInteriorLights() {
+  const currentlyOn = (lightingRig?.getEffectiveDownlightScale() ?? 0) > 0.01 || lampsMode === 'on';
+  const next = currentlyOn ? 'off' : 'on';
+  setCeilingLightsMode(next, { notify: false });
+  setLampsMode(next, { notify: false });
+  showToast(next === 'on' ? 'Interior lights switched ON' : 'Interior lights switched OFF');
 }
 
 function applyMaterialMode(mode, { notify = false } = {}) {
@@ -600,6 +699,10 @@ const walkthrough = new WalkthroughController({
     walkLockHint.classList.toggle('hidden', locked);
   },
   onRequestExit: () => {
+    if (!photoModalBackdrop.classList.contains('hidden')) {
+      closePhotoModal();
+      return;
+    }
     if (!renderPopover.classList.contains('hidden')) {
       renderPopover.classList.add('hidden');
       btnRenderMenu.classList.remove('active');
@@ -1199,7 +1302,7 @@ function rebuildPlanVisuals({ resetWalkSpawn = false } = {}) {
     scene.remove(planGroup);
     disposeObject3D(planGroup);
   }
-  const downScale = lightingRig ? lightingRig.getPreset().downlightScale : 0.6;
+  const downScale = lightingRig ? lightingRig.getEffectiveDownlightScale() : 0.6;
   builtRefs = buildSceneObjects(state.scene, {
     showLabels: showLabels && cameraMode !== 'walk',
     materialLibrary,
@@ -1260,10 +1363,13 @@ function applyPlanState(next, { refitCamera = false, furnitureOnly = false } = {
   }
   syncToolbar();
 
-  // Cancel stale GLB fetches & close open finish picker on file switch
+  // Cancel stale GLB fetches & close open finish/photo modals on file switch
   if (switchedFile) {
     furnitureManager.resetForPlanSwitch();
     closeFinishPicker();
+    closePhotoModal();
+    pmPreviewWrap.classList.add('hidden');
+    pmDownloadBtn.classList.add('hidden');
   }
 
   // Sync 3D furniture visibility & meshes BEFORE attaching pick lists
@@ -1272,7 +1378,10 @@ function applyPlanState(next, { refitCamera = false, furnitureOnly = false } = {
   furnitureManager.setCameraMode(cameraMode);
   furnitureManager.setVisible(showFurniture && hasFurn);
   furnitureManager.syncPlacements(state.furniture || []);
-  furnitureManager.setLightingAndQuality(lightingRig?.presetKey || 'golden', qualityTier);
+  furnitureManager.setLightingAndQuality(lightingRig?.presetKey || 'golden', qualityTier, {
+    lampsMode,
+    autoLampScale: lightingRig?.getPreset()?.autoLampScale ?? 0.0,
+  });
 
   if ((furnitureOnly || sceneUnchanged) && !switchedFile && !refitCamera) {
     interaction.attachFurniture(furnitureManager);
@@ -1608,6 +1717,44 @@ lightingPills.addEventListener('click', (ev) => {
   applyLightingPreset(btn.dataset.preset, { rebake: true });
 });
 
+timeOfDaySlider.addEventListener('input', () => {
+  applyCustomSolarTime(parseFloat(timeOfDaySlider.value), parseFloat(sunAzimuthSlider.value), {
+    immediateSky: false,
+    rebake: false,
+  });
+});
+timeOfDaySlider.addEventListener('change', () => {
+  applyCustomSolarTime(parseFloat(timeOfDaySlider.value), parseFloat(sunAzimuthSlider.value), {
+    immediateSky: true,
+    rebake: true,
+  });
+});
+
+sunAzimuthSlider.addEventListener('input', () => {
+  applyCustomSolarTime(parseFloat(timeOfDaySlider.value), parseFloat(sunAzimuthSlider.value), {
+    immediateSky: false,
+    rebake: false,
+  });
+});
+sunAzimuthSlider.addEventListener('change', () => {
+  applyCustomSolarTime(parseFloat(timeOfDaySlider.value), parseFloat(sunAzimuthSlider.value), {
+    immediateSky: true,
+    rebake: true,
+  });
+});
+
+ceilingLightsPills.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('.pill-btn');
+  if (!btn?.dataset?.clmode) return;
+  setCeilingLightsMode(btn.dataset.clmode, { notify: true });
+});
+
+lampsPills.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('.pill-btn');
+  if (!btn?.dataset?.lampmode) return;
+  setLampsMode(btn.dataset.lampmode, { notify: true });
+});
+
 materialPills.addEventListener('click', (ev) => {
   const btn = ev.target.closest('.pill-btn');
   if (!btn?.dataset?.mat) return;
@@ -1735,6 +1882,258 @@ btnExportGlb.addEventListener('click', async () => {
   }
 });
 
+// --- 3-Tier Offline Photorealistic Photo Renderer (Walking View & 3D Orbit) ---
+let selectedRenderTier = 'medium';
+let activeRenderJobId = null;
+let renderPollTimer = null;
+let renderCapsLoaded = false;
+
+async function loadRenderCapabilities() {
+  try {
+    const caps = await apiJson('/api/render/capabilities');
+    renderCapsLoaded = true;
+    const hasBlender = Boolean(caps.blender_available);
+    pmEngineBadge.textContent = hasBlender
+      ? `Offline Path Tracer Ready · ${caps.blender_version || 'Blender Cycles + Intel OIDN'}`
+      : 'Light tier ready (install Blender in tools/blender/ for Cycles Medium/Heavy)';
+    for (const btn of pmTierGroup.querySelectorAll('.pm-tier-card')) {
+      const t = btn.dataset.tier;
+      const avail = t === 'light' || hasBlender;
+      btn.disabled = !avail;
+    }
+    if (!hasBlender && selectedRenderTier !== 'light') {
+      selectRenderTier('light');
+    }
+  } catch (_) {
+    pmEngineBadge.textContent = 'Light tier available';
+  }
+}
+
+function selectRenderTier(tier) {
+  selectedRenderTier = tier;
+  for (const btn of pmTierGroup.querySelectorAll('.pm-tier-card')) {
+    btn.classList.toggle('active', btn.dataset.tier === tier);
+  }
+  if (tier === 'medium') pmResolution.value = '1280x720';
+  else pmResolution.value = '1920x1080';
+}
+
+function openPhotoModal() {
+  if (document.pointerLockElement) {
+    document.exitPointerLock?.();
+  }
+  walkthrough.setPaused(true);
+  photoModalBackdrop.classList.remove('hidden');
+  if (!renderCapsLoaded) {
+    loadRenderCapabilities();
+  }
+}
+
+function closePhotoModal() {
+  photoModalBackdrop.classList.add('hidden');
+  walkthrough.setPaused(false);
+}
+
+function captureActiveCameraParams() {
+  const cam = cameraMode === 'walk' ? walkCamera : perspCamera;
+  cam.updateMatrixWorld(true);
+  const eye = new THREE.Vector3();
+  const dir = new THREE.Vector3();
+  cam.getWorldPosition(eye);
+  cam.getWorldDirection(dir);
+  const target = eye.clone().add(dir.multiplyScalar(4.0));
+  return {
+    eye: [Number(eye.x.toFixed(5)), Number(eye.y.toFixed(5)), Number(eye.z.toFixed(5))],
+    target: [Number(target.x.toFixed(5)), Number(target.y.toFixed(5)), Number(target.z.toFixed(5))],
+    fov_deg: Number(cam.fov || 68),
+  };
+}
+
+async function captureLightSupersampledPng(targetW, targetH, exposureEv = 0.0) {
+  const prevW = Math.max(1, viewport.clientWidth);
+  const prevH = Math.max(1, viewport.clientHeight);
+  const prevPr = renderer.getPixelRatio();
+  const prevExposure = renderer.toneMappingExposure;
+  const cam = cameraMode === 'walk' ? walkCamera : activeCamera;
+  const prevAspect = cam.aspect;
+  const prevLeft = cam.left;
+  const prevRight = cam.right;
+  const prevLabels = builtRefs?.labelGroup ? builtRefs.labelGroup.visible : false;
+
+  try {
+    if (builtRefs?.labelGroup) builtRefs.labelGroup.visible = false;
+    renderer.toneMappingExposure = prevExposure * Math.pow(2, Number(exposureEv || 0));
+    renderer.setPixelRatio(1.0);
+    renderer.setSize(targetW, targetH, false);
+    if (cam.isPerspectiveCamera) {
+      cam.aspect = targetW / targetH;
+      cam.updateProjectionMatrix();
+    } else if (cam.isOrthographicCamera) {
+      const halfH = Math.abs(cam.top || 10);
+      const asp = targetW / targetH;
+      cam.left = -halfH * asp;
+      cam.right = halfH * asp;
+      cam.updateProjectionMatrix();
+    }
+    // Render synchronously/explicitly right before reading the drawing buffer so canvas.toDataURL() is never blank
+    if (renderPipeline && typeof renderPipeline.renderAsync === 'function') {
+      await renderPipeline.renderAsync();
+    } else if (renderPipeline) {
+      renderPipeline.render();
+    } else {
+      renderer.render(scene, cam);
+    }
+    return canvas.toDataURL('image/png');
+  } finally {
+    if (builtRefs?.labelGroup) builtRefs.labelGroup.visible = prevLabels;
+    renderer.toneMappingExposure = prevExposure;
+    renderer.setPixelRatio(prevPr);
+    renderer.setSize(prevW, prevH, false);
+    if (cam.isPerspectiveCamera) {
+      cam.aspect = prevAspect;
+      cam.updateProjectionMatrix();
+    } else if (cam.isOrthographicCamera) {
+      cam.left = prevLeft;
+      cam.right = prevRight;
+      cam.updateProjectionMatrix();
+    }
+    markRenderDirty(3);
+  }
+}
+
+function showCompletedPhoto(job) {
+  pmProgressWrap.classList.add('hidden');
+  pmCancelBtn.classList.add('hidden');
+  pmRenderBtn.disabled = false;
+  pmRenderBtn.textContent = 'Render Again';
+  pmPreviewWrap.classList.remove('hidden');
+  const imgUrl = `${job.image_url}?t=${Date.now()}`;
+  pmPreviewImg.src = imgUrl;
+  pmSavedInfo.textContent = `Saved: ${job.saved_path || job.filename} (${job.width}×${job.height} · ${job.elapsed_s}s)`;
+  pmDownloadBtn.href = `${job.image_url}?download=1`;
+  pmDownloadBtn.download = job.filename || 'render.png';
+  pmDownloadBtn.classList.remove('hidden');
+  showToast(`Rendered ${job.filename} (${job.elapsed_s}s)`, 'ok');
+}
+
+async function startPhotoRender() {
+  if (activeRenderJobId) return;
+  const [wStr, hStr] = String(pmResolution.value || '1920x1080').split('x');
+  const width = parseInt(wStr, 10) || 1920;
+  const height = parseInt(hStr, 10) || 1080;
+  const exposureEv = parseFloat(pmExposure.value || '0') || 0.0;
+
+  pmRenderBtn.disabled = true;
+  pmDownloadBtn.classList.add('hidden');
+  pmProgressWrap.classList.remove('hidden');
+  pmProgressBar.style.width = '5%';
+  pmElapsedText.textContent = '0.0s';
+
+  if (selectedRenderTier === 'light') {
+    pmStageText.textContent = `Capturing ${width}×${height} HQ snapshot…`;
+    try {
+      const dataUrl = await captureLightSupersampledPng(width, height, exposureEv);
+      pmProgressBar.style.width = '75%';
+      const job = await apiJson('/api/render/start', {
+        method: 'POST',
+        body: JSON.stringify({ tier: 'light', width, height, png_base64: dataUrl }),
+      });
+      showCompletedPhoto(job);
+    } catch (err) {
+      pmProgressWrap.classList.add('hidden');
+      pmRenderBtn.disabled = false;
+      showToast(err.message || 'Light snapshot failed', 'error');
+    }
+    return;
+  }
+
+  pmStageText.textContent = 'Exporting / loading cached 3D scene…';
+  pmCancelBtn.classList.remove('hidden');
+  try {
+    const job = await apiJson('/api/render/start', {
+      method: 'POST',
+      body: JSON.stringify({
+        tier: selectedRenderTier,
+        width,
+        height,
+        exposure_ev: exposureEv,
+        lighting_preset: lightingRig?.presetKey || 'golden',
+        sun_elevation_deg: lightingRig?.getPreset()?.elevationDeg ?? 14.5,
+        sun_azimuth_deg: lightingRig?.getPreset()?.azimuthDeg ?? -58.0,
+        ceiling_lights_mode: ceilingLightsMode,
+        lamps_mode: lampsMode,
+        camera: captureActiveCameraParams(),
+      }),
+    });
+    activeRenderJobId = job.job_id;
+    const poll = async () => {
+      if (!activeRenderJobId) return;
+      try {
+        const st = await apiJson(`/api/render/status/${encodeURIComponent(activeRenderJobId)}`);
+        pmProgressBar.style.width = `${Math.max(4, Math.round((st.progress || 0) * 100))}%`;
+        pmStageText.textContent = st.stage || st.status;
+        pmElapsedText.textContent = `${Number(st.elapsed_s || 0).toFixed(1)}s`;
+        if (st.status === 'completed') {
+          activeRenderJobId = null;
+          clearTimeout(renderPollTimer);
+          showCompletedPhoto(st);
+          return;
+        }
+        if (st.status === 'cancelled' || st.status === 'error') {
+          activeRenderJobId = null;
+          clearTimeout(renderPollTimer);
+          pmProgressWrap.classList.add('hidden');
+          pmCancelBtn.classList.add('hidden');
+          pmRenderBtn.disabled = false;
+          if (st.status === 'error') showToast(st.error || 'Cycles render failed', 'error');
+          else showToast('Render cancelled');
+          return;
+        }
+        renderPollTimer = setTimeout(poll, 850);
+      } catch (err) {
+        activeRenderJobId = null;
+        pmCancelBtn.classList.add('hidden');
+        pmRenderBtn.disabled = false;
+        showToast(err.message, 'error');
+      }
+    };
+    renderPollTimer = setTimeout(poll, 600);
+  } catch (err) {
+    activeRenderJobId = null;
+    pmProgressWrap.classList.add('hidden');
+    pmCancelBtn.classList.add('hidden');
+    pmRenderBtn.disabled = false;
+    showToast(err.message || 'Failed to start Cycles render', 'error');
+  }
+}
+
+pmTierGroup.addEventListener('click', (ev) => {
+  const card = ev.target.closest('.pm-tier-card');
+  if (!card || card.disabled) return;
+  selectRenderTier(card.dataset.tier);
+});
+pmExposure.addEventListener('input', () => {
+  const v = parseFloat(pmExposure.value || '0');
+  pmExpVal.textContent = (v > 0 ? `+${v.toFixed(1)}` : v.toFixed(1));
+});
+btnPhoto.addEventListener('click', openPhotoModal);
+btnWalkPhoto.addEventListener('click', (ev) => {
+  ev.stopPropagation();
+  openPhotoModal();
+});
+pmClose.addEventListener('click', closePhotoModal);
+photoModalBackdrop.addEventListener('click', (ev) => {
+  if (ev.target === photoModalBackdrop) closePhotoModal();
+});
+pmRenderBtn.addEventListener('click', startPhotoRender);
+pmCancelBtn.addEventListener('click', async () => {
+  if (!activeRenderJobId) return;
+  const jid = activeRenderJobId;
+  try {
+    await apiJson(`/api/render/cancel/${encodeURIComponent(jid)}`, { method: 'POST', body: '{}' });
+  } catch (_) {}
+});
+
 btnReload.addEventListener('click', async () => {
   if (state.dirty && !window.confirm(`Reload ${state.file} from disk and discard unsaved changes?`)) return;
   interaction.setBusy(true);
@@ -1755,7 +2154,18 @@ window.addEventListener('keydown', (ev) => {
   const mod = ev.ctrlKey || ev.metaKey;
   const keyLower = ev.key.toLowerCase();
 
-  // Global camera mode switching works from any mode (including Walk mode)
+  // Global camera mode & lighting shortcuts work from any mode (including Walk mode)
+  if (!mod && keyLower === 'p') {
+    ev.preventDefault();
+    if (!photoModalBackdrop.classList.contains('hidden')) closePhotoModal();
+    else openPhotoModal();
+    return;
+  }
+  if (!mod && keyLower === 'i') {
+    ev.preventDefault();
+    toggleAllInteriorLights();
+    return;
+  }
   if (!mod && ev.key === '1') {
     setCameraMode('walk', { resetWalkSpawn: cameraMode !== 'walk' });
     return;
@@ -1802,6 +2212,10 @@ window.addEventListener('keydown', (ev) => {
     return;
   }
   if (ev.key === 'Escape') {
+    if (!photoModalBackdrop.classList.contains('hidden')) {
+      closePhotoModal();
+      return;
+    }
     renderPopover.classList.add('hidden');
     btnRenderMenu.classList.remove('active');
     closeFinishPicker();

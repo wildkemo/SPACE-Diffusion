@@ -147,6 +147,141 @@ export const LIGHTING_PRESETS = {
   },
 };
 
+// Preset quick-jump clock hours (24h solar clock)
+export const PRESET_TIME_HOURS = {
+  sunrise: 6.25,
+  daylight: 12.5,
+  golden: 17.25,
+  sunset: 18.6,
+  blue_hour: 19.65,
+  night: 22.5,
+};
+
+// 24-hour atmospheric keyframe curve for smooth continuous Time-of-Day interpolation
+const TIME_KEYFRAMES = [
+  { h: 0.0, preset: 'night' },
+  { h: 4.5, preset: 'night' },
+  { h: 5.5, preset: 'blue_hour' },
+  { h: 6.3, preset: 'sunrise' },
+  { h: 9.2, preset: 'daylight' },
+  { h: 14.5, preset: 'daylight' },
+  { h: 17.25, preset: 'golden' },
+  { h: 18.6, preset: 'sunset' },
+  { h: 19.65, preset: 'blue_hour' },
+  { h: 21.0, preset: 'night' },
+  { h: 24.0, preset: 'night' },
+];
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function lerpVec3(a, b, t) {
+  return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+}
+
+function lerpHex(hexA, hexB, t) {
+  const rA = (hexA >> 16) & 255, gA = (hexA >> 8) & 255, bA = hexA & 255;
+  const rB = (hexB >> 16) & 255, gB = (hexB >> 8) & 255, bB = hexB & 255;
+  const r = Math.round(lerp(rA, rB, t));
+  const g = Math.round(lerp(gA, gB, t));
+  const b = Math.round(lerp(bA, bB, t));
+  return (r << 16) | (g << 8) | b;
+}
+
+export function formatTimeHours(hours) {
+  const hNorm = ((Number(hours) % 24) + 24) % 24;
+  const hh = Math.floor(hNorm);
+  const mm = Math.round((hNorm - hh) * 60) % 60;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+export function describeTimeOfDay(hours) {
+  const h = ((Number(hours) % 24) + 24) % 24;
+  if (h < 5.0 || h >= 20.5) return 'Night';
+  if (h < 6.0) return 'Dawn';
+  if (h < 7.5) return 'Sunrise';
+  if (h < 11.0) return 'Morning';
+  if (h < 15.5) return 'Midday';
+  if (h < 18.0) return 'Golden Hour';
+  if (h < 19.1) return 'Sunset';
+  return 'Blue Hour';
+}
+
+/**
+ * Compute a physically continuous lighting state for any 24-hour clock time `timeHours`
+ * and compass offset `azimuthOffsetDeg` (0..360 deg).
+ */
+export function computeSolarLightingState(timeHours, azimuthOffsetDeg = 0) {
+  const h = ((Number(timeHours) % 24) + 24) % 24;
+  let k0 = TIME_KEYFRAMES[0];
+  let k1 = TIME_KEYFRAMES[TIME_KEYFRAMES.length - 1];
+  for (let i = 0; i < TIME_KEYFRAMES.length - 1; i++) {
+    if (h >= TIME_KEYFRAMES[i].h && h <= TIME_KEYFRAMES[i + 1].h) {
+      k0 = TIME_KEYFRAMES[i];
+      k1 = TIME_KEYFRAMES[i + 1];
+      break;
+    }
+  }
+  const span = Math.max(1e-4, k1.h - k0.h);
+  const rawT = Math.max(0, Math.min(1, (h - k0.h) / span));
+  // Smoothstep for natural twilight transitions
+  const t = rawT * rawT * (3 - 2 * rawT);
+
+  const p0 = LIGHTING_PRESETS[k0.preset];
+  const p1 = LIGHTING_PRESETS[k1.preset];
+
+  // Smooth physical solar arc: peaks at +54 deg at 12:30, crosses 0 deg around 06:00 & 19:00
+  const phase = ((h - 6.0) / 13.0) * Math.PI;
+  const sinArc = Math.sin(phase);
+  const elevationDeg = sinArc >= 0 ? sinArc * 54.0 : Math.max(-24.0, sinArc * 28.0);
+  // Natural East (+90) -> South (0) -> West (-90) arc plus user compass rotation
+  const baseAzimuth = 96.0 - ((h - 6.0) / 13.0) * 192.0;
+  const azimuthDeg = baseAzimuth + Number(azimuthOffsetDeg || 0);
+
+  // Auto interior downlights ramp smoothly from sunset into night
+  const autoDownlight =
+    elevationDeg >= 8.0
+      ? 0.0
+      : elevationDeg <= -6.0
+        ? 2.35
+        : lerp(0.0, 2.35, Math.min(1, Math.max(0, (8.0 - elevationDeg) / 14.0)));
+
+  const autoLampScale =
+    elevationDeg >= 10.0
+      ? 0.0
+      : elevationDeg <= -4.0
+        ? 0.85
+        : lerp(0.0, 0.85, Math.min(1, Math.max(0, (10.0 - elevationDeg) / 14.0)));
+
+  return {
+    label: describeTimeOfDay(h),
+    timeHours: h,
+    azimuthOffsetDeg: Number(azimuthOffsetDeg || 0),
+    elevationDeg,
+    azimuthDeg,
+    sunColor: lerpVec3(p0.sunColor, p1.sunColor, t),
+    sunIntensity: lerp(p0.sunIntensity, p1.sunIntensity, t),
+    skyZenith: lerpVec3(p0.skyZenith, p1.skyZenith, t),
+    skyMid: lerpVec3(p0.skyMid, p1.skyMid, t),
+    skyHorizon: lerpVec3(p0.skyHorizon, p1.skyHorizon, t),
+    cloudLit: lerpVec3(p0.cloudLit, p1.cloudLit, t),
+    cloudShadow: lerpVec3(p0.cloudShadow, p1.cloudShadow, t),
+    cloudDensity: lerp(p0.cloudDensity, p1.cloudDensity, t),
+    groundColor: lerpVec3(p0.groundColor, p1.groundColor, t),
+    envIntensity: lerp(p0.envIntensity, p1.envIntensity, t),
+    hemiIntensity: lerp(p0.hemiIntensity, p1.hemiIntensity, t),
+    downlightScale: autoDownlight,
+    autoLampScale,
+    cityGlow: lerp(p0.cityGlow, p1.cityGlow, t),
+    stars: lerp(p0.stars, p1.stars, t),
+    exposure: lerp(p0.exposure, p1.exposure, t),
+    fogColor: lerpHex(p0.fogColor, p1.fogColor, t),
+    fogDensity: lerp(p0.fogDensity, p1.fogDensity, t),
+    studioBg: lerpHex(p0.studioBg, p1.studioBg, t),
+  };
+}
+
 export function sunDirectionFromPreset(preset) {
   const elev = THREE.MathUtils.degToRad(Math.max(preset.elevationDeg, 4.0));
   const azim = THREE.MathUtils.degToRad(preset.azimuthDeg);
@@ -320,6 +455,10 @@ export class LightingRig {
     this.renderer = renderer;
     this.scene = scene;
     this.presetKey = 'golden';
+    this.timeHours = PRESET_TIME_HOURS.golden;
+    this.azimuthOffsetDeg = 0;
+    this.ceilingLightsMode = 'auto'; // 'auto' | 'on' | 'off'
+    this._activeState = computeSolarLightingState(this.timeHours, this.azimuthOffsetDeg);
     this.quality = 'medium';
     this.mode = '3d';
     this.sceneryVisible = false;
@@ -327,7 +466,8 @@ export class LightingRig {
     this.bounds = { center_x: 5, center_y: 4, span: 14 };
 
     this.pmrem = new THREE.PMREMGenerator(renderer);
-    this._cache = new Map(); // presetKey -> { rawSkyTex, envRT }
+    this._cache = new Map(); // cacheKey -> { rawSkyTex, envRT }
+    this._maxSkyCache = 12;
 
     // 1. Subtle hemisphere ambient fallback (kept low when GI is active for rich shadow contrast)
     this.hemiLight = new THREE.HemisphereLight(0xf6c99b, 0x3b312a, 0.25);
@@ -356,7 +496,19 @@ export class LightingRig {
   }
 
   getPreset() {
-    return LIGHTING_PRESETS[this.presetKey] || LIGHTING_PRESETS.golden;
+    return this._activeState || LIGHTING_PRESETS[this.presetKey] || LIGHTING_PRESETS.golden;
+  }
+
+  getEffectiveDownlightScale() {
+    const p = this.getPreset();
+    if (this.ceilingLightsMode === 'on') return 2.15;
+    if (this.ceilingLightsMode === 'off') return 0.0;
+    return Number(p.downlightScale || 0.0);
+  }
+
+  setCeilingLightsMode(mode) {
+    if (mode !== 'auto' && mode !== 'on' && mode !== 'off') mode = 'auto';
+    this.ceilingLightsMode = mode;
   }
 
   getSunDirection() {
@@ -394,23 +546,36 @@ export class LightingRig {
   }
 
   _getOrBuildSkyAssets(key, preset) {
-    if (this._cache.has(key)) return this._cache.get(key);
+    if (this._cache.has(key)) {
+      const hit = this._cache.get(key);
+      this._cache.delete(key);
+      this._cache.set(key, hit);
+      return hit;
+    }
     const sunVisDir = sunVisualDirectionFromPreset(preset);
     const rawSkyTex = generateHDRSkyTexture(preset, sunVisDir);
     const envRT = this.pmrem.fromEquirectangular(rawSkyTex);
     const entry = { rawSkyTex, envRT };
     this._cache.set(key, entry);
+    while (this._cache.size > this._maxSkyCache) {
+      const oldestKey = this._cache.keys().next().value;
+      const old = this._cache.get(oldestKey);
+      this._cache.delete(oldestKey);
+      if (old) {
+        old.rawSkyTex.dispose();
+        old.envRT.dispose();
+      }
+    }
     return entry;
   }
 
-  applyPreset(key) {
-    if (!LIGHTING_PRESETS[key]) key = 'golden';
-    this.presetKey = key;
-    const p = this.getPreset();
-
-    const { rawSkyTex, envRT } = this._getOrBuildSkyAssets(key, p);
-    this._currentSkyTex = rawSkyTex;
-    this.scene.environment = envRT.texture;
+  _applyState(p, { cacheKey, rebuildSky = true } = {}) {
+    this._activeState = p;
+    if (rebuildSky) {
+      const { rawSkyTex, envRT } = this._getOrBuildSkyAssets(cacheKey, p);
+      this._currentSkyTex = rawSkyTex;
+      this.scene.environment = envRT.texture;
+    }
 
     this.sunLight.color.setRGB(p.sunColor[0], p.sunColor[1], p.sunColor[2]);
     this.sunLight.intensity = p.sunIntensity;
@@ -421,6 +586,31 @@ export class LightingRig {
     this.fitBounds(this.bounds);
     this._syncBackdrop();
     this.invalidateShadows();
+  }
+
+  applyPreset(key) {
+    if (!LIGHTING_PRESETS[key]) key = 'golden';
+    this.presetKey = key;
+    this.timeHours = PRESET_TIME_HOURS[key] ?? 17.25;
+    const base = LIGHTING_PRESETS[key];
+    const p = {
+      ...base,
+      timeHours: this.timeHours,
+      azimuthOffsetDeg: this.azimuthOffsetDeg,
+      azimuthDeg: base.azimuthDeg + this.azimuthOffsetDeg,
+      autoLampScale: key === 'night' ? 0.70 : key === 'blue_hour' ? 0.90 : key === 'sunset' ? 0.45 : 0.0,
+    };
+    const cKey = `preset:${key}:az${Math.round(this.azimuthOffsetDeg / 5) * 5}`;
+    this._applyState(p, { cacheKey: cKey, rebuildSky: true });
+  }
+
+  applyTimeOfDay(timeHours, azimuthOffsetDeg = this.azimuthOffsetDeg, { rebuildSky = true } = {}) {
+    this.timeHours = ((Number(timeHours) % 24) + 24) % 24;
+    this.azimuthOffsetDeg = ((Number(azimuthOffsetDeg) % 360) + 360) % 360;
+    const p = computeSolarLightingState(this.timeHours, this.azimuthOffsetDeg);
+    this.presetKey = `custom_${Math.round(this.timeHours * 4)}`;
+    const cKey = `tod:${Math.round(this.timeHours * 4)}:az${Math.round(this.azimuthOffsetDeg / 10) * 10}`;
+    this._applyState(p, { cacheKey: cKey, rebuildSky });
   }
 
   setCameraAndSceneryMode(mode, sceneryVisible) {
@@ -490,13 +680,13 @@ export class LightingRig {
     const p = this.getPreset();
     const s = this.getSunDirection();
     return {
-      presetKey: this.presetKey,
+      presetKey: `${this.presetKey}_az${Math.round(this.azimuthOffsetDeg / 10) * 10}_cl${this.ceilingLightsMode}`,
       sunDir: [s.x, s.y, s.z],
       sunColor: p.sunColor,
       sunIntensity: p.sunIntensity,
       skyZenith: p.skyZenith,
       skyHorizon: p.skyHorizon,
-      downlightScale: p.downlightScale,
+      downlightScale: this.getEffectiveDownlightScale(),
     };
   }
 

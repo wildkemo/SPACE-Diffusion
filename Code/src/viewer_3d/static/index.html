@@ -48,7 +48,11 @@
             </div>
 
             <div class="pop-row">
-              <span class="pop-label">Lighting &amp; Sky</span>
+              <div class="pop-label-row">
+                <span class="pop-label">Time of Day</span>
+                <span id="timeOfDayReadout" class="pop-readout">17:15 · Golden Hour</span>
+              </div>
+              <input id="timeOfDaySlider" class="pop-slider" type="range" min="0" max="24" step="0.25" value="17.25" title="24-hour solar clock (00:00 – 24:00)" />
               <div class="pop-pills pop-grid-3" id="lightingPills">
                 <button class="pill-btn" data-preset="sunrise">Sunrise</button>
                 <button class="pill-btn" data-preset="daylight">Daylight</button>
@@ -56,6 +60,32 @@
                 <button class="pill-btn" data-preset="sunset">Sunset</button>
                 <button class="pill-btn" data-preset="blue_hour">Blue Hour</button>
                 <button class="pill-btn" data-preset="night">Night</button>
+              </div>
+            </div>
+
+            <div class="pop-row">
+              <div class="pop-label-row">
+                <span class="pop-label">Sun Direction</span>
+                <span id="sunAzimuthReadout" class="pop-readout">0°</span>
+              </div>
+              <input id="sunAzimuthSlider" class="pop-slider" type="range" min="0" max="360" step="5" value="0" title="Rotate solar compass to stream sunlight through any window" />
+            </div>
+
+            <div class="pop-row">
+              <span class="pop-label">Ceiling Downlights <span class="pop-hint">(Key I)</span></span>
+              <div class="pop-pills" id="ceilingLightsPills">
+                <button class="pill-btn active" data-clmode="auto" title="Follow solar time of day">Auto</button>
+                <button class="pill-btn" data-clmode="on" title="Force ceiling downlights ON regardless of time of day">On</button>
+                <button class="pill-btn" data-clmode="off" title="Force ceiling downlights OFF regardless of time of day">Off</button>
+              </div>
+            </div>
+
+            <div class="pop-row">
+              <span class="pop-label">Furniture Lamps</span>
+              <div class="pop-pills" id="lampsPills">
+                <button class="pill-btn active" data-lampmode="auto" title="Follow solar time of day">Auto</button>
+                <button class="pill-btn" data-lampmode="on" title="Force floor & table lamps ON regardless of time of day">On</button>
+                <button class="pill-btn" data-lampmode="off" title="Force floor & table lamps OFF regardless of time of day">Off</button>
               </div>
             </div>
 
@@ -95,6 +125,7 @@
         <span class="sep"></span>
         <button id="btnSave" class="tool-btn primary" disabled title="Save changes to source JSON (Ctrl+S)">Save</button>
         <button id="btnSaveAs" class="tool-btn" title="Save edited JSON to a new filename">Save As</button>
+        <button id="btnPhoto" class="tool-btn" title="Render photorealistic PNG photo from current camera / Walking View (Key P)">📷 Photo</button>
         <button id="btnExportGlb" class="tool-btn" title="Export full furnished 3D floorplan as a 3ds Max-ready .glb file">Export GLB</button>
         <button id="btnReload" class="tool-btn" title="Discard unsaved changes and reload from disk">Reload</button>
       </div>
@@ -192,6 +223,7 @@
         <div class="walk-top-pill hud-card">
           <span id="walkRoomLabel">Inside Apartment</span>
           <span id="walkLockHint" class="walk-lock-hint">Click viewport to look around</span>
+          <button id="btnWalkPhoto" class="ctx-btn accent walk-photo-btn" title="Render photorealistic PNG from this view (Key P)">📷 Photo (P)</button>
         </div>
         <div id="walkCrosshair" class="walk-crosshair hidden"></div>
         <div id="walkDoorPrompt" class="walk-door-prompt hud-card hidden">[E] Open Door</div>
@@ -200,8 +232,74 @@
           <span><b>Shift</b> fast</span>
           <span><b>Mouse</b> look</span>
           <span><b>E</b> door</span>
+          <span><b>I</b> lights</span>
+          <span><b>P</b> photo</span>
           <span><b>R</b> respawn</span>
           <span><b>Esc / 3</b> exit</span>
+        </div>
+      </div>
+
+      <!-- Offline Photorealistic Render Photo Modal -->
+      <div id="photoModalBackdrop" class="photo-modal-backdrop hidden">
+        <div class="photo-modal hud-card" role="dialog" aria-label="Render Photorealistic Photo">
+          <div class="pm-header">
+            <div>
+              <div class="pm-title">Render Photorealistic Photo</div>
+              <div id="pmEngineBadge" class="pm-sub">Checking offline engines…</div>
+            </div>
+            <button id="pmClose" class="ctx-btn" title="Close (Esc)">✕</button>
+          </div>
+
+          <div class="pm-tiers" id="pmTierGroup">
+            <button class="pm-tier-card" data-tier="light">
+              <div class="pm-tier-name">Light · Instant HQ</div>
+              <div class="pm-tier-desc">In-browser supersampled PNG (~1–2s)</div>
+            </button>
+            <button class="pm-tier-card active" data-tier="medium">
+              <div class="pm-tier-name">Medium · Cycles Fast</div>
+              <div class="pm-tier-desc">Cycles CPU · 32 spp + Intel OIDN (~20s)</div>
+            </button>
+            <button class="pm-tier-card" data-tier="heavy">
+              <div class="pm-tier-name">Heavy · Cycles Photoreal</div>
+              <div class="pm-tier-desc">Cycles CPU · 96 spp · 8-bounce GI (~1–3m)</div>
+            </button>
+          </div>
+
+          <div class="pm-controls">
+            <label class="pm-field">
+              <span>Resolution</span>
+              <select id="pmResolution" class="fp-select">
+                <option value="1280x720">1280 × 720 (HD · Fast)</option>
+                <option value="1920x1080" selected>1920 × 1080 (Full HD)</option>
+                <option value="2560x1440">2560 × 1440 (2K QHD)</option>
+              </select>
+            </label>
+            <label class="pm-field">
+              <span>Exposure (<b id="pmExpVal">0.0</b> EV)</span>
+              <input id="pmExposure" type="range" min="-1.5" max="1.5" step="0.1" value="0.0" />
+            </label>
+          </div>
+
+          <div id="pmProgressWrap" class="pm-progress-wrap hidden">
+            <div class="pm-progress-row">
+              <span id="pmStageText">Preparing scene…</span>
+              <span id="pmElapsedText">0.0s</span>
+            </div>
+            <div class="pm-progress-track">
+              <div id="pmProgressBar" class="pm-progress-bar" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div id="pmPreviewWrap" class="pm-preview-wrap hidden">
+            <img id="pmPreviewImg" class="pm-preview-img" alt="Rendered photorealistic view" />
+            <div id="pmSavedInfo" class="pm-saved-info"></div>
+          </div>
+
+          <div class="pm-footer">
+            <button id="pmRenderBtn" class="tool-btn primary">Render Photo</button>
+            <button id="pmCancelBtn" class="ctx-btn warn hidden">Cancel Render</button>
+            <a id="pmDownloadBtn" class="tool-btn hidden" download="render.png">Download PNG</a>
+          </div>
         </div>
       </div>
 

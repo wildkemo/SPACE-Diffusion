@@ -83,4 +83,6 @@ missing-3d-assets/
 assets/sh3d_glb/
 assets/ambientcg/
 Code/.furniture_glb_cache/
+Code/.render_scene_cache/
+tools/blender/
 exports/

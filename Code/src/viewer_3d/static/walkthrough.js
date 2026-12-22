@@ -211,6 +211,7 @@ export class WalkthroughController {
     this.onVisualDirty = onVisualDirty || (() => {});
 
     this.active = false;
+    this.paused = false;
     this.pointerLocked = false;
     this.dragLooking = false;
     this.lastPointer = { x: 0, y: 0 };
@@ -247,6 +248,17 @@ export class WalkthroughController {
     window.addEventListener('pointerup', this._onPointerUp);
     window.addEventListener('blur', this._onWindowBlur);
     document.addEventListener('pointerlockchange', this._onPointerLockChange);
+  }
+
+  setPaused(flag) {
+    this.paused = Boolean(flag);
+    if (this.paused) {
+      this.keys.clear();
+      this.dragLooking = false;
+      if (document.pointerLockElement === this.domElement) {
+        document.exitPointerLock?.();
+      }
+    }
   }
 
   _onWindowBlur() {
@@ -396,7 +408,7 @@ export class WalkthroughController {
   }
 
   _onPointerDown(ev) {
-    if (!this.active || ev.button !== 0) return;
+    if (!this.active || this.paused || ev.button !== 0) return;
     if (!this.pointerLocked) {
       this.requestPointerLock();
       this.dragLooking = true;
@@ -409,7 +421,7 @@ export class WalkthroughController {
   }
 
   _onMouseMove(ev) {
-    if (!this.active) return;
+    if (!this.active || this.paused) return;
     let dx = 0;
     let dy = 0;
     if (this.pointerLocked) {
@@ -432,6 +444,11 @@ export class WalkthroughController {
 
   _onKeyDown(ev) {
     if (!this.active) return;
+    if (ev.code === 'Escape' && !this.pointerLocked) {
+      this.onRequestExit();
+      return;
+    }
+    if (this.paused) return;
     if (ev.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ev.target.tagName)) return;
     const code = ev.code;
     if (
