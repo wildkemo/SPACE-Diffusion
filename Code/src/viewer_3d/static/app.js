@@ -45,6 +45,7 @@ const btnUndo = document.getElementById('btnUndo');
 const btnRedo = document.getElementById('btnRedo');
 const btnSave = document.getElementById('btnSave');
 const btnSaveAs = document.getElementById('btnSaveAs');
+const btnExportGlb = document.getElementById('btnExportGlb');
 const btnReload = document.getElementById('btnReload');
 
 const hudLeft = document.getElementById('hudLeft');
@@ -1694,6 +1695,44 @@ btnSaveAs.addEventListener('click', async () => {
   const entered = window.prompt('Save copy as (.json filename in workspace):', `${base}_edited.json`);
   if (!entered || !entered.trim()) return;
   await doSave(entered.trim());
+});
+
+btnExportGlb.addEventListener('click', async () => {
+  if (btnExportGlb.disabled) return;
+  const origLabel = btnExportGlb.textContent;
+  btnExportGlb.disabled = true;
+  btnExportGlb.textContent = 'Exporting…';
+  showToast('Building 3ds Max-ready .glb scene…');
+  try {
+    const resp = await fetch('/api/export/glb');
+    if (!resp.ok) {
+      let msg = `Export failed (${resp.status})`;
+      try {
+        const errData = await resp.json();
+        if (errData?.error) msg = errData.error;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    const cd = resp.headers.get('Content-Disposition') || '';
+    const match = /filename="([^"]+)"/.exec(cd);
+    const fname = match ? match[1] : `${state.scene?.plan_id || 'floorplan'}.glb`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    const mb = (blob.size / (1024 * 1024)).toFixed(1);
+    showToast(`Exported ${fname} (${mb} MB)`, 'ok');
+  } catch (err) {
+    showToast(err.message || 'GLB export failed', 'error');
+  } finally {
+    btnExportGlb.disabled = false;
+    btnExportGlb.textContent = origLabel;
+  }
 });
 
 btnReload.addEventListener('click', async () => {

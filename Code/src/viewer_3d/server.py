@@ -1083,6 +1083,48 @@ class EditorSession:
             self._invalidate_scene_cache()
             return self._build_state_payload()
 
+    def export_glb(
+        self,
+        *,
+        include_roof: bool = True,
+        include_furniture: bool = True,
+        door_angle_deg: float = 35.0,
+    ) -> Tuple[bytes, str]:
+        """Export the live in-memory session (including unsaved edits) to 3ds Max-ready `.glb` bytes."""
+        with self._lock:
+            state_payload = self._build_state_payload()
+            scene_dict = copy.deepcopy(state_payload["scene"])
+            furniture = copy.deepcopy(state_payload["furniture"])
+            surface_finishes = copy.deepcopy(state_payload["surface_finishes"])
+            room_wall_geoms = copy.deepcopy(state_payload["room_wall_geometries"])
+            base_dir = self._furniture_path.parent if self._furniture_path else self.workspace_dir
+            tex_size = self.furniture_tex_size
+            cache_dir = self.glb_cache_dir
+            acg_dir = self.ambientcg_dir
+            plan_id = str(scene_dict.get("plan_id") or self.active_path.stem)
+
+        # Lazy import keeps `viewer_3d` decoupled from `shapely`/`PIL` unless export is invoked
+        from glb_export.builder import GlbExportConfig, build_glb_bytes_from_session_state
+
+        cfg = GlbExportConfig(
+            include_roof=bool(include_roof),
+            include_furniture=bool(include_furniture),
+            door_angle_deg=float(door_angle_deg),
+            furniture_tex_size=int(tex_size),
+            ambientcg_dir=acg_dir,
+            glb_cache_dir=cache_dir,
+        )
+        glb_bytes = build_glb_bytes_from_session_state(
+            scene_dict=scene_dict,
+            furniture=furniture,
+            surface_finishes=surface_finishes,
+            room_wall_geometries=room_wall_geoms,
+            config=cfg,
+            base_dir=base_dir,
+        )
+        safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in plan_id).strip("_") or "floorplan"
+        return glb_bytes, f"{safe_name}.glb"
+
 
 class ViewerHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer holding an `EditorSession` reference."""
@@ -1248,6 +1290,28 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 try:
                     self.wfile.write(raw_tex)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+            if path == "/api/export/glb":
+                inc_roof = qs.get("roof", ["1"])[0].lower() not in ("0", "false", "no")
+                inc_furn = qs.get("furniture", ["1"])[0].lower() not in ("0", "false", "no")
+                door_ang = float(qs.get("door_angle", ["35"])[0] or 35.0)
+                if not math.isfinite(door_ang):
+                    raise ValueError("door_angle must be a finite number.")
+                glb_bytes, dl_name = self.server.session.export_glb(
+                    include_roof=inc_roof,
+                    include_furniture=inc_furn,
+                    door_angle_deg=door_ang,
+                )
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "model/gltf-binary")
+                self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(glb_bytes)))
+                self.end_headers()
+                try:
+                    self.wfile.write(glb_bytes)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 return
