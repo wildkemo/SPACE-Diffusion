@@ -650,12 +650,13 @@ export class SurfaceFinishManager {
     this.root.name = 'SurfaceFinishesRoot';
     this.scene.add(this.root);
 
-    this.texLoader = new THREE.TextureLoader();
+    this.imageLoader = new THREE.ImageLoader();
     this._procCache = new Map(); // key -> { map, normalMap, defaultScaleM }
-    this._acgTexCache = new Map(); // key -> { tex, loaded, clones: Set<THREE.Texture> }
+    this._acgImageCache = new Map(); // url -> { image: HTMLImageElement|null, loaded: boolean, waiters: Set<Function> }
     this._claddingMeshes = [];
     this._ownedMaterials = [];
     this._ownedClonedTextures = [];
+    this._activeWaiters = []; // Array<{ entry, fn }> cancelled on _clearCladding()
     this._visible = true;
   }
 
@@ -666,12 +667,15 @@ export class SurfaceFinishManager {
   }
 
   _clearCladding() {
+    for (const w of this._activeWaiters) {
+      w.entry.waiters.delete(w.fn);
+    }
+    this._activeWaiters = [];
     while (this.root.children.length > 0) {
       const ch = this.root.children.pop();
       if (ch.geometry) ch.geometry.dispose();
     }
     for (const t of this._ownedClonedTextures) {
-      if (t._acgCloneSet) t._acgCloneSet.delete(t);
       t.dispose();
     }
     this._ownedClonedTextures = [];
@@ -682,45 +686,58 @@ export class SurfaceFinishManager {
     this._claddingMeshes = [];
   }
 
-  _loadTextureCached(url, { isColor = true } = {}) {
-    const key = `${url}|${isColor ? 'c' : 'd'}`;
-    let entry = this._acgTexCache.get(key);
-    if (entry) return entry;
-    entry = { tex: null, loaded: false, clones: new Set() };
-    const tex = this.texLoader.load(url, () => {
-      entry.loaded = true;
-      tex.needsUpdate = true;
-      for (const cl of entry.clones) {
-        cl.image = tex.image;
-        cl.source = tex.source;
-        cl.needsUpdate = true;
-      }
-      this.onVisualDirty(false);
-    });
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-    tex.anisotropy = 4;
-    entry.tex = tex;
-    this._acgTexCache.set(key, entry);
-    return entry;
+  _loadImageCached(url, onReady) {
+    let entry = this._acgImageCache.get(url);
+    if (!entry) {
+      entry = { image: null, loaded: false, failed: false, waiters: new Set() };
+      this._acgImageCache.set(url, entry);
+      this.imageLoader.load(
+        url,
+        (img) => {
+          entry.image = img;
+          entry.loaded = true;
+          const callbacks = Array.from(entry.waiters);
+          entry.waiters.clear();
+          for (const fn of callbacks) fn(img);
+        },
+        undefined,
+        () => {
+          entry.failed = true;
+          entry.waiters.clear();
+        }
+      );
+    }
+    if (entry.loaded && entry.image) {
+      onReady(entry.image);
+      return;
+    }
+    if (!entry.failed) {
+      entry.waiters.add(onReady);
+      this._activeWaiters.push({ entry, fn: onReady });
+    }
   }
 
-  _cloneTexWithRepeat(baseTexOrEntry, repX, repY, rotRad = 0) {
-    if (!baseTexOrEntry) return null;
-    const isEntry = Boolean(baseTexOrEntry.tex && baseTexOrEntry.clones);
-    const baseTex = isEntry ? baseTexOrEntry.tex : baseTexOrEntry;
-    if (!baseTex) return null;
+  _makeTextureFromLoadedImage(img, { isColor = true, repX = 1, repY = 1, rotRad = 0 } = {}) {
+    const tex = new THREE.Texture(img);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(repX, repY);
+    tex.rotation = rotRad;
+    tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    tex.anisotropy = 4;
+    tex.needsUpdate = true;
+    this._ownedClonedTextures.push(tex);
+    return tex;
+  }
+
+  _cloneTexWithRepeat(baseTex, repX, repY, rotRad = 0) {
+    if (!baseTex || !baseTex.image) return null;
     const t = baseTex.clone();
     t.wrapS = THREE.RepeatWrapping;
     t.wrapT = THREE.RepeatWrapping;
     t.repeat.set(repX, repY);
     t.rotation = rotRad;
     t.needsUpdate = true;
-    if (isEntry) {
-      baseTexOrEntry.clones.add(t);
-      t._acgCloneSet = baseTexOrEntry.clones;
-    }
     this._ownedClonedTextures.push(t);
     return t;
   }
@@ -787,25 +804,17 @@ export class SurfaceFinishManager {
       const roughUrl = texUrl('roughness');
       const metUrl = texUrl('metalness');
 
-      const map = colUrl ? this._cloneTexWithRepeat(this._loadTextureCached(colUrl, { isColor: true }), repX, repY, rotRad) : null;
-      const normalMap = normUrl ? this._cloneTexWithRepeat(this._loadTextureCached(normUrl, { isColor: false }), repX, repY, rotRad) : null;
-      const roughnessMap = roughUrl ? this._cloneTexWithRepeat(this._loadTextureCached(roughUrl, { isColor: false }), repX, repY, rotRad) : null;
-      const metalnessMap = metUrl ? this._cloneTexWithRepeat(this._loadTextureCached(metUrl, { isColor: false }), repX, repY, rotRad) : null;
-
       const tintColor = spec.tint ? new THREE.Color(spec.tint) : new THREE.Color(0xffffff);
+      const fallbackColor = rm?.color_hex
+        ? new THREE.Color(rm.color_hex).multiply(tintColor)
+        : tintColor.clone();
       const roughScale = typeof spec.roughness_scale === 'number' ? spec.roughness_scale : 1.0;
 
       const mat = new THREE.MeshStandardMaterial({
-        color: tintColor,
-        map,
-        normalMap,
+        color: fallbackColor,
         normalScale: new THREE.Vector2(0.85, 0.85),
-        roughnessMap,
-        roughness: roughnessMap
-          ? Math.min(1.0, Math.max(0.1, roughScale))
-          : Math.min(1.0, Math.max(0.1, 0.78 * roughScale)),
-        metalnessMap,
-        metalness: metalnessMap ? 0.9 : 0.04,
+        roughness: Math.min(1.0, Math.max(0.1, 0.78 * roughScale)),
+        metalness: 0.04,
         envMapIntensity: 0.72,
         side: doubleSide ? THREE.DoubleSide : THREE.FrontSide,
         polygonOffset,
@@ -813,6 +822,30 @@ export class SurfaceFinishManager {
         polygonOffsetUnits: polygonOffset ? -1 : 0,
       });
       this._ownedMaterials.push(mat);
+
+      const attachSlot = (url, slot, isColor) => {
+        if (!url) return;
+        this._loadImageCached(url, (img) => {
+          if (!this._ownedMaterials.includes(mat)) return;
+          const tex = this._makeTextureFromLoadedImage(img, { isColor, repX, repY, rotRad });
+          mat[slot] = tex;
+          if (slot === 'map') {
+            mat.color.copy(tintColor);
+          } else if (slot === 'roughnessMap') {
+            mat.roughness = Math.min(1.0, Math.max(0.1, roughScale));
+          } else if (slot === 'metalnessMap') {
+            mat.metalness = 0.9;
+          }
+          mat.needsUpdate = true;
+          this.onVisualDirty(false);
+        });
+      };
+
+      attachSlot(colUrl, 'map', true);
+      attachSlot(normUrl, 'normalMap', false);
+      attachSlot(roughUrl, 'roughnessMap', false);
+      attachSlot(metUrl, 'metalnessMap', false);
+
       return mat;
     }
 
