@@ -103,6 +103,13 @@ Export a room/style subset to a `catalogue.schema.json` file:
 python Code/manage_furniture_db.py export-catalogue --room-type living --query "modern oak" --limit 40 --output catalogues/living_modern.json
 ```
 
+Download & ingest interior PBR wall/floor/ceiling materials from ambientCG (`1K-JPG`, Color+NormalGL+Roughness+Metalness -> `assets/ambientcg/` + PostgreSQL `surface_materials`):
+```bash
+python Code/manage_furniture_db.py ingest-ambientcg --out-dir assets/ambientcg --resolution 1K-JPG --workers 8
+python Code/manage_furniture_db.py material-facets --surface wall
+python Code/manage_furniture_db.py search-materials --surface wall --room-type bedroom --query "warm beige plaster"
+```
+
 ## 4. Run Tests
 
 ```bash

@@ -579,6 +579,7 @@ function buildCeilingPolygonMesh(room, wallH, matLib, chart) {
   mesh.position.y = wallH - 0.002;
   mesh.receiveShadow = true;
   mesh.castShadow = false;
+  mesh.userData = { kind: 'ceiling', roomId: room.id };
   return mesh;
 }
 
@@ -1182,6 +1183,7 @@ export function disposeObject3D(obj) {
         if (m.map && !isSharedLibraryTexture(m.map)) m.map.dispose();
         if (m.normalMap && !isSharedLibraryTexture(m.normalMap)) m.normalMap.dispose();
         if (m.roughnessMap && !isSharedLibraryTexture(m.roughnessMap)) m.roughnessMap.dispose();
+        if (m.metalnessMap && !isSharedLibraryTexture(m.metalnessMap)) m.metalnessMap.dispose();
         // Note: m.lightMap is owned & managed by GIBakerController
         m.dispose();
       }

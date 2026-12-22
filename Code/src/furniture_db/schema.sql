@@ -98,3 +98,61 @@ CREATE INDEX IF NOT EXISTS idx_furniture_raw_metadata
 -- HNSW index for fast approximate cosine similarity over 384-dim semantic embeddings
 CREATE INDEX IF NOT EXISTS idx_furniture_embedding_hnsw
     ON furniture_items USING hnsw (embedding vector_cosine_ops);
+
+
+-- =============================================================================
+-- Surface Finishes & PBR Materials (ambientCG + procedural/custom wall/floor/ceiling)
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS surface_materials (
+    material_id        TEXT PRIMARY KEY,
+    source_dataset     TEXT NOT NULL,
+    source_asset_id    TEXT NOT NULL,
+    name               TEXT NOT NULL,
+    category           TEXT NOT NULL,
+    surface_types      TEXT[] NOT NULL DEFAULT ARRAY['wall']::TEXT[],
+    allowed_rooms      TEXT[] NOT NULL DEFAULT '{}',
+    styles             TEXT[] NOT NULL DEFAULT '{}',
+    colors             TEXT[] NOT NULL DEFAULT '{}',
+    color_hex          TEXT,
+    tags               TEXT[] NOT NULL DEFAULT '{}',
+    tile_width_m       DOUBLE PRECISION NOT NULL DEFAULT 1.0 CHECK (tile_width_m > 0),
+    tile_height_m      DOUBLE PRECISION NOT NULL DEFAULT 1.0 CHECK (tile_height_m > 0),
+    maps               JSONB NOT NULL DEFAULT '{}'::JSONB,
+    search_text        TEXT NOT NULL DEFAULT '',
+    search_tsv         TSVECTOR GENERATED ALWAYS AS (
+        to_tsvector(
+            'simple',
+            coalesce(name, '') || ' ' ||
+            coalesce(category, '') || ' ' ||
+            coalesce(search_text, '')
+        )
+    ) STORED,
+    embedding          VECTOR(384),
+    raw_metadata       JSONB NOT NULL DEFAULT '{}'::JSONB,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_surface_materials_source
+    ON surface_materials (source_dataset);
+
+CREATE INDEX IF NOT EXISTS idx_surface_materials_category
+    ON surface_materials (category);
+
+CREATE INDEX IF NOT EXISTS idx_surface_materials_surface_types
+    ON surface_materials USING GIN (surface_types);
+
+CREATE INDEX IF NOT EXISTS idx_surface_materials_allowed_rooms
+    ON surface_materials USING GIN (allowed_rooms);
+
+CREATE INDEX IF NOT EXISTS idx_surface_materials_styles
+    ON surface_materials USING GIN (styles);
+
+CREATE INDEX IF NOT EXISTS idx_surface_materials_colors
+    ON surface_materials USING GIN (colors);
+
+CREATE INDEX IF NOT EXISTS idx_surface_materials_search_tsv
+    ON surface_materials USING GIN (search_tsv);
+
+CREATE INDEX IF NOT EXISTS idx_surface_materials_embedding_hnsw
+    ON surface_materials USING hnsw (embedding vector_cosine_ops);

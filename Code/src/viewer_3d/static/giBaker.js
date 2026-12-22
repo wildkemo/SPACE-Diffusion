@@ -291,6 +291,7 @@ export class GIBakerController {
     this.lastLightingParams = null;
     this.lastIncludeRoof = true;
     this._activeCacheKey = null;
+    this._lastLightMapIntensity = 0.65;
     this._bakeCache = new Map(); // cacheKey -> { atlasSize, rgba: Uint8ClampedArray, lightMapScale, isHQ }
     this._maxCacheEntries = 6;
 
@@ -386,6 +387,24 @@ export class GIBakerController {
 
     // Calibrated for AgX tone mapping: rich bounced GI & corner AO without washing out wood or walls
     const intensity = Math.max(0.65, Math.min(1.25, lightMapScale * 0.68));
+    this._lastLightMapIntensity = intensity;
+    for (const mat of this.attachedMaterials) {
+      if (!mat) continue;
+      const changedRef = mat.lightMap !== this.currentTexture;
+      mat.lightMap = this.currentTexture;
+      mat.lightMapIntensity = intensity;
+      if (changedRef) mat.needsUpdate = true;
+    }
+  }
+
+  /**
+   * Update the live list of bakeable materials (e.g. after custom floor/ceiling finishes replace defaults)
+   * and immediately bind the currently active GI lightmap texture + intensity onto them.
+   */
+  setAttachedMaterials(materials) {
+    this.attachedMaterials = materials || [];
+    if (!this.currentTexture) return;
+    const intensity = this._lastLightMapIntensity || 0.65;
     for (const mat of this.attachedMaterials) {
       if (!mat) continue;
       const changedRef = mat.lightMap !== this.currentTexture;

@@ -402,8 +402,8 @@ def test_hybrid_sql_builder_and_llm_tool_dispatcher() -> None:
     sql_struct, _ = build_hybrid_search_sql(SearchFilter(room_type="bedroom", categories=("bed",)))
     assert "ORDER BY f.category ASC" in sql_struct
 
-    # Tool schemas & dispatcher
-    assert len(OPENAI_TOOLS) == 3 and len(ANTHROPIC_TOOLS) == 3
+    # Tool schemas & dispatcher (3 furniture tools + 3 surface material tools)
+    assert len(OPENAI_TOOLS) == 6 and len(ANTHROPIC_TOOLS) == 6
 
     class _MockDB:
         def __init__(self) -> None:
@@ -419,6 +419,15 @@ def test_hybrid_sql_builder_and_llm_tool_dispatcher() -> None:
         def list_facets(self, room_type: str | None = None, top_n: int = 25) -> Dict[str, Any]:
             return {"total_items": 42, "room_type": room_type, "categories": {"sofa": 10}}
 
+        def search_materials(self, **kwargs: Any) -> List[Dict[str, Any]]:
+            return [{"material_id": "acg:Tiles074", "name": "Tiles 074", "category": "tile"}]
+
+        def get_materials(self, ids: List[str]) -> List[Dict[str, Any]]:
+            return [{"material_id": mid} for mid in ids]
+
+        def list_material_facets(self, **kwargs: Any) -> Dict[str, Any]:
+            return {"total_materials": 100, "categories": {"tile": 30}}
+
     mock_db = _MockDB()
     dispatcher = FurnitureToolDispatcher(mock_db)  # type: ignore[arg-type]
     r1 = dispatcher.dispatch(
@@ -433,6 +442,13 @@ def test_hybrid_sql_builder_and_llm_tool_dispatcher() -> None:
 
     r3 = dispatcher.dispatch("list_catalogue_facets", {"room_type": "living"})
     assert r3["total_items"] == 42
+
+    r4 = dispatcher.dispatch("search_surface_materials", {"surface_type": "wall", "query": "white tile"})
+    assert r4["count"] == 1
+    r5 = dispatcher.dispatch("get_surface_materials", {"material_ids": ["acg:Tiles074"]})
+    assert r5["count"] == 1
+    r6 = dispatcher.dispatch("list_material_facets", {"surface_type": "wall"})
+    assert r6["total_materials"] == 100
 
 
 def test_validator_room_type_front_clearance_and_assembler_db_dispatch(

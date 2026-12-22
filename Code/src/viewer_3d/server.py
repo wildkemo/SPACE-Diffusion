@@ -29,13 +29,19 @@ from viewer_3d.editor import (
     update_room_type,
 )
 from viewer_3d.furniture import (
+    DEFAULT_AMBIENTCG_DIR,
     DEFAULT_GLB_CACHE_DIR,
     compute_world_footprint_corners,
     discover_furnished_plan_path,
     furnished_plan_to_raw_floorplan,
+    hydrate_finish_spec_offline,
     is_furnished_plan_payload,
     load_optimized_glb,
+    read_surface_texture_file,
+    save_finishes_updates,
     save_furnished_updates,
+    search_offline_surface_materials,
+    validate_viewer_finish_spec,
 )
 from viewer_3d.model import (
     EditRejectedError,
@@ -141,11 +147,15 @@ class EditorSession:
         self._furniture_disk: List[Dict[str, Any]] = []
         self._furniture_current: List[Dict[str, Any]] = []
         self._furniture_assets: Dict[str, Dict[str, Any]] = {}
+        self._finishes_disk: Dict[str, Dict[str, Any]] = {}
+        self._finishes_current: Dict[str, Dict[str, Any]] = {}
+        self._room_wall_geoms: Dict[str, List[Dict[str, Any]]] = {}
+        self.ambientcg_dir: Path = DEFAULT_AMBIENTCG_DIR
 
         self._disk_plan = self._load_active_plan_and_furniture(self.active_path, use_explicit_furnished=True)
         self._current_plan: Dict[str, Any] = copy.deepcopy(self._disk_plan)
-        self._undo_stack: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
-        self._redo_stack: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
+        self._undo_stack: List[Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Dict[str, Any]]]] = []
+        self._redo_stack: List[Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Dict[str, Any]]]] = []
         self._dirty: bool = False
         self._plan_revision: int = 0
         self._cached_scene_key: Optional[Tuple[int, bool]] = None
@@ -166,6 +176,9 @@ class EditorSession:
         self._furniture_disk = []
         self._furniture_current = []
         self._furniture_assets = {}
+        self._finishes_disk = {}
+        self._finishes_current = {}
+        self._room_wall_geoms = {}
 
         if is_furnished_plan_payload(payload) and not is_floorplan_json_payload(payload):
             self._opened_furnished_directly = True
@@ -204,10 +217,146 @@ class EditorSession:
             if cid and isinstance(ar, dict) and cid not in assets:
                 assets[cid] = copy.deepcopy(ar)
         self._furniture_assets = assets
+        self._load_room_wall_geometries_and_finishes(fp_path.parent, fp_payload)
+
+    def _load_room_wall_geometries_and_finishes(
+        self,
+        plan_dir: Path,
+        fp_payload: Dict[str, Any],
+    ) -> None:
+        """Load per-room interior wall geometries (`W0`, `W1`, ...) and surface finishes."""
+        wall_geoms_map: Dict[str, List[Dict[str, Any]]] = {}
+        finishes_map: Dict[str, Dict[str, Any]] = {}
+
+        # 1. Start from hydrated `surface_finishes` already embedded in `furnished_plan.json`
+        raw_sf = fp_payload.get("surface_finishes")
+        if isinstance(raw_sf, dict):
+            for rid, fblock in raw_sf.items():
+                if not isinstance(fblock, dict):
+                    continue
+                if isinstance(fblock.get("wall_geometries"), list):
+                    wall_geoms_map[str(rid)] = copy.deepcopy(fblock["wall_geometries"])
+                clean_block = self._hydrate_room_finishes_dict(str(rid), fblock)
+                if clean_block:
+                    finishes_map[str(rid)] = clean_block
+
+        # 2. Load wall geometries from `<plan_dir>/<room_id>.json` and fallback `<room_id>.finishes.json`
+        for rm in fp_payload.get("rooms") or ():
+            if not isinstance(rm, dict) or not rm.get("room_id"):
+                continue
+            rid = str(rm["room_id"])
+            desc_file = plan_dir / str(rm.get("description_file") or f"{rid}.json")
+            if rid not in wall_geoms_map and desc_file.is_file():
+                try:
+                    rp = json.loads(desc_file.read_text(encoding="utf-8"))
+                    wall_geoms_map[rid] = self._extract_wall_geoms_from_room_json(rp)
+                except Exception:
+                    pass
+            fin_file = plan_dir / f"{rid}.finishes.json"
+            if rid not in finishes_map and fin_file.is_file():
+                try:
+                    fp_room = json.loads(fin_file.read_text(encoding="utf-8"))
+                    if isinstance(fp_room, dict):
+                        clean_block = self._hydrate_room_finishes_dict(rid, fp_room)
+                        if clean_block:
+                            finishes_map[rid] = clean_block
+                except Exception:
+                    pass
+
+        self._room_wall_geoms = wall_geoms_map
+        self._finishes_disk = copy.deepcopy(finishes_map)
+        self._finishes_current = finishes_map
+
+    def _extract_wall_geoms_from_room_json(self, room_payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+        wo = room_payload.get("world_origin") or [0.0, 0.0]
+        wx0, wy0 = float(wo[0]), float(wo[1])
+        ceil_h = float(room_payload.get("ceiling_height_m", self.config.wall_height_m))
+        openings_by_wall: Dict[str, List[Dict[str, Any]]] = {}
+        for d in room_payload.get("doors") or ():
+            wid = str(d.get("wall_id") or "")
+            if wid:
+                openings_by_wall.setdefault(wid, []).append(
+                    {
+                        "id": str(d.get("id") or ""),
+                        "type": str(d.get("type") or "door"),
+                        "offset_start_m": round(float(d.get("offset_start_m", 0.0)), 4),
+                        "offset_end_m": round(float(d.get("offset_end_m", 0.0)), 4),
+                        "sill_z_m": 0.0,
+                        "height_m": round(float(d.get("height_m", self.config.door_height_m)), 4),
+                    }
+                )
+        for w in room_payload.get("windows") or ():
+            wid = str(w.get("wall_id") or "")
+            if wid:
+                openings_by_wall.setdefault(wid, []).append(
+                    {
+                        "id": str(w.get("id") or ""),
+                        "type": "window",
+                        "offset_start_m": round(float(w.get("offset_start_m", 0.0)), 4),
+                        "offset_end_m": round(float(w.get("offset_end_m", 0.0)), 4),
+                        "sill_z_m": round(float(w.get("sill_height_m", self.config.window_sill_m)), 4),
+                        "height_m": round(float(w.get("window_height_m", self.config.window_height_m)), 4),
+                    }
+                )
+        out: List[Dict[str, Any]] = []
+        for w in room_payload.get("walls") or ():
+            wid = str(w.get("id") or "")
+            kind = str(w.get("kind") or "interior_wall")
+            if kind in ("open_passage", "balcony_railing"):
+                continue
+            p0 = w.get("start") or [0.0, 0.0]
+            p1 = w.get("end") or [0.0, 0.0]
+            n_in = w.get("inward_normal") or [0.0, 1.0]
+            out.append(
+                {
+                    "wall_id": wid,
+                    "kind": kind,
+                    "side": str(w.get("side") or ""),
+                    "length_m": round(float(w.get("length_m", 0.0)), 4),
+                    "start_world": [round(float(p0[0]) + wx0, 4), round(float(p0[1]) + wy0, 4)],
+                    "end_world": [round(float(p1[0]) + wx0, 4), round(float(p1[1]) + wy0, 4)],
+                    "inward_normal": [round(float(n_in[0]), 5), round(float(n_in[1]), 5)],
+                    "height_m": round(ceil_h, 4),
+                    "openings": openings_by_wall.get(wid, []),
+                }
+            )
+        return out
+
+    def _hydrate_room_finishes_dict(self, room_id: str, raw: Dict[str, Any]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"room_id": room_id}
+        if raw.get("notes"):
+            out["notes"] = str(raw["notes"])
+        walls_in = raw.get("walls") if isinstance(raw.get("walls"), dict) else {}
+        walls_out: Dict[str, Any] = {}
+        if walls_in.get("default") is not None:
+            hf = hydrate_finish_spec_offline(walls_in["default"], self.ambientcg_dir)
+            if hf:
+                walls_out["default"] = hf
+        if isinstance(walls_in.get("overrides"), dict):
+            ov_out: Dict[str, Any] = {}
+            for wid, fs in walls_in["overrides"].items():
+                hf = hydrate_finish_spec_offline(fs, self.ambientcg_dir)
+                if hf:
+                    ov_out[str(wid)] = hf
+            if ov_out:
+                walls_out["overrides"] = ov_out
+        if walls_out:
+            out["walls"] = walls_out
+        if raw.get("floor") is not None:
+            hf = hydrate_finish_spec_offline(raw["floor"], self.ambientcg_dir)
+            if hf:
+                out["floor"] = hf
+        if raw.get("ceiling") is not None:
+            hf = hydrate_finish_spec_offline(raw["ceiling"], self.ambientcg_dir)
+            if hf:
+                out["ceiling"] = hf
+        return out if len(out) > 1 else {}
 
     def _sync_dirty_flag(self) -> None:
-        self._dirty = (self._current_plan != self._disk_plan) or (
-            self._furniture_current != self._furniture_disk
+        self._dirty = (
+            (self._current_plan != self._disk_plan)
+            or (self._furniture_current != self._furniture_disk)
+            or (self._finishes_current != self._finishes_disk)
         )
 
     def _resolve_safe_filename(self, filename: str, allow_new: bool = False) -> Path:
@@ -257,6 +406,7 @@ class EditorSession:
             "file_path": str(self.active_path),
             "dirty": bool(self._dirty),
             "furniture_dirty": bool(self._furniture_current != self._furniture_disk),
+            "finishes_dirty": bool(self._finishes_current != self._finishes_disk),
             "opened_furnished_directly": bool(self._opened_furnished_directly),
             "furnished_plan_path": str(self._furniture_path) if self._furniture_path else None,
             "can_undo": len(self._undo_stack) > 0,
@@ -264,6 +414,9 @@ class EditorSession:
             "respect_fixed": bool(self.respect_fixed),
             "scene": scene_dict,
             "furniture": self._furniture_current,
+            "surface_finishes": self._finishes_current,
+            # Fall back to live scene-synthesized wall cladding if structural walls were edited in-session
+            "room_wall_geometries": self._room_wall_geoms if self._current_plan == self._disk_plan else {},
         }
 
     def list_files(self) -> Dict[str, Any]:
@@ -305,7 +458,13 @@ class EditorSession:
             return self._build_state_payload()
 
     def _push_undo(self) -> None:
-        self._undo_stack.append((copy.deepcopy(self._current_plan), copy.deepcopy(self._furniture_current)))
+        self._undo_stack.append(
+            (
+                copy.deepcopy(self._current_plan),
+                copy.deepcopy(self._furniture_current),
+                copy.deepcopy(self._finishes_current),
+            )
+        )
         if len(self._undo_stack) > MAX_UNDO_DEPTH:
             self._undo_stack.pop(0)
         self._redo_stack.clear()
@@ -481,6 +640,79 @@ class EditorSession:
             self._push_undo()
             self._furniture_current = updated_list
             self._sync_dirty_flag()
+            return self._build_state_payload()
+
+    def apply_set_finish(
+        self,
+        room_id: str,
+        target: str,
+        finish: Optional[Dict[str, Any]],
+        wall_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Set or clear (`finish=None`) a room's default wall, specific wall override, floor, or ceiling finish."""
+        rid = str(room_id or "").strip()
+        tgt = str(target or "").strip().lower()
+        if not rid:
+            raise ValueError("Missing required field: room_id")
+        if tgt not in ("wall_default", "wall_override", "floor", "ceiling"):
+            raise ValueError(f"Invalid finish target {tgt!r}; expected wall_default, wall_override, floor, or ceiling.")
+        if tgt == "wall_override" and (not wall_id or not str(wall_id).strip()):
+            raise ValueError("wall_override requires non-empty 'wall_id'.")
+
+        hydrated: Optional[Dict[str, Any]] = None
+        if finish is not None:
+            validate_viewer_finish_spec(finish, self.ambientcg_dir)
+            hydrated = hydrate_finish_spec_offline(finish, self.ambientcg_dir)
+
+        with self._lock:
+            updated = copy.deepcopy(self._finishes_current)
+            block = copy.deepcopy(updated.get(rid) or {"room_id": rid})
+            if tgt == "wall_default":
+                walls_obj = dict(block.get("walls") or {})
+                if hydrated is None:
+                    walls_obj.pop("default", None)
+                else:
+                    walls_obj["default"] = hydrated
+                if walls_obj:
+                    block["walls"] = walls_obj
+                else:
+                    block.pop("walls", None)
+            elif tgt == "wall_override":
+                wid = str(wall_id).strip()
+                walls_obj = dict(block.get("walls") or {})
+                ov = dict(walls_obj.get("overrides") or {})
+                if hydrated is None:
+                    ov.pop(wid, None)
+                else:
+                    ov[wid] = hydrated
+                if ov:
+                    walls_obj["overrides"] = ov
+                else:
+                    walls_obj.pop("overrides", None)
+                if walls_obj:
+                    block["walls"] = walls_obj
+                else:
+                    block.pop("walls", None)
+            elif tgt == "floor":
+                if hydrated is None:
+                    block.pop("floor", None)
+                else:
+                    block["floor"] = hydrated
+            elif tgt == "ceiling":
+                if hydrated is None:
+                    block.pop("ceiling", None)
+                else:
+                    block["ceiling"] = hydrated
+
+            if len(block) <= 1:
+                updated.pop(rid, None)
+            else:
+                updated[rid] = block
+
+            if updated != self._finishes_current:
+                self._push_undo()
+                self._finishes_current = updated
+                self._sync_dirty_flag()
             return self._build_state_payload()
 
     def get_furniture_asset_glb(self, catalogue_id: str) -> Tuple[bytes, str]:
@@ -720,11 +952,18 @@ class EditorSession:
         with self._lock:
             if not self._undo_stack:
                 raise EditRejectedError("Nothing to undo.")
-            self._redo_stack.append((copy.deepcopy(self._current_plan), copy.deepcopy(self._furniture_current)))
-            prev_plan, prev_furn = self._undo_stack.pop()
+            self._redo_stack.append(
+                (
+                    copy.deepcopy(self._current_plan),
+                    copy.deepcopy(self._furniture_current),
+                    copy.deepcopy(self._finishes_current),
+                )
+            )
+            prev_plan, prev_furn, prev_fin = self._undo_stack.pop()
             plan_changed = prev_plan != self._current_plan
             self._current_plan = prev_plan
             self._furniture_current = prev_furn
+            self._finishes_current = prev_fin
             self._sync_dirty_flag()
             if plan_changed:
                 self._invalidate_scene_cache()
@@ -734,11 +973,18 @@ class EditorSession:
         with self._lock:
             if not self._redo_stack:
                 raise EditRejectedError("Nothing to redo.")
-            self._undo_stack.append((copy.deepcopy(self._current_plan), copy.deepcopy(self._furniture_current)))
-            next_plan, next_furn = self._redo_stack.pop()
+            self._undo_stack.append(
+                (
+                    copy.deepcopy(self._current_plan),
+                    copy.deepcopy(self._furniture_current),
+                    copy.deepcopy(self._finishes_current),
+                )
+            )
+            next_plan, next_furn, next_fin = self._redo_stack.pop()
             plan_changed = next_plan != self._current_plan
             self._current_plan = next_plan
             self._furniture_current = next_furn
+            self._finishes_current = next_fin
             self._sync_dirty_flag()
             if plan_changed:
                 self._invalidate_scene_cache()
@@ -748,6 +994,7 @@ class EditorSession:
         with self._lock:
             plan_changed = self._current_plan != self._disk_plan
             furn_changed = self._furniture_current != self._furniture_disk
+            fin_changed = self._finishes_current != self._finishes_disk
             saved_paths: List[str] = []
 
             if filename:
@@ -763,7 +1010,7 @@ class EditorSession:
                         "Cannot overwrite furnished_plan.json with edited floorplan geometry; use 'Save As' to save the floorplan."
                     )
             else:
-                if plan_changed or not furn_changed:
+                if plan_changed or (not furn_changed and not fin_changed):
                     save_raw_plan(self._current_plan, self.active_path)
                     self._disk_plan = copy.deepcopy(self._current_plan)
                     saved_paths.append(str(self.active_path))
@@ -784,6 +1031,38 @@ class EditorSession:
                 self._furniture_plan_meta["furniture"] = copy.deepcopy(self._furniture_current)
                 self._furniture_disk = copy.deepcopy(self._furniture_current)
                 saved_paths.extend(str(p) for p in written_furn)
+
+            if not filename and fin_changed:
+                plan_dir = self._furniture_path.parent if self._furniture_path is not None else self.workspace_dir
+                written_fin = save_finishes_updates(
+                    plan_dir=plan_dir,
+                    furnished_plan_path=self._furniture_path,
+                    base_furnished_payload=self._furniture_plan_meta,
+                    original_finishes=self._finishes_disk,
+                    updated_finishes=self._finishes_current,
+                    room_wall_geometries=self._room_wall_geoms,
+                )
+                if self._furniture_plan_meta is not None:
+                    self._furniture_plan_meta = copy.deepcopy(self._furniture_plan_meta)
+                    room_type_by_id = {
+                        str(rm["room_id"]): str(rm.get("room_type") or "")
+                        for rm in (self._furniture_plan_meta.get("rooms") or ())
+                        if isinstance(rm, dict) and rm.get("room_id")
+                    }
+                    merged_sf: Dict[str, Dict[str, Any]] = {}
+                    for rid, block in self._finishes_current.items():
+                        entry = copy.deepcopy(block)
+                        if room_type_by_id.get(rid):
+                            entry["room_type"] = room_type_by_id[rid]
+                        if self._room_wall_geoms.get(rid):
+                            entry["wall_geometries"] = copy.deepcopy(self._room_wall_geoms[rid])
+                        merged_sf[rid] = entry
+                    self._furniture_plan_meta["surface_finishes"] = merged_sf
+                self._finishes_disk = copy.deepcopy(self._finishes_current)
+                for p in written_fin:
+                    sp = str(p)
+                    if sp not in saved_paths:
+                        saved_paths.append(sp)
 
             self._sync_dirty_flag()
             payload = self._build_state_payload()
@@ -935,8 +1214,45 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 return
+            if path == "/api/surface-materials":
+                res = search_offline_surface_materials(
+                    query=qs.get("q", [""])[0],
+                    surface=qs.get("surface", [""])[0],
+                    category=qs.get("category", [""])[0],
+                    limit=int(qs.get("limit", ["40"])[0] or 40),
+                    ambientcg_dir=self.server.session.ambientcg_dir,
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+            if path.startswith("/api/surface-texture/"):
+                rel_parts = urllib.parse.unquote(path[len("/api/surface-texture/") :]).split("/")
+                if len(rel_parts) != 2:
+                    raise PathSecurityError("Expected /api/surface-texture/<asset_id>/<filename>")
+                raw_tex, etag, ctype = read_surface_texture_file(
+                    rel_parts[0],
+                    rel_parts[1],
+                    ambientcg_dir=self.server.session.ambientcg_dir,
+                )
+                inm = str(self.headers.get("If-None-Match", "") or "").strip()
+                if inm and (inm == etag or etag in [tok.strip() for tok in inm.split(",")]):
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.end_headers()
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(raw_tex)))
+                self.end_headers()
+                try:
+                    self.wfile.write(raw_tex)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
-        except PathSecurityError as exc:
+        except (PathSecurityError, PermissionError) as exc:
             self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
         except FileNotFoundError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
@@ -1113,6 +1429,19 @@ class _ViewerRequestHandler(BaseHTTPRequestHandler):
                 res = sess.apply_delete_furniture(
                     room_id=str(body["room_id"]),
                     instance_id=str(body["instance_id"]),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/finishes/set":
+                for k in ("room_id", "target"):
+                    if k not in body:
+                        raise ValueError(f"Missing required field: {k}")
+                res = sess.apply_set_finish(
+                    room_id=str(body["room_id"]),
+                    target=str(body["target"]),
+                    finish=body.get("finish"),
+                    wall_id=body.get("wall_id"),
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return

@@ -1330,3 +1330,136 @@ def test_furniture_bugfix_regressions_pbr_maps_surface_cascade_undo_save_and_sav
         assert {p["instance_id"] for p in room_after_undo["placements"]} == {"console_1", "vase_1"}
     finally:
         srv.server_close()
+
+
+def test_viewer_hybrid_surface_finishes_api_textures_undo_and_save(tmp_path: Path) -> None:
+    """Test /api/surface-materials, /api/surface-texture (with ETag & path traversal guard), /api/finishes/set, undo/redo, and save."""
+    from room_rep.finishes import validate_finishes_schema
+
+    raw_plan = _make_synthetic_plan()
+    plan_file = tmp_path / "fin_test.json"
+    save_raw_plan(raw_plan, plan_file)
+
+    # Create a tiny offline ambientCG fixture folder with index.json + dummy color.jpg
+    acg_dir = tmp_path / "ambientcg"
+    mat_dir = acg_dir / "Tiles074"
+    mat_dir.mkdir(parents=True)
+    (mat_dir / "color.jpg").write_bytes(b"\xff\xd8\xff\xe0FAKEJPEG")
+    (acg_dir / "index.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "count": 1,
+                "materials": [
+                    {
+                        "material_id": "acg:Tiles074",
+                        "source_asset_id": "Tiles074",
+                        "name": "Tiles 074",
+                        "category": "tile",
+                        "surface_types": ["wall", "floor"],
+                        "allowed_rooms": ["bathroom", "kitchen"],
+                        "styles": ["modern"],
+                        "colors": ["white"],
+                        "color_hex": "#e8e8e6",
+                        "tile_width_m": 1.0,
+                        "tile_height_m": 1.0,
+                        "maps": {"color": "assets/ambientcg/Tiles074/color.jpg"},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    srv = create_server(plan_file, host="127.0.0.1", port=0, glb_cache_dir=tmp_path / "c")
+    srv.session.ambientcg_dir = acg_dir
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def _post(route: str, body: dict) -> dict:
+        req = urllib.request.Request(
+            f"{base}{route}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        # 1. Surface materials catalog search & texture serving
+        with urllib.request.urlopen(f"{base}/api/surface-materials?surface=wall&q=tile", timeout=5) as resp:
+            cat_data = json.loads(resp.read().decode("utf-8"))
+        assert cat_data["total"] == 1
+        assert cat_data["materials"][0]["material_id"] == "acg:Tiles074"
+        assert len(cat_data["procedural"]) >= 10
+
+        with urllib.request.urlopen(f"{base}/api/surface-texture/Tiles074/color.jpg", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Type") == "image/jpeg"
+            assert resp.read().startswith(b"\xff\xd8\xff")
+
+        # Path traversal rejected with 403
+        with pytest.raises(urllib.error.HTTPError) as exc_trav:
+            urllib.request.urlopen(f"{base}/api/surface-texture/..%2F/index.json", timeout=5)
+        assert exc_trav.value.code == 403
+
+        # 2. Set procedural wallpaper on living_0 default walls + ambientCG tile on floor + undo/redo + save
+        st1 = _post(
+            "/api/finishes/set",
+            {
+                "room_id": "living_0",
+                "target": "wall_default",
+                "finish": {
+                    "source": "procedural",
+                    "finish_type": "wallpaper_botanical",
+                    "color": "#DCE5DC",
+                    "accent_color": "#5E7B68",
+                },
+            },
+        )
+        assert st1["dirty"] is True
+        assert st1["surface_finishes"]["living_0"]["walls"]["default"]["finish_type"] == "wallpaper_botanical"
+
+        st2 = _post(
+            "/api/finishes/set",
+            {
+                "room_id": "living_0",
+                "target": "floor",
+                "finish": {"source": "ambientcg", "material_id": "acg:Tiles074", "tile_scale_m": 1.0},
+            },
+        )
+        assert st2["surface_finishes"]["living_0"]["floor"]["resolved_material"]["source_asset_id"] == "Tiles074"
+
+        # Undo floor -> floor removed; redo -> restored
+        st_u = _post("/api/plan/undo", {})
+        assert "floor" not in st_u["surface_finishes"]["living_0"]
+        st_r = _post("/api/plan/redo", {})
+        assert "floor" in st_r["surface_finishes"]["living_0"]
+
+        # Save -> writes schema-valid living_0.finishes.json (without runtime-only resolved_material)
+        st_s = _post("/api/plan/save", {})
+        assert st_s["dirty"] is False
+        saved_fin = json.loads((tmp_path / "living_0.finishes.json").read_text(encoding="utf-8"))
+        assert validate_finishes_schema(saved_fin, expected_room_id="living_0") == []
+        assert "resolved_material" not in saved_fin["floor"]
+
+        # 3. Invalid finish payloads (bad hex, unknown ambientCG material_id, extra keys) rejected with 400
+        for bad_spec in (
+            {"source": "procedural", "finish_type": "paint", "color": "blue"},
+            {"source": "procedural", "finish_type": "invalid_type", "color": "#FFFFFF"},
+            {"source": "ambientcg", "material_id": "acg:Missing999"},
+            {"source": "procedural", "finish_type": "paint", "color": "#FFFFFF", "extra_key": 1},
+        ):
+            with pytest.raises(urllib.error.HTTPError) as exc_bad:
+                _post(
+                    "/api/finishes/set",
+                    {"room_id": "living_0", "target": "wall_default", "finish": bad_spec},
+                )
+            assert exc_bad.value.code == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)

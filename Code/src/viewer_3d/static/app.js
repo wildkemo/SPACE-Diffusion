@@ -8,6 +8,11 @@ import { GIBakerController } from './giBaker.js';
 import { UrbanScenery } from './scenery.js';
 import { buildSceneObjects, disposeObject3D } from './sceneBuilder.js';
 import { FurnitureManager, furnitureItemKey } from './furnitureManager.js';
+import {
+  SurfaceFinishManager,
+  getRoomWallGeometries,
+  matchRoomWallIdForStructuralWall,
+} from './surfaceFinishes.js';
 import { InteractionController } from './interaction.js';
 import { WalkthroughController } from './walkthrough.js';
 
@@ -43,6 +48,25 @@ const btnSaveAs = document.getElementById('btnSaveAs');
 const btnReload = document.getElementById('btnReload');
 
 const hudLeft = document.getElementById('hudLeft');
+const finishPicker = document.getElementById('finishPicker');
+const fpTitle = document.getElementById('fpTitle');
+const fpClose = document.getElementById('fpClose');
+const fpTargetSelect = document.getElementById('fpTargetSelect');
+const fpTabProc = document.getElementById('fpTabProc');
+const fpTabAcg = document.getElementById('fpTabAcg');
+const fpProcPane = document.getElementById('fpProcPane');
+const fpAcgPane = document.getElementById('fpAcgPane');
+const fpFinishType = document.getElementById('fpFinishType');
+const fpColor = document.getElementById('fpColor');
+const fpAccentColor = document.getElementById('fpAccentColor');
+const fpSheen = document.getElementById('fpSheen');
+const fpSwatches = document.getElementById('fpSwatches');
+const fpApplyProc = document.getElementById('fpApplyProc');
+const fpReset = document.getElementById('fpReset');
+const fpAcgQuery = document.getElementById('fpAcgQuery');
+const fpAcgCat = document.getElementById('fpAcgCat');
+const fpAcgGrid = document.getElementById('fpAcgGrid');
+const fpResetAcg = document.getElementById('fpResetAcg');
 const shortcutsHud = document.getElementById('shortcuts');
 const contextBar = document.getElementById('contextBar');
 const inspTitle = document.getElementById('inspTitle');
@@ -149,14 +173,19 @@ let state = {
   file: '',
   dirty: false,
   furniture_dirty: false,
+  finishes_dirty: false,
   furnished_plan_path: null,
   can_undo: false,
   can_redo: false,
   respect_fixed: false,
   scene: null,
   furniture: [],
+  surface_finishes: {},
+  room_wall_geometries: {},
 };
 let currentSelection = null;
+let finishPickerRoomId = null;
+let acgCatalogLoaded = false;
 let showLabels = true;
 let showFurniture = true;
 let snapEnabled = true;
@@ -164,6 +193,10 @@ let planGroup = null;
 let builtRefs = null;
 let firstLoad = true;
 let lastSceneJson = '';
+
+const surfaceFinishManager = new SurfaceFinishManager(scene, {
+  onVisualDirty: (shadowDirty) => markRenderDirty(4, { invalidateShadows: Boolean(shadowDirty) }),
+});
 
 const furnitureManager = new FurnitureManager(scene, {
   onVisualDirty: (shadowDirty) => markRenderDirty(4, { invalidateShadows: Boolean(shadowDirty) }),
@@ -389,6 +422,7 @@ function applyMaterialMode(mode, { notify = false } = {}) {
       if (room) materialLibrary.applyMaterialModeToFloor(mesh.material, room, materialMode);
     }
   }
+  applyAllSurfaceFinishes();
   for (const btn of materialPills.querySelectorAll('.pill-btn')) {
     btn.classList.toggle('active', btn.dataset.mat === mode);
   }
@@ -396,6 +430,105 @@ function applyMaterialMode(mode, { notify = false } = {}) {
     showToast(mode === 'realistic' ? 'Materials: Realistic PBR' : 'Materials: Plan Colors');
   }
   markRenderDirty(4);
+}
+
+function collectLiveBakeableMaterials() {
+  if (!builtRefs) return [];
+  const mats = [];
+  if (builtRefs.roomMeshes) {
+    for (const mesh of builtRefs.roomMeshes.values()) {
+      if (mesh?.material) mats.push(mesh.material);
+    }
+  }
+  if (builtRefs.wallGroups) {
+    for (const wg of builtRefs.wallGroups.values()) {
+      if (wg?.userData?.mesh?.material) mats.push(wg.userData.mesh.material);
+    }
+  }
+  if (builtRefs.roofGroup) {
+    builtRefs.roofGroup.traverse((node) => {
+      if (node.isMesh && node.userData?.kind === 'ceiling' && node.material) {
+        mats.push(node.material);
+      }
+    });
+  }
+  return mats;
+}
+
+function applyAllSurfaceFinishes() {
+  if (!builtRefs || !state.scene) return;
+  const ownedSet = new Set(surfaceFinishManager._ownedMaterials || []);
+  // Restore default room floor/ceiling materials before applying active custom overrides (disposing replaced default materials cleanly)
+  if (builtRefs.roomMeshes) {
+    for (const [rid, mesh] of builtRefs.roomMeshes.entries()) {
+      const room = mesh.userData?.spec;
+      if (!room) continue;
+      const hasCustomFloor = materialMode === 'realistic' && Boolean(state.surface_finishes?.[rid]?.floor);
+      if (!hasCustomFloor) {
+        const prevMat = mesh.material;
+        const fresh = materialLibrary.createFloorMaterial(room, materialMode);
+        if (prevMat?.lightMap) {
+          fresh.lightMap = prevMat.lightMap;
+          fresh.lightMapIntensity = prevMat.lightMapIntensity;
+        }
+        mesh.material = fresh;
+        if (prevMat && prevMat !== fresh && !ownedSet.has(prevMat)) prevMat.dispose();
+      }
+    }
+  }
+  if (builtRefs.roofGroup) {
+    builtRefs.roofGroup.traverse((node) => {
+      if (node.isMesh && node.userData?.kind === 'ceiling') {
+        const rid = node.userData.roomId;
+        if (!state.surface_finishes?.[rid]?.ceiling) {
+          const prevMat = node.material;
+          const fresh = materialLibrary.createCeilingMaterial();
+          if (prevMat?.lightMap) {
+            fresh.lightMap = prevMat.lightMap;
+            fresh.lightMapIntensity = prevMat.lightMapIntensity;
+          }
+          node.material = fresh;
+          if (prevMat && prevMat !== fresh && !ownedSet.has(prevMat)) prevMat.dispose();
+        }
+      }
+    });
+  }
+  // Dispose previous default materials that are about to be replaced by custom floor/ceiling finishes
+  const prevCustomFloorTargets = [];
+  if (materialMode === 'realistic' && builtRefs.roomMeshes) {
+    for (const [rid, mesh] of builtRefs.roomMeshes.entries()) {
+      if (state.surface_finishes?.[rid]?.floor && mesh.material && !ownedSet.has(mesh.material)) {
+        prevCustomFloorTargets.push(mesh.material);
+      }
+    }
+  }
+  const prevCustomCeilTargets = [];
+  if (builtRefs.roofGroup) {
+    builtRefs.roofGroup.traverse((node) => {
+      if (node.isMesh && node.userData?.kind === 'ceiling') {
+        const rid = node.userData.roomId;
+        if (state.surface_finishes?.[rid]?.ceiling && node.material && !ownedSet.has(node.material)) {
+          prevCustomCeilTargets.push(node.material);
+        }
+      }
+    });
+  }
+
+  surfaceFinishManager.applyFinishes({
+    sceneData: state.scene,
+    builtRefs,
+    surfaceFinishes: state.surface_finishes || {},
+    roomWallGeometries: state.room_wall_geometries || {},
+    materialMode,
+  });
+
+  for (const m of prevCustomFloorTargets) m.dispose();
+  for (const m of prevCustomCeilTargets) m.dispose();
+
+  builtRefs.bakeableMaterials = collectLiveBakeableMaterials();
+  if (giBaker) {
+    giBaker.setAttachedMaterials(builtRefs.bakeableMaterials);
+  }
 }
 
 function updateRendererSize() {
@@ -646,6 +779,31 @@ function renderContextBar(info) {
         })
       );
     }
+    if (s.adjacent_rooms?.length > 0) {
+      contextBar.appendChild(makeCtxSep());
+      for (const adjRid of s.adjacent_rooms.slice(0, 2)) {
+        const adjRoom = (state.scene?.rooms || []).find((r) => r.id === adjRid);
+        const btnLabel =
+          s.adjacent_rooms.length > 1
+            ? `Finish (${adjRoom?.display_name || adjRid})`
+            : 'Paint / Wallpaper';
+        contextBar.appendChild(
+          makeCtxBtn(btnLabel, {
+            cls: 'accent',
+            title: `Customize wall color, wallpaper, or ambientCG PBR finish for ${adjRoom?.display_name || adjRid}`,
+            onClick: () => {
+              const matchedWid = matchRoomWallIdForStructuralWall(
+                state.scene,
+                state.room_wall_geometries,
+                adjRid,
+                s
+              );
+              openFinishPicker(adjRid, matchedWid ? `wall:${matchedWid}` : 'wall_default');
+            },
+          })
+        );
+      }
+    }
     contextBar.classList.remove('hidden');
     return;
   }
@@ -751,6 +909,14 @@ function renderContextBar(info) {
       });
       contextBar.appendChild(btn);
     }
+    contextBar.appendChild(makeCtxSep());
+    contextBar.appendChild(
+      makeCtxBtn('Finishes ▾', {
+        cls: 'accent',
+        title: 'Customize wall paint, wallpaper, floor, and ceiling PBR materials for this room',
+        onClick: () => openFinishPicker(s.id, 'wall_default'),
+      })
+    );
     contextBar.classList.remove('hidden');
     return;
   }
@@ -1055,6 +1221,7 @@ function rebuildPlanVisuals({ resetWalkSpawn = false } = {}) {
   }
   interaction.attachScene(state.scene, builtRefs, scene);
   interaction.attachFurniture(furnitureManager);
+  applyAllSurfaceFinishes();
   walkthrough.setFurnitureColliders(furnitureManager.getWalkColliders());
   walkthrough.attachScene(state.scene, builtRefs.openingGroups, { resetPosition: resetWalkSpawn });
   updateRoofAndEditVisuals();
@@ -1092,9 +1259,10 @@ function applyPlanState(next, { refitCamera = false, furnitureOnly = false } = {
   }
   syncToolbar();
 
-  // Cancel stale GLB fetches from previous plan on file switch
+  // Cancel stale GLB fetches & close open finish picker on file switch
   if (switchedFile) {
     furnitureManager.resetForPlanSwitch();
+    closeFinishPicker();
   }
 
   // Sync 3D furniture visibility & meshes BEFORE attaching pick lists
@@ -1107,6 +1275,7 @@ function applyPlanState(next, { refitCamera = false, furnitureOnly = false } = {
 
   if ((furnitureOnly || sceneUnchanged) && !switchedFile && !refitCamera) {
     interaction.attachFurniture(furnitureManager);
+    applyAllSurfaceFinishes();
     walkthrough.setFurnitureColliders(furnitureManager.getWalkColliders());
     updateRoofAndEditVisuals();
     markRenderDirty(4, { invalidateShadows: true });
@@ -1192,6 +1361,232 @@ btnFurniture.addEventListener('click', () => {
   interaction.attachFurniture(furnitureManager);
   showToast(showFurniture ? '3D furniture visible' : '3D furniture hidden');
 });
+
+// --- Interactive Hybrid Surface Finish Picker ---
+const DESIGNER_SWATCHES = [
+  ['Warm Linen', '#EAE4DA'],
+  ['Alabaster', '#F5F2EC'],
+  ['Sage Green', '#8FA18E'],
+  ['Eucalyptus', '#5E7B68'],
+  ['Terracotta', '#C2745A'],
+  ['Warm Taupe', '#B8AA9B'],
+  ['Dusty Blue', '#768B9E'],
+  ['Slate Navy', '#2F3E52'],
+  ['Charcoal', '#3A3D42'],
+  ['Natural Oak', '#C59E72'],
+  ['Walnut', '#6E4C32'],
+  ['Blush Clay', '#D4AFA2'],
+];
+
+for (const [label, hex] of DESIGNER_SWATCHES) {
+  const sw = document.createElement('button');
+  sw.className = 'fp-swatch';
+  sw.style.background = hex;
+  sw.title = `${label} (${hex})`;
+  sw.addEventListener('click', () => {
+    fpColor.value = hex;
+  });
+  fpSwatches.appendChild(sw);
+}
+
+function getSelectedFinishTarget() {
+  const raw = fpTargetSelect.value || 'wall_default';
+  if (raw.startsWith('wall:')) {
+    return { target: 'wall_override', wall_id: raw.slice(5) };
+  }
+  return { target: raw, wall_id: null };
+}
+
+let lastAcgSurface = null;
+
+function getActiveFinishSpecForPicker() {
+  if (!finishPickerRoomId) return null;
+  const block = state.surface_finishes?.[finishPickerRoomId];
+  if (!block) return null;
+  const { target, wall_id } = getSelectedFinishTarget();
+  if (target === 'wall_default') return block.walls?.default || null;
+  if (target === 'wall_override') return block.walls?.overrides?.[wall_id] || block.walls?.default || null;
+  if (target === 'floor') return block.floor || null;
+  if (target === 'ceiling') return block.ceiling || null;
+  return null;
+}
+
+function syncProceduralPickerControlsFromActive() {
+  const spec = getActiveFinishSpecForPicker();
+  if (spec && spec.source === 'procedural') {
+    if (spec.finish_type && Array.from(fpFinishType.options).some((o) => o.value === spec.finish_type)) {
+      fpFinishType.value = spec.finish_type;
+    }
+    if (spec.color) fpColor.value = spec.color;
+    if (spec.accent_color) fpAccentColor.value = spec.accent_color;
+    if (spec.sheen && Array.from(fpSheen.options).some((o) => o.value === spec.sheen)) {
+      fpSheen.value = spec.sheen;
+    }
+  }
+}
+
+function closeFinishPicker() {
+  finishPicker.classList.add('hidden');
+  finishPickerRoomId = null;
+}
+
+function openFinishPicker(roomId, initialTarget = 'wall_default') {
+  if (!roomId) return;
+  finishPickerRoomId = roomId;
+  const roomSpec = (state.scene?.rooms || []).find((r) => r.id === roomId);
+  fpTitle.textContent = `Finishes · ${roomSpec?.display_name || roomId}`;
+
+  fpTargetSelect.innerHTML = '';
+  const opts = [
+    ['wall_default', 'All Room Walls (Default)'],
+    ['floor', 'Floor'],
+    ['ceiling', 'Ceiling'],
+  ];
+  const wallGeoms = getRoomWallGeometries(state.scene, state.room_wall_geometries, roomId);
+  for (const wg of wallGeoms) {
+    const sideStr = wg.side ? ` (${wg.side})` : '';
+    opts.splice(opts.length - 2, 0, [`wall:${wg.wall_id}`, `Accent Wall ${wg.wall_id}${sideStr}`]);
+  }
+  for (const [val, text] of opts) {
+    const o = document.createElement('option');
+    o.value = val;
+    o.textContent = text;
+    fpTargetSelect.appendChild(o);
+  }
+  if (Array.from(fpTargetSelect.options).some((o) => o.value === initialTarget)) {
+    fpTargetSelect.value = initialTarget;
+  } else {
+    fpTargetSelect.value = 'wall_default';
+  }
+  syncProceduralPickerControlsFromActive();
+  finishPicker.classList.remove('hidden');
+  refreshAmbientCgPicker();
+}
+
+async function applySurfaceFinishChange(finishSpec) {
+  if (!finishPickerRoomId) return;
+  const { target, wall_id } = getSelectedFinishTarget();
+  await runMutation(
+    '/api/finishes/set',
+    {
+      room_id: finishPickerRoomId,
+      target,
+      wall_id,
+      finish: finishSpec,
+    },
+    {
+      furnitureOnly: true,
+      toastOk: finishSpec ? 'Updated surface finish' : 'Reset surface to default',
+    }
+  );
+}
+
+async function refreshAmbientCgPicker() {
+  const { target } = getSelectedFinishTarget();
+  const surf = target === 'floor' ? 'floor' : target === 'ceiling' ? 'ceiling' : 'wall';
+  if (lastAcgSurface !== null && lastAcgSurface !== surf) {
+    fpAcgCat.value = '';
+  }
+  lastAcgSurface = surf;
+
+  const params = new URLSearchParams();
+  params.set('surface', surf);
+  if (fpAcgQuery.value.trim()) params.set('q', fpAcgQuery.value.trim());
+  if (fpAcgCat.value) params.set('category', fpAcgCat.value);
+  params.set('limit', '48');
+  try {
+    const data = await apiJson(`/api/surface-materials?${params.toString()}`);
+    acgCatalogLoaded = true;
+    const prevCat = fpAcgCat.value;
+    const catsObj = data.categories || {};
+    fpAcgCat.innerHTML = '<option value="">All types</option>';
+    for (const [cat, cnt] of Object.entries(catsObj)) {
+      const o = document.createElement('option');
+      o.value = cat;
+      o.textContent = `${cat.replace(/_/g, ' ')} (${cnt})`;
+      fpAcgCat.appendChild(o);
+    }
+    if (prevCat && Array.from(fpAcgCat.options).some((o) => o.value === prevCat)) {
+      fpAcgCat.value = prevCat;
+    }
+
+    fpAcgGrid.innerHTML = '';
+    if (!data.materials || data.materials.length === 0) {
+      const hasAnyForSurface = Object.keys(catsObj).length > 0;
+      const msg = hasAnyForSurface
+        ? 'No matching materials found. Try clearing the search or category filter.'
+        : 'No ambientCG textures downloaded yet. Run ingest-ambientcg to populate.';
+      fpAcgGrid.innerHTML = `<div style="grid-column:1/-1;color:var(--muted);font-size:11px;padding:8px;">${msg}</div>`;
+      return;
+    }
+    for (const m of data.materials) {
+      const card = document.createElement('button');
+      card.className = 'fp-acg-card';
+      card.title = `${m.name} (${m.material_id})`;
+      const img = document.createElement('img');
+      img.className = 'fp-acg-thumb';
+      img.loading = 'lazy';
+      const colorRel = m.maps?.color || '';
+      const fname = colorRel.split('/').pop() || 'color.jpg';
+      img.src = `/api/surface-texture/${encodeURIComponent(m.source_asset_id)}/${encodeURIComponent(fname)}`;
+      const lbl = document.createElement('span');
+      lbl.className = 'fp-acg-name';
+      lbl.textContent = m.name;
+      card.appendChild(img);
+      card.appendChild(lbl);
+      card.addEventListener('click', () => {
+        applySurfaceFinishChange({
+          source: 'ambientcg',
+          material_id: m.material_id,
+          tile_scale_m: m.tile_width_m || 1.2,
+        });
+      });
+      fpAcgGrid.appendChild(card);
+    }
+  } catch (err) {
+    console.warn('Failed to load ambientCG picker:', err);
+  }
+}
+
+fpClose.addEventListener('click', closeFinishPicker);
+fpTabProc.addEventListener('click', () => {
+  fpTabProc.classList.add('active');
+  fpTabAcg.classList.remove('active');
+  fpProcPane.classList.remove('hidden');
+  fpAcgPane.classList.add('hidden');
+});
+fpTabAcg.addEventListener('click', () => {
+  fpTabAcg.classList.add('active');
+  fpTabProc.classList.remove('active');
+  fpAcgPane.classList.remove('hidden');
+  fpProcPane.classList.add('hidden');
+  refreshAmbientCgPicker();
+});
+fpTargetSelect.addEventListener('change', () => {
+  syncProceduralPickerControlsFromActive();
+  refreshAmbientCgPicker();
+});
+let fpSearchTimer = null;
+fpAcgQuery.addEventListener('input', () => {
+  clearTimeout(fpSearchTimer);
+  fpSearchTimer = setTimeout(refreshAmbientCgPicker, 220);
+});
+fpAcgCat.addEventListener('change', refreshAmbientCgPicker);
+fpApplyProc.addEventListener('click', () => {
+  const ftype = fpFinishType.value || 'paint';
+  const spec = {
+    source: 'procedural',
+    finish_type: ftype,
+    color: fpColor.value.toUpperCase(),
+    sheen: fpSheen.value || 'matte',
+  };
+  if (ftype !== 'paint' && ftype !== 'limewash' && ftype !== 'venetian_plaster') {
+    spec.accent_color = fpAccentColor.value.toUpperCase();
+  }
+  applySurfaceFinishChange(spec);
+});
+fpReset.addEventListener('click', () => applySurfaceFinishChange(null));
+fpResetAcg.addEventListener('click', () => applySurfaceFinishChange(null));
 
 btnRenderMenu.addEventListener('click', (ev) => {
   ev.stopPropagation();
@@ -1370,6 +1765,7 @@ window.addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape') {
     renderPopover.classList.add('hidden');
     btnRenderMenu.classList.remove('active');
+    closeFinishPicker();
     interaction.deselect();
   } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
     if (currentSelection?.kind === 'opening') {

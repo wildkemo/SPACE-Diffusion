@@ -89,6 +89,7 @@ Read-only geometry inputs:
 
 Editable LLM outputs (create one per furnished room):
 - `<room_id>.furniture.json`: Strict JSON placement file conforming to `Code/src/room_rep/schemas/furniture_placement.schema.json`.
+- `<room_id>.finishes.json` *(optional)*: Hybrid wall (room default + per-`wall_id` accent walls), floor, and ceiling finishes conforming to `Code/src/room_rep/schemas/surface_finishes.schema.json`.
 
 | Room ID | Type (Role) | Clear Area (BBox) | Furnishable | Read-Only Input | Expected Output |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -199,7 +200,65 @@ Example `<room_id>.furniture.json`:
 }}
 ```
 
-### 5. Satisfy All Validation Checks & Iterate Until Clean
+### 5. Customize Wall, Floor & Ceiling Finishes with PBR Materials (`<room_id>.finishes.json`)
+Create a separate `<room_id>.finishes.json` alongside `<room_id>.furniture.json` to design realistic room-wide walls, per-wall accent walls (`W0`, `W1`, ...), floors, and ceilings using the **Hybrid PBR** finish system:
+
+1. **Real ambientCG PBR Materials (Preferred for textured surfaces)** — `"source": "ambientcg"`:
+   - Over 1,100 real scanned PBR textures (albedo, normal, roughness, metalness) are indexed in PostgreSQL `surface_materials` across wood floors, tiles, marble, travertine, terrazzo, brick, concrete, painted plaster, wallpaper, fabric/acoustic walls, wood paneling, carpet, and more.
+   - **Prefer ambientCG PBR materials** for floors (hardwood, tiles, marble, carpet, terrazzo), bathroom/kitchen walls (tiles, marble, plaster), and feature/accent walls (brick, stone, wood planks, wallpaper, fabric panels).
+   - **Always query real `material_id`s** from the database first (never invent an ID):
+     ```bash
+     python Code/manage_furniture_db.py material-facets --surface wall
+     python Code/manage_furniture_db.py search-materials --surface wall --room-type bedroom --query "warm beige painted plaster" --json
+     python Code/manage_furniture_db.py search-materials --surface floor --room-type living --category wood_floor --query "warm oak" --json
+     python Code/manage_furniture_db.py search-materials --surface wall --room-type bathroom --category tile --query "white marble" --json
+     ```
+     *(Or via LLM tools: `list_material_facets`, `search_surface_materials`, `get_surface_materials`.)*
+   - Allowed keys for `"source": "ambientcg"`: `source`, `material_id` (required, e.g. `"acg:WoodFloor043"`), and optional `tint` (`#RRGGBB` color multiplier), `tile_scale_m` (meters per tile repeat, `(0, 10]`), `roughness_scale` (`[0.1, 2.0]`), `rotation_deg`.
+
+2. **Built-in Procedural PBR Finishes (Best for exact custom colors & 2-color wallpapers)** — `"source": "procedural"`:
+   - Allowed keys: `source`, `finish_type`, `color` (`#RRGGBB` hex), and optional `accent_color` (`#RRGGBB`), `sheen` (`"matte"|"eggshell"|"satin"|"semi_gloss"`), `roughness` (`[0.05, 1.0]`), `tile_scale_m`.
+   - **Paints & Plasters**: `paint`, `limewash`, `venetian_plaster`
+   - **Architectural Paneling**: `wood_slats`, `wainscoting`
+   - **2-Color Patterned Wallpapers**: `wallpaper_stripes`, `wallpaper_herringbone`, `wallpaper_geometric`, `wallpaper_botanical`, `wallpaper_grasscloth`, `wallpaper_damask`, `wallpaper_terrazzo`
+
+Example `<room_id>.finishes.json`:
+```json
+{{
+  "room_id": "bedroom_0",
+  "notes": "Warm linen plaster walls with a sage botanical wallpaper accent wall behind the headboard and real ambientCG oak flooring.",
+  "walls": {{
+    "default": {{
+      "source": "ambientcg",
+      "material_id": "acg:PaintedPlaster017",
+      "tint": "#F4EFE6",
+      "tile_scale_m": 1.6
+    }},
+    "overrides": {{
+      "W2": {{
+        "source": "procedural",
+        "finish_type": "wallpaper_botanical",
+        "color": "#DCE5DC",
+        "accent_color": "#5E7B68",
+        "tile_scale_m": 0.9
+      }}
+    }}
+  }},
+  "floor": {{
+    "source": "ambientcg",
+    "material_id": "acg:WoodFloor043",
+    "tile_scale_m": 1.6
+  }},
+  "ceiling": {{
+    "source": "procedural",
+    "finish_type": "paint",
+    "color": "#F8F6F1",
+    "sheen": "matte"
+  }}
+}}
+```
+
+### 6. Satisfy All Validation Checks & Iterate Until Clean
 After writing `<room_id>.furniture.json` files, run the assembler from the project root to validate and generate `validation_report.json`, `furnished_plan.json`, and `furnished.svg`:
 
 ```bash
@@ -214,8 +273,8 @@ Inspect `validation_report.json` (and `furnished.svg`) and fix every error (and 
 
 | Severity | Code | Meaning |
 | :--- | :--- | :--- |
-| **ERROR** | `schema_error` | Missing required fields, wrong types, unexpected keys, duplicate `instance_id`, mismatched `room_id`, or invalid `wall_anchor`/`center` mix. |
-| **ERROR** | `unknown_catalogue_id` | `catalogue_id` does not exist in the catalogue/DB. |
+| **ERROR** | `schema_error` / `finishes_schema_error` | Missing required fields, wrong types, unexpected keys, duplicate `instance_id`, mismatched `room_id`, or invalid `wall_anchor`/`center` or finish spec. |
+| **ERROR** | `unknown_catalogue_id` / `unknown_surface_material_id` | `catalogue_id` or ambientCG `material_id` does not exist in the catalogue/DB. |
 | **ERROR** | `invalid_wall_id` | `wall_anchor.wall_id` does not exist in this room's `walls[]`. |
 | **ERROR** | `invalid_parent_instance` / `circular_parent_reference` | `on_instance_id` missing, self-referencing, or cyclic. |
 | **ERROR** | `out_of_bounds` | Item footprint extends outside `boundary_polygon`. |
@@ -235,10 +294,10 @@ Inspect `validation_report.json` (and `furnished.svg`) and fix every error (and 
 
 ## What You Are NOT Allowed To Do
 
-1. **DO NOT modify, rename, or delete read-only plan files**: Never edit `plan_manifest.json`, `<room_id>.json`, `<room_id>.svg`, or this `README.md`. Your ONLY writable files in this directory are `<room_id>.furniture.json`.
+1. **DO NOT modify, rename, or delete read-only plan files**: Never edit `plan_manifest.json`, `<room_id>.json`, `<room_id>.svg`, or this `README.md`. Your ONLY writable files in this directory are `<room_id>.furniture.json` and optional `<room_id>.finishes.json`.
 2. **DO NOT hand-edit or fabricate assembler outputs**: Never manually create or tamper with `validation_report.json`, `furnished_plan.json`, or `furnished.svg`. Always generate them by running `Code/assemble_furnished.py`.
 3. **DO NOT edit codebase source files, validators, schemas, tests, or database scripts**: Never weaken validation rules, change geometry extraction, or alter schema files to make a layout pass.
-4. **DO NOT invent, guess, or modify `catalogue_id` values or item dimensions**: Every `catalogue_id` must be copied verbatim from the furniture database or provided catalogue JSON.
+4. **DO NOT invent, guess, or modify `catalogue_id` / `material_id` values or item dimensions**: Every `catalogue_id` and `ambientcg` `material_id` must be copied verbatim from the PostgreSQL database or provided catalogue JSON.
 5. **DO NOT use global/world coordinates in `<room_id>.furniture.json`**: All `center` coordinates and `wall_anchor` offsets MUST be in the room's local metric coordinate frame (`[0.0, 0.0]` at clear interior min corner), NEVER shifted by `world_origin`.
 6. **DO NOT add extra JSON keys or violate strict schema rules**:
    - No extra keys anywhere (`additionalProperties: false`).

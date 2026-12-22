@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from furniture_db.abo_ingest import collect_abo_records, ingest_abo_to_postgres
+from furniture_db.ambientcg_ingest import ingest_ambientcg_to_postgres
 from furniture_db.db import init_schema, resolve_dsn
 from furniture_db.query import FurnitureCatalogDB, SearchFilter
 from furniture_db.sh3d_ingest import collect_sh3d_records, ingest_sh3d_to_postgres
@@ -116,6 +117,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--limit", type=int, default=None)
     p_exp.add_argument("--no-semantic", action="store_true")
 
+    # 6. ingest-ambientcg
+    p_acg = sub.add_parser(
+        "ingest-ambientcg",
+        help="Download interior PBR materials from ambientCG v2 API (Color+NormalGL+Roughness) and ingest into PostgreSQL.",
+    )
+    _add_dsn_arg(p_acg)
+    p_acg.add_argument("--out-dir", type=str, default="assets/ambientcg", help="Output folder for extracted PBR textures (default: assets/ambientcg).")
+    p_acg.add_argument("--resolution", type=str, default="1K-JPG", help="ambientCG ZIP attribute (default: 1K-JPG).")
+    p_acg.add_argument("--category", action="append", default=[], help="Optional ambientCG displayCategory filter (repeatable).")
+    p_acg.add_argument("--limit", type=int, default=None, help="Optional cap on number of materials to download.")
+    p_acg.add_argument("--workers", type=int, default=8, help="Concurrent download workers (default: 8).")
+    p_acg.add_argument("--batch-size", type=int, default=128)
+    p_acg.add_argument("--no-embeddings", action="store_true")
+    p_acg.add_argument("--from-local", action="store_true", help="Skip ambientCG API and ingest already-downloaded record.json files in --out-dir.")
+    p_acg.add_argument("--dry-run", action="store_true")
+
+    # 7. search-materials
+    p_sm = sub.add_parser("search-materials", help="Search ambientCG PBR wall/floor/ceiling surface materials.")
+    _add_dsn_arg(p_sm)
+    p_sm.add_argument("--query", "-q", type=str, default=None)
+    p_sm.add_argument("--surface", type=str, choices=["wall", "floor", "ceiling"], default=None)
+    p_sm.add_argument("--room-type", type=str, default=None)
+    p_sm.add_argument("--category", action="append", default=[])
+    p_sm.add_argument("--style", action="append", default=[])
+    p_sm.add_argument("--color", action="append", default=[])
+    p_sm.add_argument("--limit", type=int, default=12)
+    p_sm.add_argument("--no-semantic", action="store_true")
+    p_sm.add_argument("--json", action="store_true")
+
+    # 8. material-facets
+    p_mf = sub.add_parser("material-facets", help="Inspect available PBR surface material categories, styles, and colors.")
+    _add_dsn_arg(p_mf)
+    p_mf.add_argument("--surface", type=str, choices=["wall", "floor", "ceiling"], default=None)
+    p_mf.add_argument("--room-type", type=str, default=None)
+    p_mf.add_argument("--top-n", type=int, default=35)
+
     return parser
 
 
@@ -192,6 +229,28 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             print(f"    {cat:22s}: {cnt}")
         return
 
+    if args.command == "ingest-ambientcg":
+        stats = ingest_ambientcg_to_postgres(
+            out_dir=args.out_dir,
+            dsn=args.dsn,
+            resolution=args.resolution,
+            categories=args.category or None,
+            limit=args.limit,
+            workers=args.workers,
+            compute_embeddings=not args.no_embeddings,
+            batch_size=args.batch_size,
+            dry_run=args.dry_run,
+            from_local=args.from_local,
+        )
+        mode = "Dry-Run" if args.dry_run else "Ingestion Complete"
+        print(f"ambientCG {mode}:")
+        print(
+            f"  API total: {stats.total_api_assets} | Interior selected: {stats.selected_interior} | "
+            f"Downloaded: {stats.downloaded} | Cached: {stats.skipped_cached} | Failed: {stats.failed} | "
+            f"Upserted: {stats.upserted} | Disk: {stats.total_bytes_on_disk / 1e6:.1f} MB"
+        )
+        return
+
     db = FurnitureCatalogDB(dsn=args.dsn)
 
     if args.command == "search":
@@ -252,6 +311,39 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         )
         payload = db.export_catalogue_json(Path(args.output), filters=flt)
         print(f"Exported {len(payload.get('items', []))} item(s) -> {args.output}")
+        return
+
+    if args.command == "search-materials":
+        hits = db.search_materials(
+            query=args.query,
+            surface_type=args.surface,
+            room_type=args.room_type,
+            categories=tuple(args.category),
+            styles=tuple(args.style),
+            colors=tuple(args.color),
+            limit=args.limit,
+            use_semantic=not args.no_semantic,
+        )
+        if args.json:
+            print(json.dumps(hits, indent=2, ensure_ascii=False))
+            return
+        print(f"Found {len(hits)} surface material(s):")
+        for m in hits:
+            surfs = ",".join(m.get("surface_types") or ())
+            cols = ",".join(m.get("colors") or ())
+            print(
+                f"  {m['material_id']:24s} | {m['category']:16s} | [{surfs:18s}] | "
+                f"{m.get('color_hex') or '-------'} ({cols}) | {m['name']}"
+            )
+        return
+
+    if args.command == "material-facets":
+        res = db.list_material_facets(
+            surface_type=args.surface,
+            room_type=args.room_type,
+            top_n=args.top_n,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
         return
 
 

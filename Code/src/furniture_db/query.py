@@ -503,3 +503,253 @@ class FurnitureCatalogDB:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         return payload
+
+    # =========================================================================
+    # Surface Materials (ambientCG PBR walls / floors / ceilings)
+    # =========================================================================
+
+    def search_materials(
+        self,
+        *,
+        query: Optional[str] = None,
+        surface_type: Optional[str] = None,
+        room_type: Optional[str] = None,
+        categories: Sequence[str] = (),
+        styles: Sequence[str] = (),
+        colors: Sequence[str] = (),
+        limit: int = 12,
+        use_semantic: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Hybrid structured + semantic/FTS search over PostgreSQL `surface_materials`."""
+        lim = max(1, min(100, int(limit)))
+        clauses: List[str] = ["TRUE"]
+        params: Dict[str, Any] = {"limit": lim}
+
+        if surface_type and str(surface_type).strip():
+            clauses.append("m.surface_types @> ARRAY[%(surface_type)s]::TEXT[]")
+            params["surface_type"] = str(surface_type).strip().lower()
+
+        if room_type and str(room_type).strip():
+            rt = str(room_type).strip().lower()
+            mapped = _ROOM_TYPE_SYNONYMS.get(rt, (rt,))
+            clauses.append("m.allowed_rooms && %(rooms)s::TEXT[]")
+            params["rooms"] = list(mapped)
+
+        if categories:
+            cats = [str(c).strip().lower().replace(" ", "_") for c in categories if str(c).strip()]
+            if cats:
+                clauses.append("m.category = ANY(%(categories)s::TEXT[])")
+                params["categories"] = cats
+
+        if styles:
+            st = [str(s).strip().lower().replace(" ", "_") for s in styles if str(s).strip()]
+            if st:
+                clauses.append("m.styles && %(styles)s::TEXT[]")
+                params["styles"] = st
+
+        if colors:
+            cols = [_COLOR_SYNONYMS.get(str(c).strip().lower(), str(c).strip().lower()) for c in colors if str(c).strip()]
+            if cols:
+                clauses.append("m.colors && %(colors)s::TEXT[]")
+                params["colors"] = cols
+
+        where_sql = " AND ".join(clauses)
+        qtext = (query or "").strip()
+
+        qvec: Optional[List[float]] = None
+        if qtext and use_semantic:
+            emb = self._get_embedder()
+            if emb is not None:
+                qvec = emb.encode([qtext])[0]
+
+        cols_sql = """
+            m.material_id, m.source_dataset, m.source_asset_id, m.name, m.category,
+            m.surface_types, m.allowed_rooms, m.styles, m.colors, m.color_hex,
+            m.tile_width_m, m.tile_height_m, m.maps
+        """
+
+        if qtext and qvec is not None:
+            params["qtext"] = qtext
+            params["qvec"] = qvec
+            params["rrf_k"] = 60
+            sql = f"""
+            WITH vec_rank AS (
+                SELECT m.material_id,
+                       ROW_NUMBER() OVER (ORDER BY m.embedding <=> %(qvec)s::vector) AS r_vec
+                FROM surface_materials m
+                WHERE {where_sql} AND m.embedding IS NOT NULL
+                ORDER BY m.embedding <=> %(qvec)s::vector
+                LIMIT 120
+            ),
+            fts_rank AS (
+                SELECT m.material_id,
+                       ROW_NUMBER() OVER (
+                           ORDER BY ts_rank_cd(m.search_tsv, plainto_tsquery('simple', %(qtext)s)) DESC,
+                                    similarity(m.name, %(qtext)s) DESC
+                       ) AS r_fts
+                FROM surface_materials m
+                WHERE {where_sql}
+                  AND (m.search_tsv @@ plainto_tsquery('simple', %(qtext)s) OR similarity(m.name, %(qtext)s) > 0.12)
+                LIMIT 120
+            ),
+            combined AS (
+                SELECT COALESCE(v.material_id, f.material_id) AS material_id,
+                       COALESCE(1.0 / (%(rrf_k)s + v.r_vec), 0.0) +
+                       COALESCE(1.0 / (%(rrf_k)s + f.r_fts), 0.0) AS score
+                FROM vec_rank v
+                FULL OUTER JOIN fts_rank f ON v.material_id = f.material_id
+            )
+            SELECT {cols_sql}, c.score
+            FROM combined c
+            JOIN surface_materials m ON m.material_id = c.material_id
+            ORDER BY c.score DESC, m.material_id ASC
+            LIMIT %(limit)s
+            """
+        elif qtext:
+            params["qtext"] = qtext
+            sql = f"""
+            SELECT {cols_sql},
+                   (ts_rank_cd(m.search_tsv, plainto_tsquery('simple', %(qtext)s))
+                    + 0.4 * similarity(m.name, %(qtext)s)) AS score
+            FROM surface_materials m
+            WHERE {where_sql}
+              AND (m.search_tsv @@ plainto_tsquery('simple', %(qtext)s)
+                   OR similarity(m.name, %(qtext)s) > 0.08
+                   OR m.search_text ILIKE '%%' || %(qtext)s || '%%')
+            ORDER BY score DESC, m.material_id ASC
+            LIMIT %(limit)s
+            """
+        else:
+            sql = f"""
+            SELECT {cols_sql}, 1.0 AS score
+            FROM surface_materials m
+            WHERE {where_sql}
+            ORDER BY m.category ASC, m.material_id ASC
+            LIMIT %(limit)s
+            """
+
+        with connect(self.dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                rows = cur.fetchall()
+
+        return [
+            {
+                "material_id": str(r["material_id"]),
+                "source_dataset": str(r["source_dataset"]),
+                "source_asset_id": str(r["source_asset_id"]),
+                "name": str(r["name"]),
+                "category": str(r["category"]),
+                "surface_types": list(r["surface_types"] or ()),
+                "allowed_rooms": list(r["allowed_rooms"] or ()),
+                "styles": list(r["styles"] or ()),
+                "colors": list(r["colors"] or ()),
+                "color_hex": r.get("color_hex"),
+                "tile_width_m": round(float(r["tile_width_m"]), 3),
+                "tile_height_m": round(float(r["tile_height_m"]), 3),
+                "maps": dict(r["maps"] or {}),
+            }
+            for r in rows
+        ]
+
+    def get_materials(self, material_ids: Sequence[str]) -> List[Dict[str, Any]]:
+        """Fetch full `surface_materials` records by exact `material_id` values."""
+        ids = [str(m).strip() for m in material_ids if str(m).strip()]
+        if not ids:
+            return []
+        with connect(self.dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT material_id, source_dataset, source_asset_id, name, category,
+                           surface_types, allowed_rooms, styles, colors, color_hex,
+                           tile_width_m, tile_height_m, maps
+                    FROM surface_materials
+                    WHERE material_id = ANY(%s)
+                    ORDER BY material_id ASC
+                    """,
+                    (ids,),
+                )
+                rows = cur.fetchall()
+        return [
+            {
+                "material_id": str(r["material_id"]),
+                "source_dataset": str(r["source_dataset"]),
+                "source_asset_id": str(r["source_asset_id"]),
+                "name": str(r["name"]),
+                "category": str(r["category"]),
+                "surface_types": list(r["surface_types"] or ()),
+                "allowed_rooms": list(r["allowed_rooms"] or ()),
+                "styles": list(r["styles"] or ()),
+                "colors": list(r["colors"] or ()),
+                "color_hex": r.get("color_hex"),
+                "tile_width_m": round(float(r["tile_width_m"]), 3),
+                "tile_height_m": round(float(r["tile_height_m"]), 3),
+                "maps": dict(r["maps"] or {}),
+            }
+            for r in rows
+        ]
+
+    def list_material_facets(
+        self,
+        *,
+        surface_type: Optional[str] = None,
+        room_type: Optional[str] = None,
+        top_n: int = 35,
+    ) -> Dict[str, Any]:
+        """Return counts of available surface material categories, surfaces, styles, and colors."""
+        clauses: List[str] = ["TRUE"]
+        params: Dict[str, Any] = {"top_n": max(1, int(top_n))}
+        if surface_type and str(surface_type).strip():
+            clauses.append("m.surface_types @> ARRAY[%(surface_type)s]::TEXT[]")
+            params["surface_type"] = str(surface_type).strip().lower()
+        if room_type and str(room_type).strip():
+            rt = str(room_type).strip().lower()
+            clauses.append("m.allowed_rooms && %(rooms)s::TEXT[]")
+            params["rooms"] = list(_ROOM_TYPE_SYNONYMS.get(rt, (rt,)))
+        where_sql = " AND ".join(clauses)
+
+        with connect(self.dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT COUNT(*) AS cnt FROM surface_materials m WHERE {where_sql}", params)
+                total = int(cur.fetchone()["cnt"])
+                cur.execute(
+                    f"""
+                    SELECT category AS val, COUNT(*) AS cnt
+                    FROM surface_materials m
+                    WHERE {where_sql}
+                    GROUP BY category
+                    ORDER BY cnt DESC, val ASC
+                    LIMIT %(top_n)s
+                    """,
+                    params,
+                )
+                categories = {r["val"]: int(r["cnt"]) for r in cur.fetchall()}
+
+                def _arr_facet(col: str) -> Dict[str, int]:
+                    cur.execute(
+                        f"""
+                        SELECT tok AS val, COUNT(*) AS cnt
+                        FROM surface_materials m, unnest(m.{col}) AS tok
+                        WHERE {where_sql}
+                        GROUP BY tok
+                        ORDER BY cnt DESC, val ASC
+                        LIMIT %(top_n)s
+                        """,
+                        params,
+                    )
+                    return {r["val"]: int(r["cnt"]) for r in cur.fetchall()}
+
+                surface_types = _arr_facet("surface_types")
+                styles = _arr_facet("styles")
+                colors = _arr_facet("colors")
+
+        return {
+            "total_materials": total,
+            "surface_type": surface_type,
+            "room_type": room_type,
+            "categories": categories,
+            "surface_types": surface_types,
+            "styles": styles,
+            "colors": colors,
+        }

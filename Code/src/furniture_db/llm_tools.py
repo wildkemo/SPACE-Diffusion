@@ -140,6 +140,57 @@ TOOL_SPECS: List[Dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "search_surface_materials",
+        "description": (
+            "Search the PostgreSQL ambientCG PBR surface materials catalogue (wallpapers, plasters, "
+            "tiles, bricks, marble, terrazzo, travertine, concrete, wood floors, wood paneling, carpets, fabrics) "
+            "for use in `<room_id>.finishes.json`."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Natural-language style/finish query (e.g. 'warm beige travertine tile', 'herringbone oak wood floor', 'sage painted plaster')."},
+                "surface_type": {"type": "string", "enum": ["wall", "floor", "ceiling"]},
+                "room_type": {"type": "string"},
+                "categories": {"type": "array", "items": {"type": "string"}},
+                "styles": {"type": "array", "items": {"type": "string"}},
+                "colors": {"type": "array", "items": {"type": "string"}},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_surface_materials",
+        "description": "Fetch full specifications and PBR texture map paths for exact `material_id` values (e.g. 'acg:Tiles074').",
+        "parameters": {
+            "type": "object",
+            "required": ["material_ids"],
+            "properties": {
+                "material_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": {"type": "string"},
+                }
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_material_facets",
+        "description": "Inspect available ambientCG PBR surface material categories, surface types, styles, and colors.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "surface_type": {"type": "string", "enum": ["wall", "floor", "ceiling"]},
+                "room_type": {"type": "string"},
+                "top_n": {"type": "integer", "minimum": 5, "maximum": 100, "default": 30},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 # OpenAI / Gemini-compatible function-calling format
@@ -236,5 +287,29 @@ class FurnitureToolDispatcher:
             rt = str(args["room_type"]).strip().lower() if args.get("room_type") else None
             top_n = int(args.get("top_n", 25))
             return self.db.list_facets(room_type=rt, top_n=top_n)
+
+        if tool_name == "search_surface_materials":
+            items = self.db.search_materials(
+                query=str(args["query"]).strip() if args.get("query") else None,
+                surface_type=str(args["surface_type"]).strip().lower() if args.get("surface_type") else None,
+                room_type=str(args["room_type"]).strip().lower() if args.get("room_type") else None,
+                categories=_as_str_tuple(args.get("categories")),
+                styles=_as_str_tuple(args.get("styles")),
+                colors=_as_str_tuple(args.get("colors")),
+                limit=min(30, max(1, int(args.get("limit", 10)))),
+                use_semantic=self.use_semantic,
+            )
+            return {"count": len(items), "materials": items}
+
+        if tool_name == "get_surface_materials":
+            mids = list(_as_str_tuple(args.get("material_ids")))
+            mats = self.db.get_materials(mids)
+            return {"count": len(mats), "materials": mats}
+
+        if tool_name == "list_material_facets":
+            st = str(args["surface_type"]).strip().lower() if args.get("surface_type") else None
+            rt = str(args["room_type"]).strip().lower() if args.get("room_type") else None
+            top_n = int(args.get("top_n", 30))
+            return self.db.list_material_facets(surface_type=st, room_type=rt, top_n=top_n)
 
         raise ValueError(f"Unknown furniture tool: {tool_name!r}")

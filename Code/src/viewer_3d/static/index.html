@@ -103,6 +103,69 @@
       <canvas id="canvas3d"></canvas>
 
       <div id="hudLeft">
+        <div id="finishPicker" class="hud-card finish-picker hidden">
+          <div class="fp-header">
+            <span id="fpTitle" class="fp-title">Room Finishes</span>
+            <button id="fpClose" class="ctx-btn" title="Close finish picker">✕</button>
+          </div>
+          <div class="fp-row">
+            <label class="fp-label" for="fpTargetSelect">Surface</label>
+            <select id="fpTargetSelect" class="fp-select"></select>
+          </div>
+          <div class="fp-tabs">
+            <button id="fpTabProc" class="pill-btn active" data-tab="procedural">Paint &amp; Wallpaper</button>
+            <button id="fpTabAcg" class="pill-btn" data-tab="ambientcg">ambientCG PBR</button>
+          </div>
+          <div id="fpProcPane" class="fp-pane">
+            <div class="fp-row">
+              <label class="fp-label" for="fpFinishType">Type</label>
+              <select id="fpFinishType" class="fp-select">
+                <option value="paint">Paint</option>
+                <option value="limewash">Limewash</option>
+                <option value="venetian_plaster">Venetian Plaster</option>
+                <option value="wood_slats">Fluted Wood Slats</option>
+                <option value="wainscoting">Wainscoting Paneling</option>
+                <option value="wallpaper_stripes">Wallpaper · Stripes</option>
+                <option value="wallpaper_herringbone">Wallpaper · Herringbone</option>
+                <option value="wallpaper_geometric">Wallpaper · Geometric</option>
+                <option value="wallpaper_botanical">Wallpaper · Botanical</option>
+                <option value="wallpaper_grasscloth">Wallpaper · Grasscloth</option>
+                <option value="wallpaper_damask">Wallpaper · Damask</option>
+                <option value="wallpaper_terrazzo">Wallpaper · Terrazzo</option>
+              </select>
+            </div>
+            <div class="fp-row">
+              <label class="fp-label">Colors</label>
+              <div class="fp-color-controls">
+                <input id="fpColor" type="color" value="#EAE4DA" title="Base color" />
+                <input id="fpAccentColor" type="color" value="#5E7B68" title="Pattern / accent color" />
+                <select id="fpSheen" class="fp-select fp-select-sm" title="Finish sheen">
+                  <option value="matte">Matte</option>
+                  <option value="eggshell">Eggshell</option>
+                  <option value="satin">Satin</option>
+                  <option value="semi_gloss">Semi-Gloss</option>
+                </select>
+              </div>
+            </div>
+            <div id="fpSwatches" class="fp-swatches"></div>
+            <div class="fp-actions">
+              <button id="fpApplyProc" class="ctx-btn accent">Apply Finish</button>
+              <button id="fpReset" class="ctx-btn warn">Reset Default</button>
+            </div>
+          </div>
+          <div id="fpAcgPane" class="fp-pane hidden">
+            <div class="fp-row">
+              <input id="fpAcgQuery" type="text" class="fp-input" placeholder="Search brick, tile, marble, wood..." />
+              <select id="fpAcgCat" class="fp-select fp-select-sm">
+                <option value="">All types</option>
+              </select>
+            </div>
+            <div id="fpAcgGrid" class="fp-acg-grid"></div>
+            <div class="fp-actions">
+              <button id="fpResetAcg" class="ctx-btn warn">Reset Default</button>
+            </div>
+          </div>
+        </div>
         <div id="contextBar" class="hud-card context-bar hidden"></div>
         <div id="inspector" class="hud-card">
           <div class="inspector-title" id="inspTitle">No element selected</div>

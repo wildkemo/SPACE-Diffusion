@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://resplan.local/schemas/surface_finishes.schema.json",
+  "title": "Per-Room Surface Finishes File (<room_id>.finishes.json)",
+  "description": "Optional companion file to <room_id>.furniture.json defining hybrid wall, floor, and ceiling finishes (built-in procedural paints/plasters/wood slats/wainscoting/wallpapers or real ambientCG PBR materials from PostgreSQL `surface_materials`).",
+  "type": "object",
+  "required": ["room_id"],
+  "additionalProperties": false,
+  "properties": {
+    "room_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Must match the room_id of the corresponding read-only <room_id>.json file."
+    },
+    "notes": {
+      "type": "string",
+      "description": "Optional brief color palette or material rationale."
+    },
+    "walls": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Wall finish specification: optional room-wide `default` finish plus optional per-`wall_id` (`W0`, `W1`, ...) accent wall `overrides`.",
+      "properties": {
+        "default": { "$ref": "#/$defs/finishSpec" },
+        "overrides": {
+          "type": "object",
+          "description": "Map of wall_id (from <room_id>.json walls[]) -> finishSpec for accent walls or wet-zone tiling.",
+          "additionalProperties": { "$ref": "#/$defs/finishSpec" }
+        }
+      }
+    },
+    "floor": {
+      "$ref": "#/$defs/finishSpec",
+      "description": "Optional custom floor finish overriding the room-type default floor."
+    },
+    "ceiling": {
+      "$ref": "#/$defs/finishSpec",
+      "description": "Optional custom ceiling finish overriding the default matte white plaster ceiling."
+    }
+  },
+  "$defs": {
+    "hexColor": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$",
+      "description": "6-digit RGB hex color string (e.g., '#D8CFC2', '#4A6B5D')."
+    },
+    "finishSpec": {
+      "type": "object",
+      "required": ["source"],
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "required": ["source", "finish_type", "color"],
+          "properties": {
+            "source": { "const": "procedural" },
+            "finish_type": {
+              "type": "string",
+              "enum": [
+                "paint",
+                "limewash",
+                "venetian_plaster",
+                "wood_slats",
+                "wainscoting",
+                "wallpaper_stripes",
+                "wallpaper_herringbone",
+                "wallpaper_geometric",
+                "wallpaper_botanical",
+                "wallpaper_grasscloth",
+                "wallpaper_damask",
+                "wallpaper_terrazzo"
+              ]
+            },
+            "color": { "$ref": "#/$defs/hexColor" },
+            "accent_color": { "$ref": "#/$defs/hexColor" },
+            "sheen": {
+              "type": "string",
+              "enum": ["matte", "eggshell", "satin", "semi_gloss"],
+              "default": "matte"
+            },
+            "roughness": { "type": "number", "minimum": 0.05, "maximum": 1.0 },
+            "tile_scale_m": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 10.0 }
+          }
+        },
+        {
+          "additionalProperties": false,
+          "required": ["source", "material_id"],
+          "properties": {
+            "source": { "const": "ambientcg" },
+            "material_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Exact material_id from PostgreSQL `surface_materials` (e.g., 'acg:Tiles074', 'acg:PaintedPlaster017', 'acg:WoodFloor043')."
+            },
+            "tint": { "$ref": "#/$defs/hexColor" },
+            "roughness_scale": { "type": "number", "minimum": 0.1, "maximum": 2.0 },
+            "tile_scale_m": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 10.0 },
+            "rotation_deg": { "type": "number" }
+          }
+        }
+      ]
+    }
+  }
+}

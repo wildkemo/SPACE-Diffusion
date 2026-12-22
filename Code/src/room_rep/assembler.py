@@ -8,6 +8,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from room_rep.catalogue import FurnitureCatalogue, load_catalogue, load_catalogue_from_db
+from room_rep.finishes import (
+    DEFAULT_AMBIENTCG_INDEX,
+    build_hydrated_room_finishes,
+    collect_referenced_material_ids,
+    load_surface_materials_lookup,
+    validate_finishes_schema,
+)
 from room_rep.resolver import ResolutionIssue, ResolvedPlacement
 from room_rep.svg_renderer import render_furnished_floorplan_svg
 from room_rep.validator import RoomValidationResult, validate_room_placements
@@ -102,6 +109,35 @@ def assemble_furnished_plan(
 
     placements_by_room: Dict[str, List[ResolvedPlacement]] = {}
     validation_by_room: Dict[str, RoomValidationResult] = {}
+    raw_finishes_by_room: Dict[str, Dict[str, Any]] = {}
+    room_payloads_by_id: Dict[str, Dict[str, Any]] = {}
+
+    # Pre-load optional `<room_id>.finishes.json` files to collect referenced ambientCG material_ids
+    for rm_entry in manifest.get("rooms") or ():
+        rid = str(rm_entry["room_id"])
+        fin_path = pdir / str(rm_entry.get("finishes_file") or f"{rid}.finishes.json")
+        if fin_path.is_file():
+            try:
+                fin_payload = json.loads(fin_path.read_text(encoding="utf-8"))
+                if isinstance(fin_payload, dict):
+                    raw_finishes_by_room[rid] = fin_payload
+                else:
+                    raw_finishes_by_room[rid] = {
+                        "__json_error__": f"Root finishes payload must be a JSON object, got {type(fin_payload).__name__}."
+                    }
+            except json.JSONDecodeError as exc:
+                raw_finishes_by_room[rid] = {"__json_error__": str(exc)}
+
+    ref_mat_ids = collect_referenced_material_ids(
+        p for p in raw_finishes_by_room.values() if "__json_error__" not in p
+    )
+    has_material_catalog = bool(db_dsn or DEFAULT_AMBIENTCG_INDEX.is_file())
+    material_lookup = (
+        load_surface_materials_lookup(ref_mat_ids, db_dsn=db_dsn)
+        if ref_mat_ids
+        else {}
+    )
+    hydrated_finishes_by_room: Dict[str, Dict[str, Any]] = {}
 
     for rm_entry in manifest.get("rooms") or ():
         rid = str(rm_entry["room_id"])
@@ -111,6 +147,7 @@ def assemble_furnished_plan(
         if not desc_path.exists():
             raise FileNotFoundError(f"Room description file missing: {desc_path}")
         room_payload = json.loads(desc_path.read_text(encoding="utf-8"))
+        room_payloads_by_id[rid] = room_payload
 
         if not furn_path.exists():
             vres = RoomValidationResult(room_id=rid, has_furniture_file=False)
@@ -132,6 +169,31 @@ def assemble_furnished_plan(
                 )
             else:
                 vres = validate_room_placements(room_payload, furn_payload, catalogue)
+
+        # Validate & hydrate optional `<room_id>.finishes.json`
+        if rid in raw_finishes_by_room:
+            fin_payload = raw_finishes_by_room[rid]
+            if "__json_error__" in fin_payload:
+                vres.issues.append(
+                    ResolutionIssue(
+                        severity="error",
+                        code="finishes_schema_error",
+                        instance_id=None,
+                        message=f"Invalid JSON in {rid}.finishes.json: {fin_payload['__json_error__']}",
+                    )
+                )
+            else:
+                wall_ids = [str(w["id"]) for w in (room_payload.get("walls") or ()) if isinstance(w, dict) and w.get("id")]
+                fin_issues = validate_finishes_schema(
+                    fin_payload,
+                    expected_room_id=rid,
+                    valid_wall_ids=wall_ids,
+                    known_materials=material_lookup if has_material_catalog else None,
+                )
+                vres.issues.extend(fin_issues)
+                hydrated_finishes_by_room[rid] = build_hydrated_room_finishes(
+                    room_payload, fin_payload, material_lookup
+                )
 
         validation_by_room[rid] = vres
         placements_by_room[rid] = vres.resolved_placements
@@ -196,6 +258,7 @@ def assemble_furnished_plan(
         "openings": manifest.get("openings", []),
         "edges": manifest.get("edges", []),
         "furniture": all_world_furniture,
+        "surface_finishes": hydrated_finishes_by_room,
         "validation_summary": {
             "passed": passed,
             "error_count": total_errors,

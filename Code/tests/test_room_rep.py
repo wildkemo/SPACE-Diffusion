@@ -842,3 +842,87 @@ def test_resolver_surface_elevation_for_pillows_and_wall_hung_basins() -> None:
     # Short basin bowl (0.368 m) lifted so rim sits at 0.85 m; full pedestal sink stays at 0.0 m
     assert by_bid["basin_wall"].z_m == pytest.approx(0.85 - 0.368, abs=1e-3)
     assert by_bid["basin_ped"].z_m == pytest.approx(0.0, abs=1e-3)
+
+
+def test_surface_finishes_schema_assembler_and_readme_example(tmp_path: Path) -> None:
+    """Validate <room_id>.finishes.json schema, README example, and assembler surface_finishes hydration."""
+    import re
+    from room_rep.finishes import validate_finishes_schema
+
+    plan = _make_synthetic_plan()
+    ext = extract_floorplan_rooms(plan, config=ExtractionConfig(output_root=tmp_path))
+
+    # 1. Second JSON code block in README.md is the <room_id>.finishes.json example -> must pass schema!
+    readme_text = ext.readme_path.read_text(encoding="utf-8")
+    json_blocks = re.findall(r"```json\s*(\{.*?\})\s*```", readme_text, flags=re.DOTALL)
+    assert len(json_blocks) >= 2
+    fin_example = json.loads(json_blocks[1])
+    assert validate_finishes_schema(fin_example, expected_room_id=fin_example["room_id"]) == []
+
+    # 2. Invalid hex color, unknown wall_id, and unexpected keys are caught
+    bad_issues = validate_finishes_schema(
+        {
+            "room_id": "bedroom_0",
+            "extra_bad": 1,
+            "walls": {
+                "default": {"source": "procedural", "finish_type": "paint", "color": "not-a-hex"},
+                "overrides": {"W999": {"source": "procedural", "finish_type": "limewash", "color": "#AABBCC"}},
+            },
+        },
+        expected_room_id="bedroom_0",
+        valid_wall_ids=["W0", "W1"],
+    )
+    codes = {i.code for i in bad_issues}
+    assert "finishes_schema_error" in codes
+    assert "invalid_wall_id" in codes
+
+    # 3. Valid bedroom_0.finishes.json is hydrated into furnished_plan.json by assemble_furnished_plan
+    (ext.plan_dir / "bedroom_0.finishes.json").write_text(
+        json.dumps(
+            {
+                "room_id": "bedroom_0",
+                "walls": {
+                    "default": {"source": "procedural", "finish_type": "limewash", "color": "#EAE4DA"},
+                    "overrides": {
+                        "W0": {
+                            "source": "procedural",
+                            "finish_type": "wallpaper_botanical",
+                            "color": "#DCE5DC",
+                            "accent_color": "#5E7B68",
+                        }
+                    },
+                },
+                "ceiling": {"source": "procedural", "finish_type": "paint", "color": "#F8F6F1", "sheen": "matte"},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    ares = assemble_furnished_plan(ext.plan_dir, FIXTURE_CATALOGUE, config=AssemblyConfig(strict=True))
+    assert ares.passed
+    fp_data = json.loads(ares.furnished_plan_path.read_text(encoding="utf-8"))
+    assert "bedroom_0" in fp_data["surface_finishes"]
+    bf = fp_data["surface_finishes"]["bedroom_0"]
+    assert bf["walls"]["overrides"]["W0"]["finish_type"] == "wallpaper_botanical"
+    assert len(bf["wall_geometries"]) >= 4
+
+    # 4. Non-dict finishes JSON and unknown ambientCG material_id are strictly flagged as errors
+    (ext.plan_dir / "living_0.finishes.json").write_text("[]", encoding="utf-8")
+    (ext.plan_dir / "bedroom_0.finishes.json").write_text(
+        json.dumps(
+            {
+                "room_id": "bedroom_0",
+                "floor": {"source": "ambientcg", "material_id": "acg:DoesNotExist999"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    ares_bad = assemble_furnished_plan(ext.plan_dir, FIXTURE_CATALOGUE, config=AssemblyConfig(strict=True))
+    assert not ares_bad.passed
+    living_codes = {i["code"] for i in ares_bad.validation_report["rooms"]["living_0"]["issues"]}
+    assert "finishes_schema_error" in living_codes
+    from room_rep.finishes import DEFAULT_AMBIENTCG_INDEX
+
+    if DEFAULT_AMBIENTCG_INDEX.is_file():
+        bed_codes = {i["code"] for i in ares_bad.validation_report["rooms"]["bedroom_0"]["issues"]}
+        assert "unknown_surface_material_id" in bed_codes

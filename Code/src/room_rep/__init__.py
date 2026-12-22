@@ -14,6 +14,14 @@ from room_rep.extractor import (
     extract_directory_rooms,
     extract_floorplan_rooms,
 )
+from room_rep.finishes import (
+    VALID_PROCEDURAL_FINISH_TYPES,
+    VALID_SHEENS,
+    build_hydrated_room_finishes,
+    load_surface_materials_lookup,
+    validate_finish_spec,
+    validate_finishes_schema,
+)
 from room_rep.geometry import ExtractedPlanGeometry, GeometryConfig, synthesize_floorplan_geometry
 from room_rep.loader import FloorplanInput, is_floorplan_json_payload, load_floorplan
 from room_rep.readme import render_plan_readme
@@ -39,18 +47,24 @@ __all__ = [
     "ResolutionIssue",
     "ResolvedPlacement",
     "RoomValidationResult",
+    "VALID_PROCEDURAL_FINISH_TYPES",
+    "VALID_SHEENS",
     "assemble_furnished_plan",
+    "build_hydrated_room_finishes",
     "extract_directory_rooms",
     "extract_floorplan_rooms",
     "is_floorplan_json_payload",
     "load_catalogue",
     "load_catalogue_from_db",
     "load_floorplan",
+    "load_surface_materials_lookup",
     "render_furnished_floorplan_svg",
     "render_plan_readme",
     "render_room_reference_svg",
     "resolve_room_placements",
     "synthesize_floorplan_geometry",
+    "validate_finish_spec",
+    "validate_finishes_schema",
     "validate_furniture_schema",
     "validate_room_placements",
 ]
